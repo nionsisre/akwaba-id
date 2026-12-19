@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/authz", "crates/oidc-core"]
+members = ["crates/authz", "crates/oidc-core", "crates/tokens"]
 
 [workspace.package]
 edition = "2024"

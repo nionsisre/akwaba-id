@@ -1,0 +1,19 @@
+[package]
+name = "tokens"
+description = "Signed tokens (EdDSA), key rotation, JWKS and OpenID discovery document"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jsonwebtoken = "9"
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+getrandom = "0.3"
+base64 = "0.22"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

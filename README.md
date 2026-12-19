@@ -41,6 +41,14 @@ PKCE with `S256` only (constant-time check, RFC 7636 test vector), single-use
 authorization codes bound to client, account, redirect URI and challenge, replay
 reported for revocation, exact redirect URI matching (RFC 9700).
 
+## Signed tokens (`crates/tokens`)
+
+EdDSA over Ed25519 (RFC 8037) through `ed25519-dalek` and `jsonwebtoken`, key
+identifiers as JWK thumbprints (RFC 7638, RFC 8037 test vectors), key rotation with
+retired keys kept for verification, JWK Set and OpenID discovery document. Verification
+pins the algorithm, issuer and audience and requires `exp`; forged payloads, `alg: none`
+and foreign keys are refused.
+
 ## Build and test
 
 ```
