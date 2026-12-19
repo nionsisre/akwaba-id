@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/authz", "crates/oidc-core", "crates/tokens"]
+members = ["crates/authz", "crates/oidc-core", "crates/tokens", "crates/server"]
 
 [workspace.package]
 edition = "2024"
@@ -10,3 +10,9 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Argon2 is unusably slow without optimisation; tests hash real passwords.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

@@ -1,0 +1,418 @@
+//! End-to-end tests of the HTTP server, through the router, without a network socket.
+
+use authz::{Action, Perm, Scope, User};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use axum::Router;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use http_body_util::BodyExt;
+use serde_json::Value;
+use server::{Account, App, Client, Config};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokens::{AccessClaims, IdClaims, KeySet, SignKey};
+use tower::ServiceExt;
+
+const ISS: &str = "https://id.example";
+const RU: &str = "https://app.example/cb";
+// RFC 7636, appendix B.
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const SECRET: &str = "backend-secret-value";
+
+const OPERATOR: User = User { id: 1, scope: Scope::Central, level: 1 };
+const ALICE: User = User { id: 4, scope: Scope::Org(7), level: 20 };
+const BOB: User = User { id: 3, scope: Scope::Org(8), level: 20 };
+
+struct T {
+    app: App,
+    router: Router,
+    clock: Arc<AtomicU64>,
+    verify_keys: KeySet,
+}
+
+fn policy(level: u64, _: Perm) -> bool {
+    level <= 10
+}
+
+fn setup() -> T {
+    let seed = [7u8; 32];
+    let pw = server::hash_password("correct horse").unwrap();
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(&sha2_digest(SECRET));
+    let cfg = Config {
+        issuer: ISS.into(),
+        clients: vec![
+            Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None },
+            Client { client_id: "backend".into(), num: 2, redirect_uris: vec![RU.into()], secret_sha256: Some(secret) },
+        ],
+        accounts: vec![
+            Account { login: "operator".into(), password_hash: pw.clone(), user: OPERATOR, email: None },
+            Account { login: "alice".into(), password_hash: pw.clone(), user: ALICE, email: Some("alice@example.org".into()) },
+            Account { login: "bob".into(), password_hash: pw, user: BOB, email: None },
+        ],
+        access_ttl: 300,
+        id_ttl: 300,
+        refresh_ttl: 86400,
+    };
+    let model = authz::State {
+        users: vec![OPERATOR, ALICE, BOB],
+        org_apps: vec![(7, 1), (7, 2)],
+        app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3)],
+        tokens: vec![],
+    };
+    let clock = Arc::new(AtomicU64::new(1_900_000_000));
+    let c2 = clock.clone();
+    let app = App::new(cfg, KeySet::new(SignKey::from_seed(&seed).unwrap()), model, Arc::new(move || c2.load(Ordering::SeqCst)))
+        .unwrap();
+    T { router: server::router(app.clone()), app, clock, verify_keys: KeySet::new(SignKey::from_seed(&seed).unwrap()) }
+}
+
+fn sha2_digest(s: &str) -> Vec<u8> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    URL_SAFE_NO_PAD.decode(server::secret_digest(s)).unwrap()
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: String,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+    fn location(&self) -> Option<String> {
+        self.headers.get(header::LOCATION).map(|v| v.to_str().unwrap().to_owned())
+    }
+}
+
+async fn send(t: &T, req: Request<Body>) -> Resp {
+    let r = t.router.clone().oneshot(req).await.unwrap();
+    let status = r.status();
+    let headers = r.headers().clone();
+    let body = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    Resp { status, headers, body }
+}
+
+async fn get(t: &T, uri: &str) -> Resp {
+    send(t, Request::get(uri).body(Body::empty()).unwrap()).await
+}
+
+async fn post(t: &T, uri: &str, form: &[(&str, &str)], auth: Option<String>) -> Resp {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in form {
+        ser.append_pair(k, v);
+    }
+    let mut b = Request::post(uri).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(a) = auth {
+        b = b.header(header::AUTHORIZATION, a);
+    }
+    send(t, b.body(Body::from(ser.finish())).unwrap()).await
+}
+
+fn query(url: &str) -> HashMap<String, String> {
+    let q = url.split_once('?').map(|x| x.1).unwrap_or("");
+    form_urlencoded::parse(q.as_bytes()).into_owned().collect()
+}
+
+fn authorize_uri(client: &str, extra: &[(&str, &str)]) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("response_type", "code")
+        .append_pair("client_id", client)
+        .append_pair("redirect_uri", RU)
+        .append_pair("scope", "openid email")
+        .append_pair("state", "st-123")
+        .append_pair("nonce", "n-456")
+        .append_pair("code_challenge", CHALLENGE)
+        .append_pair("code_challenge_method", "S256");
+    for (k, v) in extra {
+        ser.append_pair(k, v);
+    }
+    format!("/authorize?{}", ser.finish())
+}
+
+fn request_id(form_html: &str) -> String {
+    let k = "name=\"request\" value=\"";
+    let i = form_html.find(k).unwrap() + k.len();
+    form_html[i..].split('"').next().unwrap().to_owned()
+}
+
+/// Sign in through the form and return the redirect parameters.
+async fn sign_in(t: &T, client: &str, login: &str) -> HashMap<String, String> {
+    let r = get(t, &authorize_uri(client, &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let id = request_id(&r.body);
+    let r = post(t, "/authorize", &[("request", &id), ("login", login), ("password", "correct horse")], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let loc = r.location().unwrap();
+    assert!(loc.starts_with(RU));
+    query(&loc)
+}
+
+async fn exchange(t: &T, code: &str) -> Resp {
+    post(
+        t,
+        "/token",
+        &[("grant_type", "authorization_code"), ("client_id", "web"), ("code", code), ("redirect_uri", RU), ("code_verifier", VERIFIER)],
+        None,
+    )
+    .await
+}
+
+async fn userinfo(t: &T, access: &str) -> Resp {
+    send(t, Request::get("/userinfo").header(header::AUTHORIZATION, format!("Bearer {access}")).body(Body::empty()).unwrap()).await
+}
+
+async fn refresh(t: &T, rt: &str) -> Resp {
+    post(t, "/token", &[("grant_type", "refresh_token"), ("client_id", "web"), ("refresh_token", rt)], None).await
+}
+
+#[tokio::test]
+async fn full_code_flow() {
+    let t = setup();
+    let d = get(&t, "/.well-known/openid-configuration").await;
+    assert_eq!(d.status, StatusCode::OK);
+    assert_eq!(d.json()["issuer"], ISS);
+    let j = get(&t, "/jwks").await.json();
+    assert_eq!(j["keys"][0]["crv"], "Ed25519");
+
+    let q = sign_in(&t, "web", "alice").await;
+    assert_eq!(q["state"], "st-123");
+    assert_eq!(q["iss"], ISS);
+    let r = exchange(&t, &q["code"]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
+    let v = r.json();
+    assert_eq!(v["token_type"], "Bearer");
+    let id: IdClaims = t.verify_keys.verify(v["id_token"].as_str().unwrap(), ISS, "web").unwrap();
+    assert_eq!(id.sub, "4");
+    assert_eq!(id.nonce.as_deref(), Some("n-456"));
+    let at: AccessClaims = t.verify_keys.verify(v["access_token"].as_str().unwrap(), ISS, "web").unwrap();
+    // Only Alice's ranks on application 1, as the model's claims say.
+    assert_eq!(at.ranks, vec![2]);
+
+    let u = userinfo(&t, v["access_token"].as_str().unwrap()).await;
+    assert_eq!(u.status, StatusCode::OK);
+    assert_eq!(u.json()["sub"], "4");
+    assert_eq!(u.json()["email"], "alice@example.org");
+}
+
+#[tokio::test]
+async fn wrong_password_then_lockout_of_the_form() {
+    let t = setup();
+    let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
+    for i in 1..server::MAX_ATTEMPTS {
+        let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "nope")], None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "attempt {i}");
+        assert!(r.location().is_none());
+    }
+    let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "nope")], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // The form is gone even with the right password.
+    let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "correct horse")], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Unknown login: same answer as a wrong password.
+    let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
+    let r = post(&t, "/authorize", &[("request", &id), ("login", "mallory"), ("password", "x")], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn client_and_redirect_errors_are_never_redirected() {
+    let t = setup();
+    let r = get(&t, &authorize_uri("nobody", &[])).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.location().is_none());
+    let bad = authorize_uri("web", &[]).replace("app.example%2Fcb", "app.example%2Fcb%2F..%2Fevil");
+    let r = get(&t, &bad).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.location().is_none());
+    // Duplicated parameter.
+    let r = get(&t, &format!("{}&client_id=web", authorize_uri("web", &[]))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.location().is_none());
+}
+
+#[tokio::test]
+async fn protocol_errors_redirect_with_state_and_iss() {
+    let t = setup();
+    let plain = authorize_uri("web", &[]).replace("code_challenge_method=S256", "code_challenge_method=plain");
+    let r = get(&t, &plain).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let q = query(&r.location().unwrap());
+    assert_eq!(q["error"], "invalid_request");
+    assert_eq!(q["state"], "st-123");
+    assert_eq!(q["iss"], ISS);
+    let r = get(&t, &authorize_uri("web", &[("prompt", "none")])).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "login_required");
+    let r = get(&t, &authorize_uri("web", &[]).replace("openid+email", "email")).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "invalid_scope");
+}
+
+#[tokio::test]
+async fn model_refuses_application_not_enabled_for_the_organization() {
+    let t = setup();
+    // Bob holds a rank on application 1, but organization 8 has not enabled it.
+    let r = get(&t, &authorize_uri("web", &[])).await;
+    let id = request_id(&r.body);
+    let r = post(&t, "/authorize", &[("request", &id), ("login", "bob"), ("password", "correct horse")], None).await;
+    let q = query(&r.location().unwrap());
+    assert_eq!(q["error"], "access_denied");
+    assert!(!q.contains_key("code"));
+}
+
+#[tokio::test]
+async fn code_replay_revokes_the_first_tokens() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let first = exchange(&t, &q["code"]).await.json();
+    let again = exchange(&t, &q["code"]).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert_eq!(again.json()["error"], "invalid_grant");
+    assert_eq!(userinfo(&t, first["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refresh(&t, first["refresh_token"].as_str().unwrap()).await.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn wrong_verifier_spends_the_code() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let r = post(
+        &t,
+        "/token",
+        &[("grant_type", "authorization_code"), ("client_id", "web"), ("code", &q["code"]), ("redirect_uri", RU), ("code_verifier", &"a".repeat(43))],
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    assert_eq!(exchange(&t, &q["code"]).await.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn code_expires() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    t.clock.fetch_add(oidc_core::CODE_TTL, Ordering::SeqCst);
+    assert_eq!(exchange(&t, &q["code"]).await.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn refresh_rotates_and_reuse_revokes_the_family() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v1 = exchange(&t, &q["code"]).await.json();
+    let rt1 = v1["refresh_token"].as_str().unwrap();
+    let r = refresh(&t, rt1).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v2 = r.json();
+    assert!(v2.get("id_token").is_none());
+    let (at2, rt2) = (v2["access_token"].as_str().unwrap(), v2["refresh_token"].as_str().unwrap());
+    assert_ne!(rt1, rt2);
+    // Rotation retires the previous access token.
+    assert_eq!(userinfo(&t, v1["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(userinfo(&t, at2).await.status, StatusCode::OK);
+    // The spent refresh token comes back: everything in the family dies.
+    assert_eq!(refresh(&t, rt1).await.json()["error"], "invalid_grant");
+    assert_eq!(userinfo(&t, at2).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refresh(&t, rt2).await.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn refresh_is_bound_to_its_client() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let basic = format!("Basic {}", STANDARD.encode(format!("backend:{SECRET}")));
+    let r = post(&t, "/token", &[("grant_type", "refresh_token"), ("refresh_token", v["refresh_token"].as_str().unwrap())], Some(basic)).await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn deleting_an_account_kills_its_tokens_and_codes() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let q2 = sign_in(&t, "web", "alice").await;
+    assert!(t.app.admin(&policy, &OPERATOR, &Action::DeleteUser { target: 4 }));
+    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(exchange(&t, &q2["code"]).await.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn disabling_the_application_blocks_new_tokens() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    assert!(t.app.admin(&|l: u64, _| l <= 1, &OPERATOR, &Action::DisableApp { org: 7, client: 1 }));
+    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn organization_admin_cannot_touch_another_organization_through_the_server() {
+    let t = setup();
+    let org_admin = User { id: 2, scope: Scope::Org(7), level: 10 };
+    assert!(!t.app.admin(&policy, &org_admin, &Action::DeleteUser { target: 3 }));
+    assert!(!t.app.admin(&policy, &org_admin, &Action::RevokeTokens { target: 1 }));
+}
+
+#[tokio::test]
+async fn confidential_client_authentication() {
+    let t = setup();
+    let q = sign_in(&t, "backend", "alice").await;
+    let form = [("grant_type", "authorization_code"), ("code", q["code"].as_str()), ("redirect_uri", RU), ("code_verifier", VERIFIER)];
+    // No credentials, or claiming to be public: refused before the code is touched.
+    let mut with_id = form.to_vec();
+    with_id.push(("client_id", "backend"));
+    let r = post(&t, "/token", &with_id, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.headers.contains_key(header::WWW_AUTHENTICATE));
+    let wrong = format!("Basic {}", STANDARD.encode("backend:guess"));
+    assert_eq!(post(&t, "/token", &form, Some(wrong)).await.status, StatusCode::UNAUTHORIZED);
+    let mut post_secret = with_id.clone();
+    post_secret.push(("client_secret", SECRET));
+    assert_eq!(post(&t, "/token", &post_secret, None).await.status, StatusCode::UNAUTHORIZED);
+    let ok = format!("Basic {}", STANDARD.encode(format!("backend:{SECRET}")));
+    let r = post(&t, "/token", &form, Some(ok)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let at: AccessClaims = t.verify_keys.verify(r.json()["access_token"].as_str().unwrap(), ISS, "backend").unwrap();
+    assert_eq!(at.ranks, vec![1]);
+}
+
+#[tokio::test]
+async fn revocation_endpoint() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let r = post(&t, "/revoke", &[("client_id", "web"), ("token", v["refresh_token"].as_str().unwrap())], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.status, StatusCode::BAD_REQUEST);
+    // Unknown token: still 200 (RFC 7009, 2.2).
+    assert_eq!(post(&t, "/revoke", &[("client_id", "web"), ("token", "junk")], None).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn access_token_expires() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    t.clock.fetch_add(301, Ordering::SeqCst);
+    // Expired in the model too, not only by the signed `exp` (checked against the real clock).
+    let _ = refresh(&t, "junk").await; // any token request purges
+    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn security_headers_on_every_page() {
+    let t = setup();
+    let r = get(&t, &authorize_uri("web", &[])).await;
+    assert_eq!(r.headers[header::X_FRAME_OPTIONS], "DENY");
+    assert!(r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
+    assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(r.headers[header::REFERRER_POLICY], "no-referrer");
+}

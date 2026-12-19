@@ -49,6 +49,28 @@ retired keys kept for verification, JWK Set and OpenID discovery document. Verif
 pins the algorithm, issuer and audience and requires `exp`; forged payloads, `alg: none`
 and foreign keys are refused.
 
+## HTTP server (`crates/server`)
+
+axum server wiring the three crates above: `/authorize` (sign-in form, code bound to
+PKCE `S256`), `/token` (code exchange, refresh), `/userinfo`, `/revoke` (RFC 7009),
+`/jwks` and `/.well-known/openid-configuration`. Every token is issued through the
+proved model: `Login` must be authorized, and the ranks in the token are those the
+model records. Revoking, deleting an account or disabling an application takes effect
+at once on `/userinfo` and on refresh.
+
+Following RFC 9700: errors about the client or the redirect URI are shown, never
+redirected; `iss` in every authorization response (RFC 9207); a replayed code revokes
+what it issued; refresh tokens rotate and reuse of a spent one revokes the whole
+family; repeated parameters are refused; Argon2id passwords with equal work for
+unknown logins; a sign-in form is dropped after five wrong passwords; `no-store`,
+CSP and anti-framing headers. Storage is in memory for now.
+
+```
+server gen-key signing.key
+printf %s 'password' | server hash-password
+server run config.json
+```
+
 ## Build and test
 
 ```

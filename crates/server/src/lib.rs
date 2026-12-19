@@ -1,0 +1,778 @@
+//! HTTP server of the OpenID Connect provider.
+//!
+//! Endpoints: `/authorize` (sign-in form, then a code bound to PKCE `S256`), `/token`
+//! (code exchange, refresh with rotation), `/userinfo`, `/revoke` (RFC 7009), `/jwks`
+//! and `/.well-known/openid-configuration`.
+//!
+//! Every sign-in goes through the proved authorization model: a token is issued only
+//! when `authz::authorize` accepts `Action::Login`, and its ranks are the ones
+//! `authz::step` records, whose soundness is proved in `proofs/`. Revocation and
+//! expiry only remove tokens from the model's state, never add or change one.
+//!
+//! Security choices (RFC 9700): exact redirect URI match; errors about the client or
+//! the redirect URI are shown to the user, never redirected; `iss` in every
+//! authorization response (RFC 9207); single-use codes, replay revokes what the code
+//! issued; refresh tokens rotate, reuse of a spent one revokes its whole family;
+//! duplicated parameters are refused; passwords checked with Argon2id, with the same
+//! work for unknown accounts; `no-store` and anti-framing headers on every response.
+//!
+//! Storage is in memory for now: a restart signs everybody out.
+
+#![forbid(unsafe_code)]
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use authz::{Action, ClientId, User};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use oidc_core::{CodeStore, RedeemError};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use subtle::ConstantTimeEq;
+use tokens::{AccessClaims, IdClaims, KeySet};
+
+/// A registered application.
+#[derive(Clone, Debug)]
+pub struct Client {
+    pub client_id: String,
+    /// Identifier of the application in the authorization model.
+    pub num: ClientId,
+    pub redirect_uris: Vec<String>,
+    /// SHA-256 of the client secret for confidential clients, `None` for public clients
+    /// (which authenticate by PKCE alone).
+    pub secret_sha256: Option<[u8; 32]>,
+}
+
+/// A sign-in identity tied to an account of the authorization model.
+#[derive(Clone, Debug)]
+pub struct Account {
+    pub login: String,
+    /// Argon2 hash in PHC format.
+    pub password_hash: String,
+    pub user: User,
+    pub email: Option<String>,
+}
+
+pub struct Config {
+    pub issuer: String,
+    pub clients: Vec<Client>,
+    pub accounts: Vec<Account>,
+    pub access_ttl: u64,
+    pub id_ttl: u64,
+    pub refresh_ttl: u64,
+}
+
+/// Seconds since the Unix epoch; replaceable in tests.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    })
+}
+
+/// Lifetime of a pending sign-in form, in seconds.
+pub const PENDING_TTL: u64 = 600;
+/// Wrong passwords allowed on one sign-in form before it is dropped.
+pub const MAX_ATTEMPTS: u32 = 5;
+
+struct Pending {
+    client_id: String,
+    redirect_uri: String,
+    state: Option<String>,
+    nonce: Option<String>,
+    challenge: String,
+    scope: String,
+    expires_at: u64,
+    attempts: u32,
+}
+
+struct CodeMeta {
+    nonce: Option<String>,
+    scope: String,
+}
+
+struct Refresh {
+    family: String,
+    user_id: u64,
+    client_id: String,
+    token_id: u64,
+    scope: String,
+    expires_at: u64,
+    used: bool,
+}
+
+struct Inner {
+    model: authz::State,
+    codes: CodeStore,
+    code_meta: HashMap<String, CodeMeta>,
+    /// Access token ids issued from each code, revoked if the code is replayed.
+    code_tokens: HashMap<String, Vec<u64>>,
+    pending: HashMap<String, Pending>,
+    refresh: HashMap<[u8; 32], Refresh>,
+    token_exp: HashMap<u64, u64>,
+}
+
+struct Shared {
+    cfg: Config,
+    keys: KeySet,
+    clock: Clock,
+    dummy_hash: String,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Clone)]
+pub struct App(Arc<Shared>);
+
+impl App {
+    /// `model` is the initial state of the authorization model (accounts, enabled
+    /// applications, roles). Every account of `cfg.accounts` should appear in it.
+    pub fn new(cfg: Config, keys: KeySet, model: authz::State, clock: Clock) -> Result<Self, String> {
+        let dummy_hash = hash_password("not a password")?;
+        let inner = Inner {
+            model,
+            codes: CodeStore::new(),
+            code_meta: HashMap::new(),
+            code_tokens: HashMap::new(),
+            pending: HashMap::new(),
+            refresh: HashMap::new(),
+            token_exp: HashMap::new(),
+        };
+        Ok(App(Arc::new(Shared { cfg, keys, clock, dummy_hash, inner: Mutex::new(inner) })))
+    }
+
+    /// Apply a change to the authorization model, through its own decision procedure.
+    /// Returns whether the action was authorized.
+    pub fn admin(&self, policy: &impl authz::Policy, actor: &User, act: &Action) -> bool {
+        let mut g = self.lock();
+        if !authz::authorize(policy, &g.model, actor, act) {
+            return false;
+        }
+        g.model = authz::step(&g.model, actor, act);
+        let live: Vec<u64> = g.model.tokens.iter().map(|t| t.id).collect();
+        g.refresh.retain(|_, r| live.contains(&r.token_id) || r.used);
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic while holding the lock leaves no half-written state worth refusing.
+        self.0.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn now(&self) -> u64 {
+        (self.0.clock)()
+    }
+
+    fn issuer(&self) -> &str {
+        self.0.cfg.issuer.trim_end_matches('/')
+    }
+
+    fn client(&self, id: &str) -> Option<&Client> {
+        self.0.cfg.clients.iter().find(|c| c.client_id == id)
+    }
+}
+
+/// Argon2id hash with the crate's default parameters, PHC format.
+pub fn hash_password(pw: &str) -> Result<String, String> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+    let salt = SaltString::encode_b64(&salt).map_err(|e| e.to_string())?;
+    Argon2::default().hash_password(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
+}
+
+fn verify_password(hash: &str, pw: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+}
+
+fn random_token() -> Result<String, String> {
+    oidc_core::random_code().map_err(|e| e.to_string())
+}
+
+fn random_u64() -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+    Ok(u64::from_le_bytes(b) >> 11) // 53 bits: exact in JSON numbers everywhere
+}
+
+fn sha256(s: &str) -> [u8; 32] {
+    Sha256::digest(s.as_bytes()).into()
+}
+
+/// Parse `application/x-www-form-urlencoded` data; a repeated parameter is an error
+/// (RFC 6749, 3.1 and 3.2).
+fn params(raw: &[u8]) -> Result<HashMap<String, String>, ()> {
+    let mut m = HashMap::new();
+    for (k, v) in form_urlencoded::parse(raw) {
+        if m.insert(k.into_owned(), v.into_owned()).is_some() {
+            return Err(());
+        }
+    }
+    Ok(m)
+}
+
+fn html_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(ch),
+        }
+    }
+    o
+}
+
+fn with_query(base: &str, pairs: &[(&str, &str)]) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        ser.append_pair(k, v);
+    }
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}{}", ser.finish())
+}
+
+pub fn router(app: App) -> Router {
+    Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/jwks", get(jwks))
+        .route("/authorize", get(authorize_get).post(authorize_post))
+        .route("/token", axum::routing::post(token))
+        .route("/userinfo", get(userinfo).post(userinfo))
+        .route("/revoke", axum::routing::post(revoke))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(axum::middleware::map_response(security_headers))
+        .with_state(app)
+}
+
+async fn security_headers(mut r: Response) -> Response {
+    let h = r.headers_mut();
+    let set = |h: &mut HeaderMap, k: header::HeaderName, v: &'static str| {
+        h.entry(k).or_insert(HeaderValue::from_static(v));
+    };
+    set(h, header::CACHE_CONTROL, "no-store");
+    set(h, header::PRAGMA, "no-cache");
+    set(h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(h, header::REFERRER_POLICY, "no-referrer");
+    set(h, header::X_FRAME_OPTIONS, "DENY");
+    set(
+        h,
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+    );
+    r
+}
+
+fn public_json(v: Value) -> Response {
+    let mut r = Json(v).into_response();
+    let h = r.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
+    r
+}
+
+async fn discovery(State(app): State<App>) -> Response {
+    public_json(tokens::discovery(app.issuer()))
+}
+
+async fn jwks(State(app): State<App>) -> Response {
+    public_json(app.0.keys.jwks())
+}
+
+// ---------------------------------------------------------------- /authorize
+
+fn error_page(status: StatusCode, msg: &str) -> Response {
+    (status, page("Error", &format!("<p class=\"err\">{}</p>", html_escape(msg)))).into_response()
+}
+
+fn page(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{t}</title>\
+<style>body{{font-family:system-ui,sans-serif;background:#f6f6f8;color:#1c1c22;display:flex;\
+min-height:100vh;align-items:center;justify-content:center;margin:0}}\
+main{{background:#fff;padding:2rem 2.25rem;border-radius:12px;box-shadow:0 2px 16px rgba(0,0,0,.08);\
+width:100%;max-width:22rem}}h1{{font-size:1.25rem;margin:0 0 1.25rem}}\
+label{{display:block;font-size:.875rem;margin:.75rem 0 .25rem}}\
+input{{width:100%;box-sizing:border-box;padding:.6rem .7rem;border:1px solid #c9c9d1;border-radius:8px;font-size:1rem}}\
+button{{margin-top:1.25rem;width:100%;padding:.7rem;border:0;border-radius:8px;background:#3b3b98;\
+color:#fff;font-size:1rem;cursor:pointer}}.err{{color:#a11;font-size:.9rem}}\
+.app{{color:#666;font-size:.875rem;margin:-.75rem 0 1rem}}</style></head><body><main>{b}</main></body></html>",
+        t = html_escape(title),
+        b = body
+    ))
+}
+
+fn login_form(request: &str, client_id: &str, error: Option<&str>) -> Html<String> {
+    let err = error.map(|e| format!("<p class=\"err\">{}</p>", html_escape(e))).unwrap_or_default();
+    page(
+        "Sign in",
+        &format!(
+            "<h1>Sign in</h1><p class=\"app\">to continue to {c}</p>{err}\
+<form method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
+<label for=\"login\">Login</label><input id=\"login\" name=\"login\" autocomplete=\"username\" required autofocus>\
+<label for=\"password\">Password</label><input id=\"password\" name=\"password\" type=\"password\" \
+autocomplete=\"current-password\" required><button type=\"submit\">Sign in</button></form>",
+            c = html_escape(client_id),
+            r = html_escape(request),
+        ),
+    )
+}
+
+fn redirect_error(app: &App, redirect_uri: &str, state: Option<&str>, error: &str) -> Response {
+    let mut p = vec![("error", error), ("iss", app.issuer())];
+    if let Some(s) = state {
+        p.push(("state", s));
+    }
+    Redirect::to(&with_query(redirect_uri, &p)).into_response()
+}
+
+async fn authorize_get(State(app): State<App>, RawQuery(q): RawQuery) -> Response {
+    let Ok(p) = params(q.unwrap_or_default().as_bytes()) else {
+        return error_page(StatusCode::BAD_REQUEST, "Invalid request: repeated parameter.");
+    };
+    // Client and redirect URI first: until both are verified, never redirect.
+    let Some(client) = p.get("client_id").and_then(|c| app.client(c)) else {
+        return error_page(StatusCode::BAD_REQUEST, "Unknown application.");
+    };
+    let Some(ru) = p.get("redirect_uri").filter(|r| oidc_core::redirect_uri_allowed(&client.redirect_uris, r))
+    else {
+        return error_page(StatusCode::BAD_REQUEST, "This redirect address is not registered for the application.");
+    };
+    let state = p.get("state").map(String::as_str);
+    if p.get("response_type").map(String::as_str) != Some("code") {
+        return redirect_error(&app, ru, state, "unsupported_response_type");
+    }
+    let scope = p.get("scope").cloned().unwrap_or_default();
+    if !scope.split(' ').any(|s| s == "openid") {
+        return redirect_error(&app, ru, state, "invalid_scope");
+    }
+    if p.contains_key("request") || p.contains_key("request_uri") {
+        return redirect_error(&app, ru, state, "request_not_supported");
+    }
+    if p.get("prompt").is_some_and(|v| v.split(' ').any(|x| x == "none")) {
+        return redirect_error(&app, ru, state, "login_required");
+    }
+    let challenge = match (p.get("code_challenge"), p.get("code_challenge_method").map(String::as_str)) {
+        (Some(c), Some("S256")) if c.len() == 43 => c.clone(),
+        _ => return redirect_error(&app, ru, state, "invalid_request"),
+    };
+    let Ok(id) = random_token() else {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Temporarily unavailable.");
+    };
+    let now = app.now();
+    {
+        let mut g = app.lock();
+        g.pending.retain(|_, x| x.expires_at > now);
+        g.pending.insert(
+            id.clone(),
+            Pending {
+                client_id: client.client_id.clone(),
+                redirect_uri: ru.clone(),
+                state: p.get("state").cloned(),
+                nonce: p.get("nonce").cloned(),
+                challenge,
+                scope,
+                expires_at: now + PENDING_TTL,
+                attempts: 0,
+            },
+        );
+    }
+    login_form(&id, &client.client_id, None).into_response()
+}
+
+async fn authorize_post(State(app): State<App>, body: Bytes) -> Response {
+    let Ok(p) = params(&body) else {
+        return error_page(StatusCode::BAD_REQUEST, "Invalid request.");
+    };
+    let (Some(req), Some(login), Some(pw)) = (p.get("request"), p.get("login"), p.get("password")) else {
+        return error_page(StatusCode::BAD_REQUEST, "Invalid request.");
+    };
+    let now = app.now();
+    let client_id = {
+        let g = app.lock();
+        match g.pending.get(req) {
+            Some(x) if x.expires_at > now => x.client_id.clone(),
+            _ => return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired. Go back to the application and try again."),
+        }
+    };
+
+    let account = app.0.cfg.accounts.iter().find(|a| a.login == *login).cloned();
+    let hash = account.as_ref().map_or(app.0.dummy_hash.clone(), |a| a.password_hash.clone());
+    let pw = pw.clone();
+    let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &pw)).await.unwrap_or(false);
+
+    let mut g = app.lock();
+    let Some(pend) = g.pending.get_mut(req) else {
+        return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired.");
+    };
+    let account = match account {
+        Some(a) if ok => a,
+        _ => {
+            pend.attempts += 1;
+            if pend.attempts >= MAX_ATTEMPTS {
+                g.pending.remove(req);
+                return error_page(StatusCode::BAD_REQUEST, "Too many attempts. Go back to the application and try again.");
+            }
+            return (StatusCode::UNAUTHORIZED, login_form(req, &client_id, Some("Incorrect login or password.")))
+                .into_response();
+        }
+    };
+    let Some(pend) = g.pending.remove(req) else {
+        return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired.");
+    };
+    let Some(client) = app.client(&pend.client_id) else {
+        return error_page(StatusCode::BAD_REQUEST, "Unknown application.");
+    };
+    // The model decides: deleted account, application not enabled for the organization.
+    if !login_allowed(&g.model, &account.user, client.num) {
+        return redirect_error(&app, &pend.redirect_uri, pend.state.as_deref(), "access_denied");
+    }
+    let code = match g.codes.issue(&client.client_id, account.user.id, &pend.redirect_uri, &pend.challenge, "S256", now)
+    {
+        Ok(c) => c,
+        Err(_) => return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Temporarily unavailable."),
+    };
+    g.code_meta.insert(code.clone(), CodeMeta { nonce: pend.nonce.clone(), scope: pend.scope.clone() });
+    let mut q = vec![("code", code.as_str()), ("iss", app.issuer())];
+    if let Some(s) = pend.state.as_deref() {
+        q.push(("state", s));
+    }
+    Redirect::to(&with_query(&pend.redirect_uri, &q)).into_response()
+}
+
+/// Would the model accept a sign-in of `u` to application `c`? (Any fresh token id.)
+fn login_allowed(model: &authz::State, u: &User, c: ClientId) -> bool {
+    let fresh = model.tokens.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
+    authz::authorize(&deny_all, model, u, &Action::Login { client: c, token_id: fresh })
+}
+
+/// Sign-in requires no administrative permission; the policy is never consulted.
+fn deny_all(_: u64, _: authz::Perm) -> bool {
+    false
+}
+
+// ---------------------------------------------------------------- /token
+
+fn oauth_error(status: StatusCode, error: &str) -> Response {
+    let mut r = (status, Json(json!({ "error": error }))).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"token\""));
+    }
+    r
+}
+
+/// Client authentication (RFC 6749, 2.3): `client_secret_basic` for confidential
+/// clients, `client_id` alone for public clients.
+fn authenticate_client<'a>(app: &'a App, headers: &HeaderMap, p: &HashMap<String, String>) -> Result<&'a Client, Response> {
+    let bad = || oauth_error(StatusCode::UNAUTHORIZED, "invalid_client");
+    if p.contains_key("client_secret") {
+        return Err(bad()); // client_secret_post is not offered
+    }
+    if let Some(h) = headers.get(header::AUTHORIZATION) {
+        let h = h.to_str().map_err(|_| bad())?;
+        let b64 = h.strip_prefix("Basic ").ok_or_else(bad)?;
+        let raw = STANDARD.decode(b64.trim()).map_err(|_| bad())?;
+        let raw = String::from_utf8(raw).map_err(|_| bad())?;
+        let (id, secret) = raw.split_once(':').ok_or_else(bad)?;
+        let dec = |s: &str| form_urlencoded::parse(format!("v={s}").as_bytes()).next().map(|(_, v)| v.into_owned());
+        let (id, secret) = (dec(id).ok_or_else(bad)?, dec(secret).ok_or_else(bad)?);
+        if p.get("client_id").is_some_and(|c| *c != id) {
+            return Err(bad());
+        }
+        let c = app.client(&id).ok_or_else(bad)?;
+        let expected = c.secret_sha256.ok_or_else(bad)?;
+        if bool::from(sha256(&secret).ct_eq(&expected)) { Ok(c) } else { Err(bad()) }
+    } else {
+        let c = p.get("client_id").and_then(|id| app.client(id)).ok_or_else(bad)?;
+        if c.secret_sha256.is_some() { Err(bad()) } else { Ok(c) }
+    }
+}
+
+async fn token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let Ok(p) = params(&body) else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let client = match authenticate_client(&app, &headers, &p) {
+        Ok(c) => c.clone(),
+        Err(r) => return r,
+    };
+    match p.get("grant_type").map(String::as_str) {
+        Some("authorization_code") => token_code(&app, &client, &p),
+        Some("refresh_token") => token_refresh(&app, &client, &p),
+        _ => oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
+    }
+}
+
+fn purge(g: &mut Inner, now: u64) {
+    g.codes.purge(now, 3600);
+    g.pending.retain(|_, x| x.expires_at > now);
+    g.refresh.retain(|_, r| r.expires_at > now);
+    let expired: Vec<u64> = g.token_exp.iter().filter(|(_, e)| **e <= now).map(|(t, _)| *t).collect();
+    for t in &expired {
+        g.token_exp.remove(t);
+    }
+    g.model.tokens.retain(|t| !expired.contains(&t.id));
+}
+
+fn revoke_ids(g: &mut Inner, ids: &[u64]) {
+    g.model.tokens.retain(|t| !ids.contains(&t.id));
+    g.refresh.retain(|_, r| !ids.contains(&r.token_id));
+    for t in ids {
+        g.token_exp.remove(t);
+    }
+}
+
+fn revoke_family(g: &mut Inner, family: &str) {
+    let ids: Vec<u64> = g.refresh.values().filter(|r| r.family == family).map(|r| r.token_id).collect();
+    g.refresh.retain(|_, r| r.family != family);
+    revoke_ids(g, &ids);
+}
+
+struct Issued {
+    access: String,
+    id_token: Option<String>,
+    refresh: String,
+}
+
+/// Sign in `account` to `client` through the model, then sign the tokens.
+fn issue(
+    app: &App,
+    g: &mut Inner,
+    account: &Account,
+    client: &Client,
+    scope: &str,
+    // `Some(nonce)`: also issue an ID token (code exchange), `None`: refresh.
+    id_token: Option<Option<String>>,
+    family: Option<String>,
+) -> Result<(Issued, u64), Response> {
+    let now = app.now();
+    let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
+    let server = || oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    let mut tid = random_u64().map_err(|_| server())?;
+    while g.model.tokens.iter().any(|t| t.id == tid) {
+        tid = random_u64().map_err(|_| server())?;
+    }
+    let act = Action::Login { client: client.num, token_id: tid };
+    if !authz::authorize(&deny_all, &g.model, &account.user, &act) {
+        return Err(invalid());
+    }
+    g.model = authz::step(&g.model, &account.user, &act);
+    let ranks = g.model.tokens.first().filter(|t| t.id == tid).map(|t| t.ranks.clone()).ok_or_else(server)?;
+    let cfg = &app.0.cfg;
+    let iss = app.issuer().to_owned();
+    let sub = account.user.id.to_string();
+    let access = AccessClaims {
+        iss: iss.clone(),
+        sub: sub.clone(),
+        aud: client.client_id.clone(),
+        exp: now + cfg.access_ttl,
+        iat: now,
+        jti: tid.to_string(),
+        ranks,
+    };
+    let access = app.0.keys.sign(&access).map_err(|_| server())?;
+    let id_token = if let Some(nonce) = id_token {
+        let c = IdClaims { iss, sub, aud: client.client_id.clone(), exp: now + cfg.id_ttl, iat: now, nonce };
+        Some(app.0.keys.sign(&c).map_err(|_| server())?)
+    } else {
+        None
+    };
+    let refresh = random_token().map_err(|_| server())?;
+    let family = match family {
+        Some(f) => f,
+        None => random_token().map_err(|_| server())?,
+    };
+    g.token_exp.insert(tid, now + cfg.access_ttl);
+    g.refresh.insert(
+        sha256(&refresh),
+        Refresh {
+            family,
+            user_id: account.user.id,
+            client_id: client.client_id.clone(),
+            token_id: tid,
+            scope: scope.to_owned(),
+            expires_at: now + cfg.refresh_ttl,
+            used: false,
+        },
+    );
+    Ok((Issued { access, id_token, refresh }, tid))
+}
+
+fn token_response(app: &App, i: Issued, scope: &str) -> Response {
+    let mut v = json!({
+        "access_token": i.access,
+        "token_type": "Bearer",
+        "expires_in": app.0.cfg.access_ttl,
+        "refresh_token": i.refresh,
+        "scope": scope,
+    });
+    if let Some(id) = i.id_token {
+        v["id_token"] = Value::String(id);
+    }
+    Json(v).into_response()
+}
+
+fn account_by_id(app: &App, uid: u64) -> Option<&Account> {
+    app.0.cfg.accounts.iter().find(|a| a.user.id == uid)
+}
+
+fn token_code(app: &App, client: &Client, p: &HashMap<String, String>) -> Response {
+    let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
+    let (Some(code), Some(ru), Some(verifier)) = (p.get("code"), p.get("redirect_uri"), p.get("code_verifier")) else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let now = app.now();
+    let mut g = app.lock();
+    purge(&mut g, now);
+    let grant = match g.codes.redeem(code, &client.client_id, ru, verifier, now) {
+        Ok(gr) => gr,
+        Err(RedeemError::Replay { .. }) => {
+            // RFC 9700, 4.5: revoke what the first redemption issued.
+            let ids = g.code_tokens.remove(code).unwrap_or_default();
+            let fams: Vec<String> =
+                g.refresh.values().filter(|r| ids.contains(&r.token_id)).map(|r| r.family.clone()).collect();
+            for f in fams {
+                revoke_family(&mut g, &f);
+            }
+            revoke_ids(&mut g, &ids);
+            return invalid();
+        }
+        Err(_) => {
+            g.code_meta.remove(code);
+            return invalid();
+        }
+    };
+    let meta = g.code_meta.remove(code).unwrap_or(CodeMeta { nonce: None, scope: "openid".into() });
+    let Some(account) = account_by_id(app, grant.user_id).cloned() else {
+        return invalid();
+    };
+    match issue(app, &mut g, &account, client, &meta.scope, Some(meta.nonce), None) {
+        Ok((i, tid)) => {
+            g.code_tokens.insert(code.clone(), vec![tid]);
+            token_response(app, i, &meta.scope)
+        }
+        Err(r) => r,
+    }
+}
+
+fn token_refresh(app: &App, client: &Client, p: &HashMap<String, String>) -> Response {
+    let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
+    let Some(rt) = p.get("refresh_token") else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let now = app.now();
+    let mut g = app.lock();
+    purge(&mut g, now);
+    let h = sha256(rt);
+    let Some(r) = g.refresh.get(&h) else {
+        return invalid();
+    };
+    if r.client_id != client.client_id {
+        return invalid();
+    }
+    let (family, uid, old_tid, scope) = (r.family.clone(), r.user_id, r.token_id, r.scope.clone());
+    if r.used {
+        // A spent refresh token presented again: someone holds a copy. Revoke the family.
+        revoke_family(&mut g, &family);
+        return invalid();
+    }
+    if let Some(r) = g.refresh.get_mut(&h) {
+        r.used = true;
+    }
+    g.model.tokens.retain(|t| t.id != old_tid);
+    g.token_exp.remove(&old_tid);
+    let Some(account) = account_by_id(app, uid).cloned() else {
+        revoke_family(&mut g, &family);
+        return invalid();
+    };
+    match issue(app, &mut g, &account, client, &scope, None, Some(family.clone())) {
+        Ok((i, _)) => token_response(app, i, &scope),
+        Err(r) => {
+            revoke_family(&mut g, &family);
+            r
+        }
+    }
+}
+
+// ---------------------------------------------------------------- /userinfo, /revoke
+
+fn bearer_error(error: &str) -> Response {
+    let mut r = (StatusCode::UNAUTHORIZED, Json(json!({ "error": error }))).into_response();
+    let v = format!("Bearer error=\"{error}\"");
+    if let Ok(v) = HeaderValue::from_str(&v) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
+/// Verify an access token issued to any registered client, and check that the model
+/// still holds it (not revoked, account not deleted).
+fn live_access(app: &App, tok: &str) -> Option<AccessClaims> {
+    let auds: Vec<&str> = app.0.cfg.clients.iter().map(|c| c.client_id.as_str()).collect();
+    let c: AccessClaims = app.0.keys.verify_for(tok, app.issuer(), &auds).ok()?;
+    let tid: u64 = c.jti.parse().ok()?;
+    let uid: u64 = c.sub.parse().ok()?;
+    let g = app.lock();
+    g.model.tokens.iter().any(|t| t.id == tid && t.user == uid).then_some(c)
+}
+
+async fn userinfo(State(app): State<App>, headers: HeaderMap) -> Response {
+    let Some(tok) = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "))
+    else {
+        return bearer_error("invalid_request");
+    };
+    let Some(c) = live_access(&app, tok.trim()) else {
+        return bearer_error("invalid_token");
+    };
+    let mut v = json!({ "sub": c.sub });
+    let uid: u64 = c.sub.parse().unwrap_or(u64::MAX);
+    if let Some(e) = account_by_id(&app, uid).and_then(|a| a.email.clone()) {
+        v["email"] = Value::String(e);
+    }
+    Json(v).into_response()
+}
+
+/// RFC 7009: answer 200 whether or not the token was known.
+async fn revoke(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let Ok(p) = params(&body) else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let client = match authenticate_client(&app, &headers, &p) {
+        Ok(c) => c.clone(),
+        Err(r) => return r,
+    };
+    let Some(tok) = p.get("token") else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let fam = {
+        let g = app.lock();
+        g.refresh.get(&sha256(tok)).filter(|r| r.client_id == client.client_id).map(|r| r.family.clone())
+    };
+    if let Some(f) = fam {
+        revoke_family(&mut app.lock(), &f);
+    } else if let Ok(c) = app.0.keys.verify::<AccessClaims>(tok, app.issuer(), &client.client_id)
+        && let Ok(tid) = c.jti.parse::<u64>()
+    {
+        revoke_ids(&mut app.lock(), &[tid]);
+    }
+    StatusCode::OK.into_response()
+}
+
+/// `base64url(sha256(secret))`, the form a client secret takes in the configuration.
+pub fn secret_digest(secret: &str) -> String {
+    URL_SAFE_NO_PAD.encode(sha256(secret))
+}

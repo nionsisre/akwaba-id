@@ -101,6 +101,14 @@ impl KeySet {
     /// Verify signature (EdDSA only, key chosen by `kid` among published keys), issuer,
     /// audience and expiry.
     pub fn verify<C: for<'de> Deserialize<'de>>(&self, token: &str, issuer: &str, audience: &str) -> Result<C, String> {
+        self.verify_for(token, issuer, &[audience])
+    }
+
+    /// As `verify`, accepting any of the given audiences (a resource shared by several clients).
+    pub fn verify_for<C: for<'de> Deserialize<'de>>(&self, token: &str, issuer: &str, audiences: &[&str]) -> Result<C, String> {
+        if audiences.is_empty() {
+            return Err("no audience".into());
+        }
         let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
         if header.alg != Algorithm::EdDSA {
             return Err("unexpected algorithm".into());
@@ -110,7 +118,7 @@ impl KeySet {
         let dk = DecodingKey::from_ed_components(&key.x).map_err(|e| e.to_string())?;
         let mut v = Validation::new(Algorithm::EdDSA);
         v.set_issuer(&[issuer]);
-        v.set_audience(&[audience]);
+        v.set_audience(audiences);
         v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         v.leeway = 0;
         jsonwebtoken::decode::<C>(token, &dk, &v).map(|d| d.claims).map_err(|e| e.to_string())
@@ -161,7 +169,8 @@ pub fn discovery(issuer: &str) -> Value {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
         "scopes_supported": ["openid", "profile", "email"],
-        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce"]
+        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "email"],
+        "authorization_response_iss_parameter_supported": true
     })
 }
 

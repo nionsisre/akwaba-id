@@ -1,0 +1,170 @@
+//! Command line entry point.
+//!
+//! ```text
+//! server run <config.json>        serve
+//! server hash-password            read a password on stdin, print its Argon2id hash
+//! server secret-digest            read a client secret on stdin, print its digest
+//! server gen-key <file>           write a new 32-byte Ed25519 seed (mode 0600)
+//! ```
+
+#![forbid(unsafe_code)]
+
+use authz::{Scope, User};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Deserialize;
+use server::{Account, App, Client, Config};
+use std::io::Read;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    issuer: String,
+    bind: String,
+    /// Path of the 32-byte Ed25519 seed written by `gen-key`.
+    signing_key: String,
+    #[serde(default = "d_access")]
+    access_ttl: u64,
+    #[serde(default = "d_access")]
+    id_ttl: u64,
+    #[serde(default = "d_refresh")]
+    refresh_ttl: u64,
+    clients: Vec<FileClient>,
+    accounts: Vec<FileAccount>,
+    #[serde(default)]
+    org_apps: Vec<(u64, u64)>,
+    #[serde(default)]
+    app_roles: Vec<(u64, u64, u64)>,
+}
+
+fn d_access() -> u64 {
+    300
+}
+fn d_refresh() -> u64 {
+    30 * 24 * 3600
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileClient {
+    client_id: String,
+    num: u64,
+    redirect_uris: Vec<String>,
+    /// Output of `secret-digest`; absent for public clients.
+    secret_digest: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileAccount {
+    login: String,
+    password_hash: String,
+    id: u64,
+    /// Organization identifier, absent for operator accounts.
+    org: Option<u64>,
+    level: u64,
+    email: Option<String>,
+}
+
+fn stdin_line() -> Result<String, String> {
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+    Ok(s.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn load(path: &str) -> Result<(App, String), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let f: FileConfig = serde_json::from_str(&raw).map_err(|e| format!("{path}: {e}"))?;
+    let seed = std::fs::read(&f.signing_key).map_err(|e| format!("{}: {e}", f.signing_key))?;
+    let seed: [u8; 32] = seed.try_into().map_err(|_| "signing key must be 32 bytes".to_owned())?;
+    let keys = tokens::KeySet::new(tokens::SignKey::from_seed(&seed)?);
+
+    let mut clients = Vec::new();
+    for c in f.clients {
+        let secret_sha256 = match c.secret_digest {
+            Some(d) => {
+                let b = URL_SAFE_NO_PAD.decode(d).map_err(|e| format!("{}: {e}", c.client_id))?;
+                Some(b.try_into().map_err(|_| format!("{}: bad secret digest", c.client_id))?)
+            }
+            None => None,
+        };
+        clients.push(Client { client_id: c.client_id, num: c.num, redirect_uris: c.redirect_uris, secret_sha256 });
+    }
+    let accounts: Vec<Account> = f
+        .accounts
+        .into_iter()
+        .map(|a| Account {
+            login: a.login,
+            password_hash: a.password_hash,
+            user: User { id: a.id, scope: a.org.map_or(Scope::Central, Scope::Org), level: a.level },
+            email: a.email,
+        })
+        .collect();
+    let model = authz::State {
+        users: accounts.iter().map(|a| a.user).collect(),
+        org_apps: f.org_apps,
+        app_roles: f.app_roles,
+        tokens: Vec::new(),
+    };
+    let cfg = Config {
+        issuer: f.issuer,
+        clients,
+        accounts,
+        access_ttl: f.access_ttl,
+        id_ttl: f.id_ttl,
+        refresh_ttl: f.refresh_ttl,
+    };
+    Ok((App::new(cfg, keys, model, server::system_clock())?, f.bind))
+}
+
+#[cfg(unix)]
+fn write_secret(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(data)
+}
+
+#[cfg(not(unix))]
+fn write_secret(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(data)
+}
+
+async fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("run") if args.len() == 3 => {
+            let (app, bind) = load(&args[2])?;
+            let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| format!("{bind}: {e}"))?;
+            eprintln!("listening on {bind}");
+            axum::serve(listener, server::router(app))
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+                .map_err(|e| e.to_string())
+        }
+        Some("hash-password") => {
+            println!("{}", server::hash_password(&stdin_line()?)?);
+            Ok(())
+        }
+        Some("secret-digest") => {
+            println!("{}", server::secret_digest(&stdin_line()?));
+            Ok(())
+        }
+        Some("gen-key") if args.len() == 3 => {
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
+            write_secret(&args[2], &seed).map_err(|e| format!("{}: {e}", args[2]))
+        }
+        _ => Err("usage: server run <config.json> | hash-password | secret-digest | gen-key <file>".into()),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
