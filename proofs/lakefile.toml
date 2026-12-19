@@ -1,0 +1,9 @@
+name = "authz"
+defaultTargets = ["Authz"]
+
+[[lean_lib]]
+name = "Authz"
+
+[[lean_exe]]
+name = "difftest"
+root = "Difftest"

@@ -1,0 +1,10 @@
+[package]
+name = "authz"
+description = "Authorization model of a multi-tenant OpenID Connect provider, a line by line port of the Lean model in proofs/"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

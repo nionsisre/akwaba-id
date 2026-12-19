@@ -1,0 +1,230 @@
+//! Protocol core of the authorization code flow, independent of any web framework.
+//!
+//! * PKCE (RFC 7636), method `S256` only; `plain` is refused.
+//! * Redirect URIs compared by exact string equality with a registered value (RFC 9700).
+//! * Authorization codes: random, short lived, bound to client, account, redirect URI
+//!   and PKCE challenge, redeemable once. A second redemption is reported as a replay
+//!   so that the caller revokes what the first one issued (RFC 9700, 4.5).
+
+#![forbid(unsafe_code)]
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use subtle::ConstantTimeEq;
+
+/// RFC 7636, 4.1: 43 to 128 characters from the unreserved set.
+pub fn verifier_is_well_formed(v: &str) -> bool {
+    (43..=128).contains(&v.len())
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// `BASE64URL(SHA256(verifier))` without padding.
+pub fn s256_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// Check a PKCE verifier against the stored `S256` challenge, in constant time.
+pub fn verify_pkce_s256(verifier: &str, challenge: &str) -> bool {
+    if !verifier_is_well_formed(verifier) {
+        return false;
+    }
+    let expected = s256_challenge(verifier);
+    expected.len() == challenge.len() && bool::from(expected.as_bytes().ct_eq(challenge.as_bytes()))
+}
+
+/// Exact match against the registered redirect URIs: no prefix, no wildcard, no normalisation.
+pub fn redirect_uri_allowed(registered: &[String], given: &str) -> bool {
+    registered.iter().any(|r| r == given)
+}
+
+/// 32 random bytes from the operating system, base64url encoded (256 bits of entropy).
+pub fn random_code() -> Result<String, getrandom::Error> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b)?;
+    Ok(URL_SAFE_NO_PAD.encode(b))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub client_id: String,
+    pub user_id: u64,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RedeemError {
+    UnknownCode,
+    /// The code was already redeemed: revoke everything issued from it.
+    Replay { user_id: u64, client_id: String },
+    Expired,
+    ClientMismatch,
+    RedirectMismatch,
+    PkceFailed,
+}
+
+#[derive(Default)]
+pub struct CodeStore {
+    live: HashMap<String, Grant>,
+    spent: HashMap<String, Grant>,
+}
+
+/// Default code lifetime, in seconds (RFC 6749 recommends at most 10 minutes).
+pub const CODE_TTL: u64 = 60;
+
+impl CodeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Issue a code for an authenticated account. Only `S256` challenges are accepted.
+    pub fn issue(
+        &mut self,
+        client_id: &str,
+        user_id: u64,
+        redirect_uri: &str,
+        code_challenge: &str,
+        method: &str,
+        now: u64,
+    ) -> Result<String, &'static str> {
+        if method != "S256" {
+            return Err("code_challenge_method must be S256");
+        }
+        if code_challenge.len() != 43 {
+            return Err("malformed code_challenge");
+        }
+        let code = random_code().map_err(|_| "no randomness available")?;
+        self.live.insert(
+            code.clone(),
+            Grant {
+                client_id: client_id.to_owned(),
+                user_id,
+                redirect_uri: redirect_uri.to_owned(),
+                code_challenge: code_challenge.to_owned(),
+                expires_at: now + CODE_TTL,
+            },
+        );
+        Ok(code)
+    }
+
+    /// Redeem a code at the token endpoint. Whatever the outcome, a live code is spent:
+    /// a failed attempt cannot be retried with another verifier.
+    pub fn redeem(
+        &mut self,
+        code: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        verifier: &str,
+        now: u64,
+    ) -> Result<Grant, RedeemError> {
+        if let Some(g) = self.spent.get(code) {
+            return Err(RedeemError::Replay { user_id: g.user_id, client_id: g.client_id.clone() });
+        }
+        let g = self.live.remove(code).ok_or(RedeemError::UnknownCode)?;
+        self.spent.insert(code.to_owned(), g.clone());
+        if now >= g.expires_at {
+            return Err(RedeemError::Expired);
+        }
+        if g.client_id != client_id {
+            return Err(RedeemError::ClientMismatch);
+        }
+        if g.redirect_uri != redirect_uri {
+            return Err(RedeemError::RedirectMismatch);
+        }
+        if !verify_pkce_s256(verifier, &g.code_challenge) {
+            return Err(RedeemError::PkceFailed);
+        }
+        Ok(g)
+    }
+
+    /// Forget spent codes older than their expiry plus `keep` seconds.
+    pub fn purge(&mut self, now: u64, keep: u64) {
+        self.spent.retain(|_, g| g.expires_at + keep > now);
+        self.live.retain(|_, g| g.expires_at > now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // RFC 7636, appendix B.
+    const V: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const C: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    const RU: &str = "https://app.example/callback";
+
+    #[test]
+    fn rfc7636_vector() {
+        assert_eq!(s256_challenge(V), C);
+        assert!(verify_pkce_s256(V, C));
+        assert!(!verify_pkce_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXj", C));
+    }
+
+    #[test]
+    fn malformed_verifiers() {
+        assert!(!verify_pkce_s256("short", &s256_challenge("short")));
+        let bad = "a".repeat(42) + " ";
+        assert!(!verify_pkce_s256(&bad, &s256_challenge(&bad)));
+        assert!(!verify_pkce_s256(&"a".repeat(129), &s256_challenge(&"a".repeat(129))));
+    }
+
+    #[test]
+    fn redirect_exact_match_only() {
+        let reg = vec![RU.to_owned()];
+        assert!(redirect_uri_allowed(&reg, RU));
+        assert!(!redirect_uri_allowed(&reg, "https://app.example/callback/"));
+        assert!(!redirect_uri_allowed(&reg, "https://app.example/callback?x=1"));
+        assert!(!redirect_uri_allowed(&reg, "https://app.example.evil/callback"));
+        assert!(!redirect_uri_allowed(&reg, "HTTPS://app.example/callback"));
+    }
+
+    #[test]
+    fn plain_method_refused() {
+        let mut s = CodeStore::new();
+        assert!(s.issue("c1", 4, RU, C, "plain", 0).is_err());
+    }
+
+    #[test]
+    fn happy_path_then_replay() {
+        let mut s = CodeStore::new();
+        let code = s.issue("c1", 4, RU, C, "S256", 1000).unwrap();
+        let g = s.redeem(&code, "c1", RU, V, 1010).unwrap();
+        assert_eq!(g.user_id, 4);
+        assert_eq!(
+            s.redeem(&code, "c1", RU, V, 1011),
+            Err(RedeemError::Replay { user_id: 4, client_id: "c1".into() })
+        );
+    }
+
+    #[test]
+    fn every_mismatch_spends_the_code() {
+        for (client, ru, v, now, err) in [
+            ("c2", RU, V, 1010, RedeemError::ClientMismatch),
+            ("c1", "https://app.example/other", V, 1010, RedeemError::RedirectMismatch),
+            ("c1", RU, "x".repeat(43).as_str(), 1010, RedeemError::PkceFailed),
+            ("c1", RU, V, 1000 + CODE_TTL, RedeemError::Expired),
+        ] {
+            let mut s = CodeStore::new();
+            let code = s.issue("c1", 4, RU, C, "S256", 1000).unwrap();
+            assert_eq!(s.redeem(&code, client, ru, v, now), Err(err));
+            assert!(matches!(s.redeem(&code, "c1", RU, V, 1010), Err(RedeemError::Replay { .. })));
+        }
+    }
+
+    #[test]
+    fn unknown_code() {
+        let mut s = CodeStore::new();
+        assert_eq!(s.redeem("nope", "c1", RU, V, 0), Err(RedeemError::UnknownCode));
+    }
+
+    #[test]
+    fn codes_are_distinct() {
+        let a = random_code().unwrap();
+        let b = random_code().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 43);
+    }
+}
