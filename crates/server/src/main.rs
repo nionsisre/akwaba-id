@@ -23,6 +23,8 @@ struct FileConfig {
     bind: String,
     /// Path of the 32-byte Ed25519 seed written by `gen-key`.
     signing_key: String,
+    /// SQLite database file. Without it, state is kept in memory and lost on restart.
+    database: Option<String>,
     #[serde(default = "d_access")]
     access_ttl: u64,
     #[serde(default = "d_access")]
@@ -114,7 +116,17 @@ fn load(path: &str) -> Result<(App, String), String> {
         id_ttl: f.id_ttl,
         refresh_ttl: f.refresh_ttl,
     };
-    Ok((App::new(cfg, keys, model, server::system_clock())?, f.bind))
+    let app = match &f.database {
+        Some(db) => App::open(cfg, keys, model, server::system_clock(), db)?,
+        None => {
+            eprintln!("warning: no database configured, state is lost on restart");
+            App::new(cfg, keys, model, server::system_clock())?
+        }
+    };
+    for login in app.unknown_accounts() {
+        eprintln!("warning: account {login} is not in the stored model and cannot sign in");
+    }
+    Ok((app, f.bind))
 }
 
 #[cfg(unix)]

@@ -17,12 +17,14 @@ pub type UserId = u64;
 pub type ClientId = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Scope {
     Central,
     Org(OrgId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Perm {
     ManageUsers,
     ManageOrgApps,
@@ -30,6 +32,7 @@ pub enum Perm {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct User {
     pub id: UserId,
     pub scope: Scope,
@@ -37,6 +40,7 @@ pub struct User {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Token {
     pub id: u64,
     pub user: UserId,
@@ -45,6 +49,7 @@ pub struct Token {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct State {
     pub users: Vec<User>,
     /// `(o, c)`: application `c` is enabled for organization `o`.
@@ -55,6 +60,7 @@ pub struct State {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Action {
     Invite { id: UserId, scope: Scope, level: u64 },
     EnableApp { org: OrgId, client: ClientId },

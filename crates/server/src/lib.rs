@@ -16,9 +16,14 @@
 //! duplicated parameters are refused; passwords checked with Argon2id, with the same
 //! work for unknown accounts; `no-store` and anti-framing headers on every response.
 //!
-//! Storage is in memory for now: a restart signs everybody out.
+//! State: every change is an event of `journal`, applied by one function live and on
+//! replay; with a database (`store`), a request is answered only once its events are
+//! on disk, and a restart resumes exactly where the server stopped.
 
 #![forbid(unsafe_code)]
+
+pub mod journal;
+pub mod store;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
@@ -31,11 +36,13 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use oidc_core::{CodeStore, RedeemError};
+use journal::{CodeMeta, Event, Issued, Mem, Pending, Refresh};
+use oidc_core::RedeemError;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use store::Store;
 use subtle::ConstantTimeEq;
 use tokens::{AccessClaims, IdClaims, KeySet};
 
@@ -87,41 +94,9 @@ pub const PENDING_TTL: u64 = 600;
 /// Wrong passwords allowed on one sign-in form before it is dropped.
 pub const MAX_ATTEMPTS: u32 = 5;
 
-struct Pending {
-    client_id: String,
-    redirect_uri: String,
-    state: Option<String>,
-    nonce: Option<String>,
-    challenge: String,
-    scope: String,
-    expires_at: u64,
-    attempts: u32,
-}
-
-struct CodeMeta {
-    nonce: Option<String>,
-    scope: String,
-}
-
-struct Refresh {
-    family: String,
-    user_id: u64,
-    client_id: String,
-    token_id: u64,
-    scope: String,
-    expires_at: u64,
-    used: bool,
-}
-
 struct Inner {
-    model: authz::State,
-    codes: CodeStore,
-    code_meta: HashMap<String, CodeMeta>,
-    /// Access token ids issued from each code, revoked if the code is replayed.
-    code_tokens: HashMap<String, Vec<u64>>,
-    pending: HashMap<String, Pending>,
-    refresh: HashMap<[u8; 32], Refresh>,
-    token_exp: HashMap<u64, u64>,
+    mem: Mem,
+    store: Option<Store>,
 }
 
 struct Shared {
@@ -135,39 +110,120 @@ struct Shared {
 #[derive(Clone)]
 pub struct App(Arc<Shared>);
 
-impl App {
-    /// `model` is the initial state of the authorization model (accounts, enabled
-    /// applications, roles). Every account of `cfg.accounts` should appear in it.
-    pub fn new(cfg: Config, keys: KeySet, model: authz::State, clock: Clock) -> Result<Self, String> {
-        let dummy_hash = hash_password("not a password")?;
-        let inner = Inner {
-            model,
-            codes: CodeStore::new(),
-            code_meta: HashMap::new(),
-            code_tokens: HashMap::new(),
-            pending: HashMap::new(),
-            refresh: HashMap::new(),
-            token_exp: HashMap::new(),
+/// The state, locked for one request, with the events applied so far. `commit` writes
+/// them to the store; if writing fails the state is reloaded from the store, so memory
+/// never runs ahead of the disk. A transaction dropped without `commit` (early return,
+/// panic) is committed on drop: every event is a valid change on its own.
+struct Tx<'a> {
+    g: MutexGuard<'a, Inner>,
+    events: Vec<Event>,
+}
+
+impl Tx<'_> {
+    fn apply(&mut self, ev: Event) {
+        journal::apply(&mut self.g.mem, &ev);
+        self.events.push(ev);
+    }
+
+    fn mem(&self) -> &Mem {
+        &self.g.mem
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        let events = std::mem::take(&mut self.events);
+        let inner = &mut *self.g;
+        let Some(store) = inner.store.as_mut() else {
+            return Ok(());
         };
-        Ok(App(Arc::new(Shared { cfg, keys, clock, dummy_hash, inner: Mutex::new(inner) })))
+        if events.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = store.append(&events) {
+            if let Ok((mem, _)) = store.load() {
+                inner.mem = mem;
+            }
+            return Err(e);
+        }
+        if store.needs_compaction() {
+            // A failed compaction loses nothing: the journal is still complete.
+            let _ = store.compact(&inner.mem);
+        }
+        Ok(())
+    }
+
+    /// Commit, then answer `r`, or 500 if the events could not be stored.
+    fn finish(mut self, r: Response) -> Response {
+        match self.flush() {
+            Ok(()) => r,
+            Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        }
+    }
+}
+
+impl Drop for Tx<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+impl App {
+    /// In-memory server: `model` is the initial state of the authorization model
+    /// (accounts, enabled applications, roles).
+    pub fn new(cfg: Config, keys: KeySet, model: authz::State, clock: Clock) -> Result<Self, String> {
+        let mut mem = Mem::default();
+        journal::apply(&mut mem, &Event::Seed(model));
+        Self::build(cfg, keys, clock, mem, None)
+    }
+
+    /// Server backed by the SQLite database at `path`. On first start the database is
+    /// seeded with `model`; afterwards the stored state wins and `model` is ignored.
+    pub fn open(cfg: Config, keys: KeySet, model: authz::State, clock: Clock, path: &str) -> Result<Self, String> {
+        let (mut store, mut mem, empty) = Store::open(path)?;
+        if empty {
+            let ev = Event::Seed(model);
+            store.append(std::slice::from_ref(&ev))?;
+            journal::apply(&mut mem, &ev);
+        }
+        Self::build(cfg, keys, clock, mem, Some(store))
+    }
+
+    fn build(cfg: Config, keys: KeySet, clock: Clock, mem: Mem, store: Option<Store>) -> Result<Self, String> {
+        let dummy_hash = hash_password("not a password")?;
+        Ok(App(Arc::new(Shared { cfg, keys, clock, dummy_hash, inner: Mutex::new(Inner { mem, store }) })))
     }
 
     /// Apply a change to the authorization model, through its own decision procedure.
-    /// Returns whether the action was authorized.
+    /// Returns whether the action was authorized and stored.
     pub fn admin(&self, policy: &impl authz::Policy, actor: &User, act: &Action) -> bool {
-        let mut g = self.lock();
-        if !authz::authorize(policy, &g.model, actor, act) {
+        let mut tx = self.tx();
+        if !authz::authorize(policy, &tx.mem().model, actor, act) {
             return false;
         }
-        g.model = authz::step(&g.model, actor, act);
-        let live: Vec<u64> = g.model.tokens.iter().map(|t| t.id).collect();
-        g.refresh.retain(|_, r| live.contains(&r.token_id) || r.used);
-        true
+        tx.apply(Event::Model { actor: *actor, act: *act });
+        tx.flush().is_ok()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        // A panic while holding the lock leaves no half-written state worth refusing.
+    /// Accounts of the configuration that the stored model does not know (they cannot
+    /// sign in until invited through the model).
+    pub fn unknown_accounts(&self) -> Vec<String> {
+        let g = self.lock();
+        self.0.cfg.accounts.iter().filter(|a| !g.mem.model.users.contains(&a.user)).map(|a| a.login.clone()).collect()
+    }
+
+    #[doc(hidden)]
+    /// Test hook: the two servers hold the same state.
+    pub fn same_state(&self, other: &App) -> bool {
+        let a = self.lock().mem.clone();
+        a == other.lock().mem
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic while holding the lock leaves only whole events behind (see `Tx`).
         self.0.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn tx(&self) -> Tx<'_> {
+        Tx { g: self.lock(), events: Vec::new() }
     }
 
     fn now(&self) -> u64 {
@@ -183,7 +239,11 @@ impl App {
     }
 }
 
-/// Argon2id hash with the crate's default parameters, PHC format.
+/// Storage key of a secret handle: `base64url(sha256(value))`.
+fn key_of(s: &str) -> String {
+    URL_SAFE_NO_PAD.encode(sha256(s))
+}
+
 pub fn hash_password(pw: &str) -> Result<String, String> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
@@ -374,24 +434,22 @@ async fn authorize_get(State(app): State<App>, RawQuery(q): RawQuery) -> Respons
         return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Temporarily unavailable.");
     };
     let now = app.now();
-    {
-        let mut g = app.lock();
-        g.pending.retain(|_, x| x.expires_at > now);
-        g.pending.insert(
-            id.clone(),
-            Pending {
-                client_id: client.client_id.clone(),
-                redirect_uri: ru.clone(),
-                state: p.get("state").cloned(),
-                nonce: p.get("nonce").cloned(),
-                challenge,
-                scope,
-                expires_at: now + PENDING_TTL,
-                attempts: 0,
-            },
-        );
-    }
-    login_form(&id, &client.client_id, None).into_response()
+    let mut tx = app.tx();
+    tx.apply(Event::Purge { now });
+    tx.apply(Event::PendingNew {
+        key: key_of(&id),
+        p: Pending {
+            client_id: client.client_id.clone(),
+            redirect_uri: ru.clone(),
+            state: p.get("state").cloned(),
+            nonce: p.get("nonce").cloned(),
+            challenge,
+            scope,
+            expires_at: now + PENDING_TTL,
+            attempts: 0,
+        },
+    });
+    tx.finish(login_form(&id, &client.client_id, None).into_response())
 }
 
 async fn authorize_post(State(app): State<App>, body: Bytes) -> Response {
@@ -401,52 +459,59 @@ async fn authorize_post(State(app): State<App>, body: Bytes) -> Response {
     let (Some(req), Some(login), Some(pw)) = (p.get("request"), p.get("login"), p.get("password")) else {
         return error_page(StatusCode::BAD_REQUEST, "Invalid request.");
     };
+    let key = key_of(req);
     let now = app.now();
-    let client_id = {
-        let g = app.lock();
-        match g.pending.get(req) {
-            Some(x) if x.expires_at > now => x.client_id.clone(),
-            _ => return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired. Go back to the application and try again."),
-        }
+    let client_id = match app.lock().mem.pending.get(&key) {
+        Some(x) if x.expires_at > now => x.client_id.clone(),
+        _ => return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired. Go back to the application and try again."),
     };
 
+    // The slow hash runs without holding the lock.
     let account = app.0.cfg.accounts.iter().find(|a| a.login == *login).cloned();
     let hash = account.as_ref().map_or(app.0.dummy_hash.clone(), |a| a.password_hash.clone());
     let pw = pw.clone();
     let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &pw)).await.unwrap_or(false);
 
-    let mut g = app.lock();
-    let Some(pend) = g.pending.get_mut(req) else {
+    let mut tx = app.tx();
+    let r = authorize_decide(&app, &mut tx, req, &key, &client_id, account.filter(|_| ok), now);
+    tx.finish(r)
+}
+
+fn authorize_decide(
+    app: &App,
+    tx: &mut Tx,
+    req: &str,
+    key: &str,
+    client_id: &str,
+    account: Option<Account>,
+    now: u64,
+) -> Response {
+    let Some(pend) = tx.mem().pending.get(key).filter(|x| x.expires_at > now).cloned() else {
         return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired.");
     };
-    let account = match account {
-        Some(a) if ok => a,
-        _ => {
-            pend.attempts += 1;
-            if pend.attempts >= MAX_ATTEMPTS {
-                g.pending.remove(req);
-                return error_page(StatusCode::BAD_REQUEST, "Too many attempts. Go back to the application and try again.");
-            }
-            return (StatusCode::UNAUTHORIZED, login_form(req, &client_id, Some("Incorrect login or password.")))
-                .into_response();
+    let Some(account) = account else {
+        if pend.attempts + 1 >= MAX_ATTEMPTS {
+            tx.apply(Event::PendingDrop { key: key.to_owned() });
+            return error_page(StatusCode::BAD_REQUEST, "Too many attempts. Go back to the application and try again.");
         }
+        tx.apply(Event::PendingAttempt { key: key.to_owned() });
+        return (StatusCode::UNAUTHORIZED, login_form(req, client_id, Some("Incorrect login or password.")))
+            .into_response();
     };
-    let Some(pend) = g.pending.remove(req) else {
-        return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired.");
-    };
+    tx.apply(Event::PendingDrop { key: key.to_owned() });
     let Some(client) = app.client(&pend.client_id) else {
         return error_page(StatusCode::BAD_REQUEST, "Unknown application.");
     };
     // The model decides: deleted account, application not enabled for the organization.
-    if !login_allowed(&g.model, &account.user, client.num) {
-        return redirect_error(&app, &pend.redirect_uri, pend.state.as_deref(), "access_denied");
+    if !login_allowed(&tx.mem().model, &account.user, client.num) {
+        return redirect_error(app, &pend.redirect_uri, pend.state.as_deref(), "access_denied");
     }
-    let code = match g.codes.issue(&client.client_id, account.user.id, &pend.redirect_uri, &pend.challenge, "S256", now)
-    {
-        Ok(c) => c,
-        Err(_) => return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Temporarily unavailable."),
+    let Ok((code, ckey, grant)) =
+        oidc_core::prepare(&client.client_id, account.user.id, &pend.redirect_uri, &pend.challenge, "S256", now)
+    else {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Temporarily unavailable.");
     };
-    g.code_meta.insert(code.clone(), CodeMeta { nonce: pend.nonce.clone(), scope: pend.scope.clone() });
+    tx.apply(Event::CodeIssued { key: ckey, grant, meta: CodeMeta { nonce: pend.nonce.clone(), scope: pend.scope.clone() } });
     let mut q = vec![("code", code.as_str()), ("iss", app.issuer())];
     if let Some(s) = pend.state.as_deref() {
         q.push(("state", s));
@@ -454,7 +519,6 @@ async fn authorize_post(State(app): State<App>, body: Bytes) -> Response {
     Redirect::to(&with_query(&pend.redirect_uri, &q)).into_response()
 }
 
-/// Would the model accept a sign-in of `u` to application `c`? (Any fresh token id.)
 fn login_allowed(model: &authz::State, u: &User, c: ClientId) -> bool {
     let fresh = model.tokens.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
     authz::authorize(&deny_all, model, u, &Action::Login { client: c, token_id: fresh })
@@ -510,68 +574,49 @@ async fn token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respo
         Ok(c) => c.clone(),
         Err(r) => return r,
     };
-    match p.get("grant_type").map(String::as_str) {
-        Some("authorization_code") => token_code(&app, &client, &p),
-        Some("refresh_token") => token_refresh(&app, &client, &p),
+    let mut tx = app.tx();
+    tx.apply(Event::Purge { now: app.now() });
+    let r = match p.get("grant_type").map(String::as_str) {
+        Some("authorization_code") => token_code(&app, &mut tx, &client, &p),
+        Some("refresh_token") => token_refresh(&app, &mut tx, &client, &p),
         _ => oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
-    }
+    };
+    tx.finish(r)
 }
 
-fn purge(g: &mut Inner, now: u64) {
-    g.codes.purge(now, 3600);
-    g.pending.retain(|_, x| x.expires_at > now);
-    g.refresh.retain(|_, r| r.expires_at > now);
-    let expired: Vec<u64> = g.token_exp.iter().filter(|(_, e)| **e <= now).map(|(t, _)| *t).collect();
-    for t in &expired {
-        g.token_exp.remove(t);
-    }
-    g.model.tokens.retain(|t| !expired.contains(&t.id));
-}
-
-fn revoke_ids(g: &mut Inner, ids: &[u64]) {
-    g.model.tokens.retain(|t| !ids.contains(&t.id));
-    g.refresh.retain(|_, r| !ids.contains(&r.token_id));
-    for t in ids {
-        g.token_exp.remove(t);
-    }
-}
-
-fn revoke_family(g: &mut Inner, family: &str) {
-    let ids: Vec<u64> = g.refresh.values().filter(|r| r.family == family).map(|r| r.token_id).collect();
-    g.refresh.retain(|_, r| r.family != family);
-    revoke_ids(g, &ids);
-}
-
-struct Issued {
+struct Signed {
     access: String,
     id_token: Option<String>,
     refresh: String,
+    token_id: u64,
+    family: String,
 }
 
 /// Sign in `account` to `client` through the model, then sign the tokens.
 fn issue(
     app: &App,
-    g: &mut Inner,
+    tx: &mut Tx,
     account: &Account,
     client: &Client,
     scope: &str,
     // `Some(nonce)`: also issue an ID token (code exchange), `None`: refresh.
     id_token: Option<Option<String>>,
     family: Option<String>,
-) -> Result<(Issued, u64), Response> {
+) -> Result<Signed, Response> {
     let now = app.now();
     let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
     let server = || oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
     let mut tid = random_u64().map_err(|_| server())?;
-    while g.model.tokens.iter().any(|t| t.id == tid) {
+    while tx.mem().model.tokens.iter().any(|t| t.id == tid) {
         tid = random_u64().map_err(|_| server())?;
     }
     let act = Action::Login { client: client.num, token_id: tid };
-    if !authz::authorize(&deny_all, &g.model, &account.user, &act) {
+    if !authz::authorize(&deny_all, &tx.mem().model, &account.user, &act) {
         return Err(invalid());
     }
-    g.model = authz::step(&g.model, &account.user, &act);
-    let ranks = g.model.tokens.first().filter(|t| t.id == tid).map(|t| t.ranks.clone()).ok_or_else(server)?;
+    tx.apply(Event::Model { actor: account.user, act });
+    let ranks =
+        tx.mem().model.tokens.first().filter(|t| t.id == tid).map(|t| t.ranks.clone()).ok_or_else(server)?;
     let cfg = &app.0.cfg;
     let iss = app.issuer().to_owned();
     let sub = account.user.id.to_string();
@@ -585,22 +630,23 @@ fn issue(
         ranks,
     };
     let access = app.0.keys.sign(&access).map_err(|_| server())?;
-    let id_token = if let Some(nonce) = id_token {
-        let c = IdClaims { iss, sub, aud: client.client_id.clone(), exp: now + cfg.id_ttl, iat: now, nonce };
-        Some(app.0.keys.sign(&c).map_err(|_| server())?)
-    } else {
-        None
+    let id_token = match id_token {
+        Some(nonce) => {
+            let c = IdClaims { iss, sub, aud: client.client_id.clone(), exp: now + cfg.id_ttl, iat: now, nonce };
+            Some(app.0.keys.sign(&c).map_err(|_| server())?)
+        }
+        None => None,
     };
     let refresh = random_token().map_err(|_| server())?;
     let family = match family {
         Some(f) => f,
         None => random_token().map_err(|_| server())?,
     };
-    g.token_exp.insert(tid, now + cfg.access_ttl);
-    g.refresh.insert(
-        sha256(&refresh),
-        Refresh {
-            family,
+    tx.apply(Event::TokenExp { id: tid, exp: now + cfg.access_ttl });
+    tx.apply(Event::RefreshNew {
+        key: key_of(&refresh),
+        r: Refresh {
+            family: family.clone(),
             user_id: account.user.id,
             client_id: client.client_id.clone(),
             token_id: tid,
@@ -608,11 +654,11 @@ fn issue(
             expires_at: now + cfg.refresh_ttl,
             used: false,
         },
-    );
-    Ok((Issued { access, id_token, refresh }, tid))
+    });
+    Ok(Signed { access, id_token, refresh, token_id: tid, family })
 }
 
-fn token_response(app: &App, i: Issued, scope: &str) -> Response {
+fn token_response(app: &App, i: Signed, scope: &str) -> Response {
     let mut v = json!({
         "access_token": i.access,
         "token_type": "Bearer",
@@ -630,80 +676,71 @@ fn account_by_id(app: &App, uid: u64) -> Option<&Account> {
     app.0.cfg.accounts.iter().find(|a| a.user.id == uid)
 }
 
-fn token_code(app: &App, client: &Client, p: &HashMap<String, String>) -> Response {
+fn token_code(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, String>) -> Response {
     let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
     let (Some(code), Some(ru), Some(verifier)) = (p.get("code"), p.get("redirect_uri"), p.get("code_verifier")) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
     let now = app.now();
-    let mut g = app.lock();
-    purge(&mut g, now);
-    let grant = match g.codes.redeem(code, &client.client_id, ru, verifier, now) {
+    let key = oidc_core::code_key(code);
+    // Decide on a copy, then record the change the decision makes (`spend`).
+    let mut codes = tx.mem().codes.clone();
+    let outcome = codes.redeem(code, &client.client_id, ru, verifier, now);
+    let grant = match outcome {
         Ok(gr) => gr,
         Err(RedeemError::Replay { .. }) => {
             // RFC 9700, 4.5: revoke what the first redemption issued.
-            let ids = g.code_tokens.remove(code).unwrap_or_default();
-            let fams: Vec<String> =
-                g.refresh.values().filter(|r| ids.contains(&r.token_id)).map(|r| r.family.clone()).collect();
-            for f in fams {
-                revoke_family(&mut g, &f);
-            }
-            revoke_ids(&mut g, &ids);
+            tx.apply(Event::RevokeCode { key });
             return invalid();
         }
+        Err(RedeemError::UnknownCode) => return invalid(),
         Err(_) => {
-            g.code_meta.remove(code);
+            tx.apply(Event::CodeSpent { key });
             return invalid();
         }
     };
-    let meta = g.code_meta.remove(code).unwrap_or(CodeMeta { nonce: None, scope: "openid".into() });
+    let meta = tx.mem().code_meta.get(&key).cloned().unwrap_or(CodeMeta { nonce: None, scope: "openid".into() });
+    tx.apply(Event::CodeSpent { key: key.clone() });
     let Some(account) = account_by_id(app, grant.user_id).cloned() else {
         return invalid();
     };
-    match issue(app, &mut g, &account, client, &meta.scope, Some(meta.nonce), None) {
-        Ok((i, tid)) => {
-            g.code_tokens.insert(code.clone(), vec![tid]);
+    match issue(app, tx, &account, client, &meta.scope, Some(meta.nonce), None) {
+        Ok(i) => {
+            tx.apply(Event::CodeTokens { key, issued: Issued { ids: vec![i.token_id], families: vec![i.family.clone()] } });
             token_response(app, i, &meta.scope)
         }
         Err(r) => r,
     }
 }
 
-fn token_refresh(app: &App, client: &Client, p: &HashMap<String, String>) -> Response {
+fn token_refresh(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, String>) -> Response {
     let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
     let Some(rt) = p.get("refresh_token") else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let now = app.now();
-    let mut g = app.lock();
-    purge(&mut g, now);
-    let h = sha256(rt);
-    let Some(r) = g.refresh.get(&h) else {
+    let key = key_of(rt);
+    let Some(r) = tx.mem().refresh.get(&key).cloned() else {
         return invalid();
     };
     if r.client_id != client.client_id {
         return invalid();
     }
-    let (family, uid, old_tid, scope) = (r.family.clone(), r.user_id, r.token_id, r.scope.clone());
     if r.used {
         // A spent refresh token presented again: someone holds a copy. Revoke the family.
-        revoke_family(&mut g, &family);
+        tx.apply(Event::RevokeFamily { family: r.family });
         return invalid();
     }
-    if let Some(r) = g.refresh.get_mut(&h) {
-        r.used = true;
-    }
-    g.model.tokens.retain(|t| t.id != old_tid);
-    g.token_exp.remove(&old_tid);
-    let Some(account) = account_by_id(app, uid).cloned() else {
-        revoke_family(&mut g, &family);
+    tx.apply(Event::RefreshUsed { key });
+    tx.apply(Event::DropToken { id: r.token_id });
+    let Some(account) = account_by_id(app, r.user_id).cloned() else {
+        tx.apply(Event::RevokeFamily { family: r.family });
         return invalid();
     };
-    match issue(app, &mut g, &account, client, &scope, None, Some(family.clone())) {
-        Ok((i, _)) => token_response(app, i, &scope),
-        Err(r) => {
-            revoke_family(&mut g, &family);
-            r
+    match issue(app, tx, &account, client, &r.scope, None, Some(r.family.clone())) {
+        Ok(i) => token_response(app, i, &r.scope),
+        Err(resp) => {
+            tx.apply(Event::RevokeFamily { family: r.family });
+            resp
         }
     }
 }
@@ -727,7 +764,7 @@ fn live_access(app: &App, tok: &str) -> Option<AccessClaims> {
     let tid: u64 = c.jti.parse().ok()?;
     let uid: u64 = c.sub.parse().ok()?;
     let g = app.lock();
-    g.model.tokens.iter().any(|t| t.id == tid && t.user == uid).then_some(c)
+    g.mem.model.tokens.iter().any(|t| t.id == tid && t.user == uid).then_some(c)
 }
 
 async fn userinfo(State(app): State<App>, headers: HeaderMap) -> Response {
@@ -747,6 +784,7 @@ async fn userinfo(State(app): State<App>, headers: HeaderMap) -> Response {
 }
 
 /// RFC 7009: answer 200 whether or not the token was known.
+/// RFC 7009: answer 200 whether or not the token was known.
 async fn revoke(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let Ok(p) = params(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -758,21 +796,17 @@ async fn revoke(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
     let Some(tok) = p.get("token") else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let fam = {
-        let g = app.lock();
-        g.refresh.get(&sha256(tok)).filter(|r| r.client_id == client.client_id).map(|r| r.family.clone())
-    };
-    if let Some(f) = fam {
-        revoke_family(&mut app.lock(), &f);
-    } else if let Ok(c) = app.0.keys.verify::<AccessClaims>(tok, app.issuer(), &client.client_id)
-        && let Ok(tid) = c.jti.parse::<u64>()
-    {
-        revoke_ids(&mut app.lock(), &[tid]);
+    let access = app.0.keys.verify::<AccessClaims>(tok, app.issuer(), &client.client_id).ok();
+    let mut tx = app.tx();
+    let fam = tx.mem().refresh.get(&key_of(tok)).filter(|r| r.client_id == client.client_id).map(|r| r.family.clone());
+    if let Some(family) = fam {
+        tx.apply(Event::RevokeFamily { family });
+    } else if let Some(id) = access.and_then(|c| c.jti.parse::<u64>().ok()) {
+        tx.apply(Event::RevokeToken { id });
     }
-    StatusCode::OK.into_response()
+    tx.finish(StatusCode::OK.into_response())
 }
 
-/// `base64url(sha256(secret))`, the form a client secret takes in the configuration.
 pub fn secret_digest(secret: &str) -> String {
     URL_SAFE_NO_PAD.encode(sha256(secret))
 }

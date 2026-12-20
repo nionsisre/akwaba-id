@@ -12,6 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 /// RFC 7636, 4.1: 43 to 128 characters from the unreserved set.
@@ -46,7 +47,8 @@ pub fn random_code() -> Result<String, getrandom::Error> {
     Ok(URL_SAFE_NO_PAD.encode(b))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a code stands for. Stored under the SHA-256 of the code, never the code itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub client_id: String,
     pub user_id: u64,
@@ -66,7 +68,13 @@ pub enum RedeemError {
     PkceFailed,
 }
 
-#[derive(Default)]
+/// Storage key of a code: `base64url(sha256(code))`. A copy of the store (memory dump,
+/// database file, backup) gives no usable code.
+pub fn code_key(code: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(code.as_bytes()))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeStore {
     live: HashMap<String, Grant>,
     spent: HashMap<String, Grant>,
@@ -75,12 +83,39 @@ pub struct CodeStore {
 /// Default code lifetime, in seconds (RFC 6749 recommends at most 10 minutes).
 pub const CODE_TTL: u64 = 60;
 
+/// Check the request and draw a fresh code, without storing it. Only `S256` challenges
+/// are accepted. Returns the code (for the client), its storage key and its grant.
+pub fn prepare(
+    client_id: &str,
+    user_id: u64,
+    redirect_uri: &str,
+    code_challenge: &str,
+    method: &str,
+    now: u64,
+) -> Result<(String, String, Grant), &'static str> {
+    if method != "S256" {
+        return Err("code_challenge_method must be S256");
+    }
+    if code_challenge.len() != 43 {
+        return Err("malformed code_challenge");
+    }
+    let code = random_code().map_err(|_| "no randomness available")?;
+    let grant = Grant {
+        client_id: client_id.to_owned(),
+        user_id,
+        redirect_uri: redirect_uri.to_owned(),
+        code_challenge: code_challenge.to_owned(),
+        expires_at: now + CODE_TTL,
+    };
+    Ok((code.clone(), code_key(&code), grant))
+}
+
 impl CodeStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Issue a code for an authenticated account. Only `S256` challenges are accepted.
+    /// Issue a code for an authenticated account: `prepare`, then `insert`.
     pub fn issue(
         &mut self,
         client_id: &str,
@@ -90,24 +125,22 @@ impl CodeStore {
         method: &str,
         now: u64,
     ) -> Result<String, &'static str> {
-        if method != "S256" {
-            return Err("code_challenge_method must be S256");
-        }
-        if code_challenge.len() != 43 {
-            return Err("malformed code_challenge");
-        }
-        let code = random_code().map_err(|_| "no randomness available")?;
-        self.live.insert(
-            code.clone(),
-            Grant {
-                client_id: client_id.to_owned(),
-                user_id,
-                redirect_uri: redirect_uri.to_owned(),
-                code_challenge: code_challenge.to_owned(),
-                expires_at: now + CODE_TTL,
-            },
-        );
+        let (code, key, grant) = prepare(client_id, user_id, redirect_uri, code_challenge, method, now)?;
+        self.insert(key, grant);
         Ok(code)
+    }
+
+    /// Store a prepared grant under its key.
+    pub fn insert(&mut self, key: String, grant: Grant) {
+        self.live.insert(key, grant);
+    }
+
+    /// Move a live code to the spent set (no effect on an unknown or spent key). This is
+    /// exactly the change `redeem` makes to the store, whatever its outcome.
+    pub fn spend(&mut self, key: &str) {
+        if let Some(g) = self.live.remove(key) {
+            self.spent.insert(key.to_owned(), g);
+        }
     }
 
     /// Redeem a code at the token endpoint. Whatever the outcome, a live code is spent:
@@ -120,11 +153,12 @@ impl CodeStore {
         verifier: &str,
         now: u64,
     ) -> Result<Grant, RedeemError> {
-        if let Some(g) = self.spent.get(code) {
+        let key = code_key(code);
+        if let Some(g) = self.spent.get(&key) {
             return Err(RedeemError::Replay { user_id: g.user_id, client_id: g.client_id.clone() });
         }
-        let g = self.live.remove(code).ok_or(RedeemError::UnknownCode)?;
-        self.spent.insert(code.to_owned(), g.clone());
+        let g = self.live.get(&key).cloned().ok_or(RedeemError::UnknownCode)?;
+        self.spend(&key);
         if now >= g.expires_at {
             return Err(RedeemError::Expired);
         }
@@ -140,7 +174,7 @@ impl CodeStore {
         Ok(g)
     }
 
-    /// Forget spent codes older than their expiry plus `keep` seconds.
+    /// Forget spent codes older than their expiry plus `keep` seconds, and expired live codes.
     pub fn purge(&mut self, now: u64, keep: u64) {
         self.spent.retain(|_, g| g.expires_at + keep > now);
         self.live.retain(|_, g| g.expires_at > now);
@@ -212,6 +246,25 @@ mod tests {
             assert_eq!(s.redeem(&code, client, ru, v, now), Err(err));
             assert!(matches!(s.redeem(&code, "c1", RU, V, 1010), Err(RedeemError::Replay { .. })));
         }
+    }
+
+    #[test]
+    fn store_never_holds_the_code() {
+        let mut s = CodeStore::new();
+        let code = s.issue("c1", 4, RU, C, "S256", 1000).unwrap();
+        let dump = format!("{s:?}");
+        assert!(!dump.contains(&code));
+        assert!(dump.contains(&code_key(&code)));
+    }
+
+    #[test]
+    fn spend_is_what_redeem_does_to_the_store() {
+        let mut a = CodeStore::new();
+        let code = a.issue("c1", 4, RU, C, "S256", 1000).unwrap();
+        let mut b = a.clone();
+        let _ = a.redeem(&code, "c2", RU, V, 1010);
+        b.spend(&code_key(&code));
+        assert_eq!(a, b);
     }
 
     #[test]

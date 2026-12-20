@@ -63,7 +63,16 @@ redirected; `iss` in every authorization response (RFC 9207); a replayed code re
 what it issued; refresh tokens rotate and reuse of a spent one revokes the whole
 family; repeated parameters are refused; Argon2id passwords with equal work for
 unknown logins; a sign-in form is dropped after five wrong passwords; `no-store`,
-CSP and anti-framing headers. Storage is in memory for now.
+CSP and anti-framing headers.
+
+State is a journal of events applied by a single function, live and on replay, so
+the state rebuilt after a restart is the state before it; for the authorization model
+the journal is a trace of `(actor, action)` steps, the object the confinement theorem
+speaks about. With a database (SQLite, WAL, `synchronous=FULL`, file mode 0600) a
+request is answered only once its events are on disk; snapshots compact the journal.
+Nothing secret is stored: codes, refresh tokens and sign-in requests are kept as
+SHA-256 digests, signed tokens are never stored. Every end-to-end test runs on a
+database and finally checks that the state rebuilt from it equals the live state.
 
 ```
 server gen-key signing.key

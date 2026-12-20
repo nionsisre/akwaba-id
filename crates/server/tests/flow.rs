@@ -31,18 +31,34 @@ struct T {
     router: Router,
     clock: Arc<AtomicU64>,
     verify_keys: KeySet,
+    db: String,
+}
+
+/// Every test runs on a database. At the end, the state rebuilt from the database
+/// must equal the live state: replay is exact, whatever the test did.
+impl Drop for T {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let again = open(&self.db, self.clock.clone());
+            assert!(self.app.same_state(&again), "state rebuilt from the database differs from the live state");
+        }
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", self.db));
+        }
+    }
 }
 
 fn policy(level: u64, _: Perm) -> bool {
     level <= 10
 }
 
-fn setup() -> T {
-    let seed = [7u8; 32];
+const SEED: [u8; 32] = [7u8; 32];
+
+fn config() -> Config {
     let pw = server::hash_password("correct horse").unwrap();
     let mut secret = [0u8; 32];
     secret.copy_from_slice(&sha2_digest(SECRET));
-    let cfg = Config {
+    Config {
         issuer: ISS.into(),
         clients: vec![
             Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None },
@@ -56,18 +72,36 @@ fn setup() -> T {
         access_ttl: 300,
         id_ttl: 300,
         refresh_ttl: 86400,
-    };
-    let model = authz::State {
+    }
+}
+
+fn model() -> authz::State {
+    authz::State {
         users: vec![OPERATOR, ALICE, BOB],
         org_apps: vec![(7, 1), (7, 2)],
         app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3)],
         tokens: vec![],
-    };
+    }
+}
+
+fn open(db: &str, clock: Arc<AtomicU64>) -> App {
+    let keys = KeySet::new(SignKey::from_seed(&SEED).unwrap());
+    App::open(config(), keys, model(), Arc::new(move || clock.load(Ordering::SeqCst)), db).unwrap()
+}
+
+fn setup() -> T {
+    let mut r = [0u8; 8];
+    getrandom::fill(&mut r).unwrap();
+    let db = std::env::temp_dir().join(format!("idp-test-{}.db", u64::from_le_bytes(r))).to_string_lossy().into_owned();
     let clock = Arc::new(AtomicU64::new(1_900_000_000));
-    let c2 = clock.clone();
-    let app = App::new(cfg, KeySet::new(SignKey::from_seed(&seed).unwrap()), model, Arc::new(move || c2.load(Ordering::SeqCst)))
-        .unwrap();
-    T { router: server::router(app.clone()), app, clock, verify_keys: KeySet::new(SignKey::from_seed(&seed).unwrap()) }
+    let app = open(&db, clock.clone());
+    T { router: server::router(app.clone()), app, clock, verify_keys: KeySet::new(SignKey::from_seed(&SEED).unwrap()), db }
+}
+
+/// Stop the server and start a new one on the same database.
+fn restart(t: &mut T) {
+    t.app = open(&t.db, t.clock.clone());
+    t.router = server::router(t.app.clone());
 }
 
 fn sha2_digest(s: &str) -> Vec<u8> {
@@ -415,4 +449,113 @@ async fn security_headers_on_every_page() {
     assert!(r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
     assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(r.headers[header::REFERRER_POLICY], "no-referrer");
+}
+
+#[tokio::test]
+async fn restart_keeps_tokens_codes_forms_and_replay_detection() {
+    let mut t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let q2 = sign_in(&t, "web", "alice").await;
+    let form = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
+    restart(&mut t);
+    // Access token still live, refresh still valid, pending form and unredeemed code survive.
+    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::OK);
+    let r = post(&t, "/authorize", &[("request", &form), ("login", "alice"), ("password", "correct horse")], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(exchange(&t, &q2["code"]).await.status, StatusCode::OK);
+    // A code redeemed before the restart is still recognised as replayed after it.
+    assert_eq!(exchange(&t, &q["code"]).await.json()["error"], "invalid_grant");
+    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    restart(&mut t);
+    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn refresh_reuse_detected_across_a_restart() {
+    let mut t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v1 = exchange(&t, &q["code"]).await.json();
+    let rt1 = v1["refresh_token"].as_str().unwrap().to_owned();
+    let v2 = refresh(&t, &rt1).await.json();
+    restart(&mut t);
+    assert_eq!(refresh(&t, &rt1).await.json()["error"], "invalid_grant");
+    assert_eq!(userinfo(&t, v2["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn admin_changes_survive_a_restart() {
+    let mut t = setup();
+    assert!(t.app.admin(&|l: u64, _| l <= 1, &OPERATOR, &Action::DisableApp { org: 7, client: 1 }));
+    restart(&mut t);
+    let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
+    let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "correct horse")], None).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
+}
+
+#[tokio::test]
+async fn code_replay_after_refresh_revokes_the_rotated_tokens() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v1 = exchange(&t, &q["code"]).await.json();
+    let v2 = refresh(&t, v1["refresh_token"].as_str().unwrap()).await.json();
+    assert_eq!(exchange(&t, &q["code"]).await.json()["error"], "invalid_grant");
+    assert_eq!(userinfo(&t, v2["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refresh(&t, v2["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn revoking_an_accounts_tokens_also_kills_its_refresh_tokens() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    assert!(t.app.admin(&policy, &OPERATOR, &Action::RevokeTokens { target: 4 }));
+    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn an_unrelated_admin_action_does_not_sign_anyone_out() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    t.clock.fetch_add(301, Ordering::SeqCst); // access token expired, refresh token still valid
+    let _ = refresh(&t, "junk").await;
+    assert!(t.app.admin(&|l: u64, _| l <= 1, &OPERATOR, &Action::EnableApp { org: 8, client: 1 }));
+    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_database_holds_no_usable_secret() {
+    let t = setup();
+    let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
+    let q = sign_in(&t, "web", "alice").await;
+    let q2 = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let mut bytes = Vec::new();
+    for ext in ["", "-wal"] {
+        if let Ok(b) = std::fs::read(format!("{}{ext}", t.db)) {
+            bytes.extend(b);
+        }
+    }
+    let hay = String::from_utf8_lossy(&bytes);
+    assert!(hay.contains("alice") || hay.contains("\"challenge\""), "database should contain the journal");
+    for secret in [
+        id.as_str(),
+        q["code"].as_str(),
+        q2["code"].as_str(),
+        v["refresh_token"].as_str().unwrap(),
+        v["access_token"].as_str().unwrap(),
+    ] {
+        assert!(!hay.contains(secret), "secret found in the database file");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_database_is_private_to_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = setup();
+    let mode = std::fs::metadata(&t.db).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
 }

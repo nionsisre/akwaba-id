@@ -6,5 +6,12 @@ license.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+# Serialization of the model's data, for storage. No effect on decisions.
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
 [lints]
 workspace = true
