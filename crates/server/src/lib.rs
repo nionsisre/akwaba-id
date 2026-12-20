@@ -2,7 +2,8 @@
 //!
 //! Endpoints: `/authorize` (sign-in form, then a code bound to PKCE `S256`), `/token`
 //! (code exchange, refresh with rotation), `/userinfo`, `/revoke` (RFC 7009), `/jwks`
-//! and `/.well-known/openid-configuration`.
+//! and `/.well-known/openid-configuration`; with an administration client configured,
+//! `/admin/state` and `/admin/actions` (see `admin_state`).
 //!
 //! Every sign-in goes through the proved authorization model: a token is issued only
 //! when `authz::authorize` accepts `Action::Login`, and its ranks are the ones
@@ -75,6 +76,39 @@ pub struct Config {
     pub access_ttl: u64,
     pub id_ttl: u64,
     pub refresh_ttl: u64,
+    /// Administration API; `None` leaves `/admin` unrouted.
+    pub admin: Option<AdminConfig>,
+}
+
+/// The administration API accepts access tokens issued to one registered client, the
+/// administration console. Who may sign in to it is decided by the model like for any
+/// application; what each account may change is decided by `authz::authorize` under
+/// `policy`.
+#[derive(Clone, Debug)]
+pub struct AdminConfig {
+    pub client_id: String,
+    pub policy: LevelPolicy,
+}
+
+/// A permission is held by every account whose level is at most the threshold (smaller
+/// levels are more powerful). The model's properties are proved for every policy, so
+/// for this one too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelPolicy {
+    pub manage_users: u64,
+    pub manage_org_apps: u64,
+    pub manage_app_roles: u64,
+}
+
+impl authz::Policy for LevelPolicy {
+    fn allows(&self, level: u64, perm: authz::Perm) -> bool {
+        level
+            <= match perm {
+                authz::Perm::ManageUsers => self.manage_users,
+                authz::Perm::ManageOrgApps => self.manage_org_apps,
+                authz::Perm::ManageAppRoles => self.manage_app_roles,
+            }
+    }
 }
 
 /// Seconds since the Unix epoch; replaceable in tests.
@@ -306,8 +340,11 @@ fn with_query(base: &str, pairs: &[(&str, &str)]) -> String {
 }
 
 pub fn router(app: App) -> Router {
-    Router::new()
-        .route("/.well-known/openid-configuration", get(discovery))
+    let mut r = Router::new();
+    if app.0.cfg.admin.is_some() {
+        r = r.route("/admin/state", get(admin_state)).route("/admin/actions", axum::routing::post(admin_action));
+    }
+    r.route("/.well-known/openid-configuration", get(discovery))
         .route("/jwks", get(jwks))
         .route("/authorize", get(authorize_get).post(authorize_post))
         .route("/token", axum::routing::post(token))
@@ -784,7 +821,6 @@ async fn userinfo(State(app): State<App>, headers: HeaderMap) -> Response {
 }
 
 /// RFC 7009: answer 200 whether or not the token was known.
-/// RFC 7009: answer 200 whether or not the token was known.
 async fn revoke(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let Ok(p) = params(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -805,6 +841,104 @@ async fn revoke(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
         tx.apply(Event::RevokeToken { id });
     }
     tx.finish(StatusCode::OK.into_response())
+}
+
+// ---------------------------------------------------------------- /admin
+
+/// The account acting on the administration API: the bearer token must be a live
+/// access token issued to the administration client, and its subject must name exactly
+/// one account of the model.
+fn admin_actor(app: &App, headers: &HeaderMap) -> Result<User, Response> {
+    let admin = app.0.cfg.admin.as_ref().ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+    let tok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .ok_or_else(|| bearer_error("invalid_request"))?;
+    let c = live_access(app, tok.trim()).filter(|c| c.aud == admin.client_id).ok_or_else(|| bearer_error("invalid_token"))?;
+    let uid: u64 = c.sub.parse().map_err(|_| bearer_error("invalid_token"))?;
+    let g = app.lock();
+    let mut it = g.mem.model.users.iter().filter(|u| u.id == uid);
+    match (it.next(), it.next()) {
+        (Some(u), None) => Ok(*u),
+        _ => Err(bearer_error("invalid_token")),
+    }
+}
+
+fn admin_error(status: StatusCode, error: &str) -> Response {
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
+fn sees(a: &User, sc: authz::Scope) -> bool {
+    match a.scope {
+        authz::Scope::Central => true,
+        authz::Scope::Org(o) => sc == authz::Scope::Org(o),
+    }
+}
+
+/// `GET /admin/state`: the part of the model the acting account covers. An operator
+/// sees everything; an organization account sees its organization's accounts, enabled
+/// applications and their roles. Token contents are never shown, only how many each
+/// account holds.
+async fn admin_state(State(app): State<App>, headers: HeaderMap) -> Response {
+    let actor = match admin_actor(&app, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let g = app.lock();
+    let m = &g.mem.model;
+    let users: Vec<&User> = m.users.iter().filter(|v| sees(&actor, v.scope)).collect();
+    let ids: Vec<u64> = users.iter().map(|v| v.id).collect();
+    let users: Vec<Value> = users
+        .iter()
+        .map(|v| {
+            let login = app.0.cfg.accounts.iter().find(|a| a.user == **v).map(|a| a.login.clone());
+            let live = m.tokens.iter().filter(|t| t.user == v.id).count();
+            json!({ "id": v.id, "scope": v.scope, "level": v.level, "login": login, "live_tokens": live })
+        })
+        .collect();
+    let org_apps: Vec<_> = m.org_apps.iter().filter(|(o, _)| sees(&actor, authz::Scope::Org(*o))).collect();
+    let app_roles: Vec<_> = m.app_roles.iter().filter(|(u, _, _)| ids.contains(u)).collect();
+    Json(json!({
+        "actor": { "id": actor.id, "scope": actor.scope, "level": actor.level },
+        "users": users,
+        "org_apps": org_apps,
+        "app_roles": app_roles,
+    }))
+    .into_response()
+}
+
+/// `POST /admin/actions`: one action of the model, as JSON (for example
+/// `{"GrantRole":{"target":4,"client":1,"rank":2}}`). It is applied only if
+/// `authz::authorize` accepts it for the acting account; then it is stored before the
+/// answer. Sign-in (`Login`) is not an administrative action and is refused.
+async fn admin_action(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let actor = match admin_actor(&app, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(admin) = app.0.cfg.admin.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ct_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")));
+    if !ct_json {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(act) = serde_json::from_slice::<Action>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if matches!(act, Action::Login { .. }) {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let mut tx = app.tx();
+    if !authz::authorize(&admin.policy, &tx.mem().model, &actor, &act) {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    tx.apply(Event::Model { actor, act });
+    tx.finish(Json(json!({ "applied": true })).into_response())
 }
 
 pub fn secret_digest(secret: &str) -> String {

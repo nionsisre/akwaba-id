@@ -13,7 +13,7 @@ use authz::{Scope, User};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
-use server::{Account, App, Client, Config};
+use server::{Account, AdminConfig, App, Client, Config, LevelPolicy};
 use std::io::Read;
 
 #[derive(Deserialize)]
@@ -37,6 +37,19 @@ struct FileConfig {
     org_apps: Vec<(u64, u64)>,
     #[serde(default)]
     app_roles: Vec<(u64, u64, u64)>,
+    /// Administration API; absent, `/admin` is not served.
+    admin: Option<FileAdmin>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileAdmin {
+    /// A registered client: the administration console.
+    client_id: String,
+    /// Largest account level holding each permission (smaller is more powerful).
+    manage_users: u64,
+    manage_org_apps: u64,
+    manage_app_roles: u64,
 }
 
 fn d_access() -> u64 {
@@ -108,8 +121,23 @@ fn load(path: &str) -> Result<(App, String), String> {
         app_roles: f.app_roles,
         tokens: Vec::new(),
     };
+    let admin = match f.admin {
+        Some(a) => {
+            if !clients.iter().any(|c| c.client_id == a.client_id) {
+                return Err(format!("admin client {} is not a registered client", a.client_id));
+            }
+            let policy = LevelPolicy {
+                manage_users: a.manage_users,
+                manage_org_apps: a.manage_org_apps,
+                manage_app_roles: a.manage_app_roles,
+            };
+            Some(AdminConfig { client_id: a.client_id, policy })
+        }
+        None => None,
+    };
     let cfg = Config {
         issuer: f.issuer,
+        admin,
         clients,
         accounts,
         access_ttl: f.access_ttl,

@@ -8,7 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http_body_util::BodyExt;
 use serde_json::Value;
-use server::{Account, App, Client, Config};
+use server::{Account, AdminConfig, App, Client, Config, LevelPolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +25,8 @@ const SECRET: &str = "backend-secret-value";
 const OPERATOR: User = User { id: 1, scope: Scope::Central, level: 1 };
 const ALICE: User = User { id: 4, scope: Scope::Org(7), level: 20 };
 const BOB: User = User { id: 3, scope: Scope::Org(8), level: 20 };
+/// Administrator of organization 7.
+const CAROL: User = User { id: 5, scope: Scope::Org(7), level: 5 };
 
 struct T {
     app: App,
@@ -63,23 +65,29 @@ fn config() -> Config {
         clients: vec![
             Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None },
             Client { client_id: "backend".into(), num: 2, redirect_uris: vec![RU.into()], secret_sha256: Some(secret) },
+            Client { client_id: "console".into(), num: 3, redirect_uris: vec![RU.into()], secret_sha256: None },
         ],
         accounts: vec![
             Account { login: "operator".into(), password_hash: pw.clone(), user: OPERATOR, email: None },
             Account { login: "alice".into(), password_hash: pw.clone(), user: ALICE, email: Some("alice@example.org".into()) },
-            Account { login: "bob".into(), password_hash: pw, user: BOB, email: None },
+            Account { login: "bob".into(), password_hash: pw.clone(), user: BOB, email: None },
+            Account { login: "carol".into(), password_hash: pw, user: CAROL, email: None },
         ],
         access_ttl: 300,
         id_ttl: 300,
         refresh_ttl: 86400,
+        admin: Some(AdminConfig {
+            client_id: "console".into(),
+            policy: LevelPolicy { manage_users: 10, manage_org_apps: 10, manage_app_roles: 10 },
+        }),
     }
 }
 
 fn model() -> authz::State {
     authz::State {
-        users: vec![OPERATOR, ALICE, BOB],
-        org_apps: vec![(7, 1), (7, 2)],
-        app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3)],
+        users: vec![OPERATOR, ALICE, BOB, CAROL],
+        org_apps: vec![(7, 1), (7, 2), (7, 3)],
+        app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3), (5, 1, 5)],
         tokens: vec![],
     }
 }
@@ -188,13 +196,40 @@ async fn sign_in(t: &T, client: &str, login: &str) -> HashMap<String, String> {
 }
 
 async fn exchange(t: &T, code: &str) -> Resp {
+    exchange_for(t, "web", code).await
+}
+
+async fn exchange_for(t: &T, client: &str, code: &str) -> Resp {
     post(
         t,
         "/token",
-        &[("grant_type", "authorization_code"), ("client_id", "web"), ("code", code), ("redirect_uri", RU), ("code_verifier", VERIFIER)],
+        &[("grant_type", "authorization_code"), ("client_id", client), ("code", code), ("redirect_uri", RU), ("code_verifier", VERIFIER)],
         None,
     )
     .await
+}
+
+/// Sign `login` in to `client` and return the access token.
+async fn access_for(t: &T, client: &str, login: &str) -> String {
+    let q = sign_in(t, client, login).await;
+    let r = exchange_for(t, client, &q["code"]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.json()["access_token"].as_str().unwrap().to_owned()
+}
+
+async fn admin_get(t: &T, token: Option<&str>) -> Resp {
+    let mut b = Request::get("/admin/state");
+    if let Some(tok) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    send(t, b.body(Body::empty()).unwrap()).await
+}
+
+async fn admin_post(t: &T, token: &str, body: &str) -> Resp {
+    let b = Request::post("/admin/actions")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    send(t, b.body(Body::from(body.to_owned())).unwrap()).await
 }
 
 async fn userinfo(t: &T, access: &str) -> Resp {
@@ -558,4 +593,140 @@ async fn the_database_is_private_to_its_owner() {
     let t = setup();
     let mode = std::fs::metadata(&t.db).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+// ---------------------------------------------------------------- administration API
+
+#[tokio::test]
+async fn admin_api_takes_only_live_tokens_of_the_console() {
+    let t = setup();
+    assert_eq!(admin_get(&t, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(admin_get(&t, Some("not-a-token")).await.status, StatusCode::UNAUTHORIZED);
+    // A valid token, but issued to another application.
+    let web = access_for(&t, "web", "carol").await;
+    assert_eq!(admin_get(&t, Some(&web)).await.status, StatusCode::UNAUTHORIZED);
+    // A console token works until it is revoked.
+    let console = access_for(&t, "console", "carol").await;
+    assert_eq!(admin_get(&t, Some(&console)).await.status, StatusCode::OK);
+    let r = post(&t, "/revoke", &[("client_id", "console"), ("token", &console)], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(admin_get(&t, Some(&console)).await.status, StatusCode::UNAUTHORIZED);
+    // Bob's organization has not enabled the console: the model refuses the sign-in.
+    let r = get(&t, &authorize_uri("console", &[])).await;
+    let id = request_id(&r.body);
+    let r = post(&t, "/authorize", &[("request", &id), ("login", "bob"), ("password", "correct horse")], None).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
+}
+
+#[tokio::test]
+async fn operator_enables_an_application_and_the_next_sign_in_sees_it() {
+    let t = setup();
+    // Bob holds rank 3 on application 1, but his organization has not enabled it.
+    let r = get(&t, &authorize_uri("web", &[])).await;
+    let id = request_id(&r.body);
+    let r = post(&t, "/authorize", &[("request", &id), ("login", "bob"), ("password", "correct horse")], None).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
+
+    let op = access_for(&t, "console", "operator").await;
+    let r = admin_post(&t, &op, r#"{"EnableApp":{"org":8,"client":1}}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["applied"], true);
+
+    let tok = access_for(&t, "web", "bob").await;
+    let at: AccessClaims = t.verify_keys.verify(&tok, ISS, "web").unwrap();
+    assert_eq!(at.ranks, vec![3]);
+}
+
+#[tokio::test]
+async fn organization_administrator_is_confined_to_its_organization() {
+    let mut t = setup();
+    let carol = access_for(&t, "console", "carol").await;
+
+    // Sees its own organization only.
+    let v = admin_get(&t, Some(&carol)).await.json();
+    let mut ids: Vec<u64> = v["users"].as_array().unwrap().iter().map(|u| u["id"].as_u64().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, vec![4, 5]);
+    assert!(v["org_apps"].as_array().unwrap().iter().all(|x| x[0] == 7));
+    assert!(v["app_roles"].as_array().unwrap().iter().all(|x| x[0] == 4 || x[0] == 5));
+    assert!(!v.to_string().contains("ranks"), "token contents are never shown");
+
+    // Outside its organization, or above its own rank: refused, nothing changes.
+    for body in [
+        r#"{"GrantRole":{"target":3,"client":1,"rank":1}}"#,
+        r#"{"Invite":{"id":9,"scope":{"Org":8},"level":20}}"#,
+        r#"{"Invite":{"id":9,"scope":"Central","level":20}}"#,
+        r#"{"Invite":{"id":9,"scope":{"Org":7},"level":1}}"#,
+        r#"{"GrantRole":{"target":4,"client":1,"rank":6}}"#,
+        r#"{"EnableApp":{"org":8,"client":2}}"#,
+        r#"{"DeleteUser":{"target":1}}"#,
+        r#"{"DeleteUser":{"target":5}}"#,
+    ] {
+        let r = admin_post(&t, &carol, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}");
+    }
+    assert_eq!(admin_get(&t, Some(&carol)).await.json(), v);
+
+    // Within both: applied, and kept across a restart.
+    let r = admin_post(&t, &carol, r#"{"GrantRole":{"target":4,"client":1,"rank":5}}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    restart(&mut t);
+    let tok = access_for(&t, "web", "alice").await;
+    let mut ranks = t.verify_keys.verify::<AccessClaims>(&tok, ISS, "web").unwrap().ranks;
+    ranks.sort();
+    assert_eq!(ranks, vec![2, 5]);
+}
+
+#[tokio::test]
+async fn accounts_without_the_permission_change_nothing() {
+    let t = setup();
+    // Alice may sign in to the console, but level 20 holds no permission.
+    let alice = access_for(&t, "console", "alice").await;
+    assert_eq!(admin_get(&t, Some(&alice)).await.status, StatusCode::OK);
+    let r = admin_post(&t, &alice, r#"{"RevokeTokens":{"target":4}}"#).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn malformed_or_non_administrative_actions_are_refused() {
+    let t = setup();
+    let op = access_for(&t, "console", "operator").await;
+    for body in ["", "{}", "not json", r#"{"Login":{"client":1,"token_id":77}}"#, r#"{"GrantRole":{"target":4}}"#] {
+        let r = admin_post(&t, &op, body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    // A form post (what a cross-site page can send without a preflight) is refused.
+    let r = post(&t, "/admin/actions", &[("x", "y")], Some(format!("Bearer {op}"))).await;
+    assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn deleting_an_account_signs_it_out_everywhere() {
+    let t = setup();
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let access = v["access_token"].as_str().unwrap().to_owned();
+    let rt = v["refresh_token"].as_str().unwrap().to_owned();
+    assert_eq!(userinfo(&t, &access).await.status, StatusCode::OK);
+
+    let op = access_for(&t, "console", "operator").await;
+    let r = admin_post(&t, &op, r#"{"DeleteUser":{"target":4}}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    assert_eq!(userinfo(&t, &access).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refresh(&t, &rt).await.status, StatusCode::BAD_REQUEST);
+    let r = get(&t, &authorize_uri("web", &[])).await;
+    let id = request_id(&r.body);
+    let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "correct horse")], None).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
+}
+
+#[tokio::test]
+async fn without_an_administration_client_there_is_no_admin_route() {
+    let mut cfg = config();
+    cfg.admin = None;
+    let keys = KeySet::new(SignKey::from_seed(&SEED).unwrap());
+    let app = App::new(cfg, keys, model(), Arc::new(|| 1_900_000_000)).unwrap();
+    let r = server::router(app).oneshot(Request::get("/admin/state").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }

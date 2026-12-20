@@ -74,6 +74,25 @@ Nothing secret is stored: codes, refresh tokens and sign-in requests are kept as
 SHA-256 digests, signed tokens are never stored. Every end-to-end test runs on a
 database and finally checks that the state rebuilt from it equals the live state.
 
+Administration goes through the same model. With an `admin` section naming a
+registered client (the console) and a level threshold per permission, the server
+serves `GET /admin/state` and `POST /admin/actions`. The bearer must be a live access
+token issued to the console, so who may administer is first decided by the model's
+`Login`; each action (`Invite`, `EnableApp`, `GrantRole`, `DeleteUser`, ...) is then
+applied only if `authorize` accepts it for that account, and stored before the answer.
+An organization administrator sees and changes only its organization and cannot grant
+above its own rank, as the theorems state. Actions are JSON only, which a cross-site
+form cannot send.
+
+```json
+"admin": { "client_id": "console", "manage_users": 10, "manage_org_apps": 0, "manage_app_roles": 10 }
+```
+
+```
+curl -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' \
+     -d '{"GrantRole":{"target":4,"client":1,"rank":2}}' https://id.example/admin/actions
+```
+
 ```
 server gen-key signing.key
 printf %s 'password' | server hash-password
