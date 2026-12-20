@@ -84,6 +84,18 @@ An organization administrator sees and changes only its organization and cannot 
 above its own rank, as the theorems state. Actions are JSON only, which a cross-site
 form cannot send.
 
+Credentials live in the same journal. The accounts of the configuration are stored
+on first start; afterwards `POST /admin/credentials` creates or resets an account's
+login, password and e-mail, and signs it out everywhere. It is allowed exactly when
+the model would let the acting account revoke the target's tokens, so an organization
+administrator can never take over an operator or another organization's account by
+resetting its password. `POST /account/password` lets an account change its own
+password with its current one; a wrong current password burns the token presented,
+so a stolen token gives one guess. Passwords are stored only as Argon2id hashes, of 12
+characters at least. When credentials change or an account is deleted, the journal
+is compacted and the write-ahead log truncated, with SQLite's `secure_delete`: no old
+hash and no deleted account's e-mail stays in the database files.
+
 ```json
 "admin": { "client_id": "console", "manage_users": 10, "manage_org_apps": 0, "manage_app_roles": 10 }
 ```

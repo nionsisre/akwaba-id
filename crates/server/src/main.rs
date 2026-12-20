@@ -151,8 +151,8 @@ fn load(path: &str) -> Result<(App, String), String> {
             App::new(cfg, keys, model, server::system_clock())?
         }
     };
-    for login in app.unknown_accounts() {
-        eprintln!("warning: account {login} is not in the stored model and cannot sign in");
+    for login in app.ignored_accounts() {
+        eprintln!("warning: account {login} differs from the stored one; the stored one is used");
     }
     Ok((app, f.bind))
 }

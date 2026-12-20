@@ -44,6 +44,8 @@ impl Store {
         let conn = Connection::open(path).map_err(err)?;
         conn.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
         conn.pragma_update(None, "synchronous", "FULL").map_err(err)?;
+        // Deleted content is overwritten with zeros, not left in free pages.
+        conn.pragma_update(None, "secure_delete", "ON").map_err(err)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -131,6 +133,16 @@ impl Store {
         tx.commit().map_err(err)?;
         self.since_snapshot = 0;
         Ok(())
+    }
+}
+
+impl Store {
+    /// Compact, then checkpoint the write-ahead log into the database and truncate it:
+    /// afterwards no superseded event (an old password hash, a deleted account's
+    /// e-mail) is left anywhere in the database files.
+    pub fn erase_history(&mut self, mem: &Mem) -> Result<(), String> {
+        self.compact(mem)?;
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).map_err(err)
     }
 }
 

@@ -3,7 +3,8 @@
 //! Endpoints: `/authorize` (sign-in form, then a code bound to PKCE `S256`), `/token`
 //! (code exchange, refresh with rotation), `/userinfo`, `/revoke` (RFC 7009), `/jwks`
 //! and `/.well-known/openid-configuration`; with an administration client configured,
-//! `/admin/state` and `/admin/actions` (see `admin_state`).
+//! `/admin/state`, `/admin/actions` and `/admin/credentials` (see `admin_state`);
+//! `/account/password` for an account to change its own password.
 //!
 //! Every sign-in goes through the proved authorization model: a token is issued only
 //! when `authz::authorize` accepts `Action::Login`, and its ranks are the ones
@@ -37,7 +38,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use journal::{CodeMeta, Event, Issued, Mem, Pending, Refresh};
+use journal::{CodeMeta, Cred, Event, Issued, Mem, Pending, Refresh};
 use oidc_core::RedeemError;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -59,7 +60,9 @@ pub struct Client {
     pub secret_sha256: Option<[u8; 32]>,
 }
 
-/// A sign-in identity tied to an account of the authorization model.
+/// A sign-in identity tied to an account of the authorization model. Accounts of the
+/// configuration are stored on first start; afterwards credentials are managed through
+/// `/admin/credentials` and `/account/password`.
 #[derive(Clone, Debug)]
 pub struct Account {
     pub login: String,
@@ -185,6 +188,20 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Commit, then remove every superseded event from storage (see
+    /// `Store::erase_history`), then answer `r`. Used when credentials change or an
+    /// account is deleted. If erasing fails the change is still stored and the answer
+    /// is 500, so the caller knows the history may remain.
+    fn finish_erasing(mut self, r: Response) -> Response {
+        let fail = || oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        if self.flush().is_err() {
+            return fail();
+        }
+        let inner = &mut *self.g;
+        let erased = inner.store.as_mut().is_none_or(|store| store.erase_history(&inner.mem).is_ok());
+        if erased { r } else { fail() }
+    }
+
     /// Commit, then answer `r`, or 500 if the events could not be stored.
     fn finish(mut self, r: Response) -> Response {
         match self.flush() {
@@ -205,7 +222,9 @@ impl App {
     /// (accounts, enabled applications, roles).
     pub fn new(cfg: Config, keys: KeySet, model: authz::State, clock: Clock) -> Result<Self, String> {
         let mut mem = Mem::default();
-        journal::apply(&mut mem, &Event::Seed(model));
+        for ev in seed_events(&cfg, model) {
+            journal::apply(&mut mem, &ev);
+        }
         Self::build(cfg, keys, clock, mem, None)
     }
 
@@ -214,9 +233,11 @@ impl App {
     pub fn open(cfg: Config, keys: KeySet, model: authz::State, clock: Clock, path: &str) -> Result<Self, String> {
         let (mut store, mut mem, empty) = Store::open(path)?;
         if empty {
-            let ev = Event::Seed(model);
-            store.append(std::slice::from_ref(&ev))?;
-            journal::apply(&mut mem, &ev);
+            let evs = seed_events(&cfg, model);
+            store.append(&evs)?;
+            for ev in &evs {
+                journal::apply(&mut mem, ev);
+            }
         }
         Self::build(cfg, keys, clock, mem, Some(store))
     }
@@ -237,11 +258,17 @@ impl App {
         tx.flush().is_ok()
     }
 
-    /// Accounts of the configuration that the stored model does not know (they cannot
-    /// sign in until invited through the model).
-    pub fn unknown_accounts(&self) -> Vec<String> {
+    /// Accounts of the configuration that differ from the stored ones: after the first
+    /// start the stored credentials and model win, so these entries are ignored.
+    pub fn ignored_accounts(&self) -> Vec<String> {
         let g = self.lock();
-        self.0.cfg.accounts.iter().filter(|a| !g.mem.model.users.contains(&a.user)).map(|a| a.login.clone()).collect()
+        self.0
+            .cfg
+            .accounts
+            .iter()
+            .filter(|a| g.mem.accounts.get(&a.login) != Some(&cred_of(a)) || !g.mem.model.users.contains(&a.user))
+            .map(|a| a.login.clone())
+            .collect()
     }
 
     #[doc(hidden)]
@@ -270,6 +297,25 @@ impl App {
 
     fn client(&self, id: &str) -> Option<&Client> {
         self.0.cfg.clients.iter().find(|c| c.client_id == id)
+    }
+}
+
+fn cred_of(a: &Account) -> Cred {
+    Cred { user_id: a.user.id, password_hash: a.password_hash.clone(), email: a.email.clone() }
+}
+
+fn seed_events(cfg: &Config, model: authz::State) -> Vec<Event> {
+    let mut v = vec![Event::Seed(model)];
+    v.extend(cfg.accounts.iter().map(|a| Event::AccountSet { login: a.login.clone(), cred: cred_of(a) }));
+    v
+}
+
+/// The account of the model carrying identifier `uid`, if exactly one does.
+fn model_user(m: &Mem, uid: u64) -> Option<User> {
+    let mut it = m.model.users.iter().filter(|u| u.id == uid);
+    match (it.next(), it.next()) {
+        (Some(u), None) => Some(*u),
+        _ => None,
     }
 }
 
@@ -342,9 +388,13 @@ fn with_query(base: &str, pairs: &[(&str, &str)]) -> String {
 pub fn router(app: App) -> Router {
     let mut r = Router::new();
     if app.0.cfg.admin.is_some() {
-        r = r.route("/admin/state", get(admin_state)).route("/admin/actions", axum::routing::post(admin_action));
+        r = r
+            .route("/admin/state", get(admin_state))
+            .route("/admin/actions", axum::routing::post(admin_action))
+            .route("/admin/credentials", axum::routing::post(admin_credentials));
     }
-    r.route("/.well-known/openid-configuration", get(discovery))
+    r.route("/account/password", axum::routing::post(account_password))
+        .route("/.well-known/openid-configuration", get(discovery))
         .route("/jwks", get(jwks))
         .route("/authorize", get(authorize_get).post(authorize_post))
         .route("/token", axum::routing::post(token))
@@ -504,13 +554,17 @@ async fn authorize_post(State(app): State<App>, body: Bytes) -> Response {
     };
 
     // The slow hash runs without holding the lock.
-    let account = app.0.cfg.accounts.iter().find(|a| a.login == *login).cloned();
-    let hash = account.as_ref().map_or(app.0.dummy_hash.clone(), |a| a.password_hash.clone());
+    let found = app.lock().mem.accounts.get(login.as_str()).cloned();
+    let hash = found.as_ref().map_or(app.0.dummy_hash.clone(), |c| c.password_hash.clone());
     let pw = pw.clone();
     let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &pw)).await.unwrap_or(false);
 
     let mut tx = app.tx();
-    let r = authorize_decide(&app, &mut tx, req, &key, &client_id, account.filter(|_| ok), now);
+    // The credentials checked must still be the stored ones (no change in between).
+    let user = found
+        .filter(|c| ok && tx.mem().accounts.get(login.as_str()) == Some(c))
+        .and_then(|c| model_user(tx.mem(), c.user_id));
+    let r = authorize_decide(&app, &mut tx, req, &key, &client_id, user, now);
     tx.finish(r)
 }
 
@@ -520,13 +574,13 @@ fn authorize_decide(
     req: &str,
     key: &str,
     client_id: &str,
-    account: Option<Account>,
+    user: Option<User>,
     now: u64,
 ) -> Response {
     let Some(pend) = tx.mem().pending.get(key).filter(|x| x.expires_at > now).cloned() else {
         return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired.");
     };
-    let Some(account) = account else {
+    let Some(user) = user else {
         if pend.attempts + 1 >= MAX_ATTEMPTS {
             tx.apply(Event::PendingDrop { key: key.to_owned() });
             return error_page(StatusCode::BAD_REQUEST, "Too many attempts. Go back to the application and try again.");
@@ -540,11 +594,11 @@ fn authorize_decide(
         return error_page(StatusCode::BAD_REQUEST, "Unknown application.");
     };
     // The model decides: deleted account, application not enabled for the organization.
-    if !login_allowed(&tx.mem().model, &account.user, client.num) {
+    if !login_allowed(&tx.mem().model, &user, client.num) {
         return redirect_error(app, &pend.redirect_uri, pend.state.as_deref(), "access_denied");
     }
     let Ok((code, ckey, grant)) =
-        oidc_core::prepare(&client.client_id, account.user.id, &pend.redirect_uri, &pend.challenge, "S256", now)
+        oidc_core::prepare(&client.client_id, user.id, &pend.redirect_uri, &pend.challenge, "S256", now)
     else {
         return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Temporarily unavailable.");
     };
@@ -633,7 +687,7 @@ struct Signed {
 fn issue(
     app: &App,
     tx: &mut Tx,
-    account: &Account,
+    user: &User,
     client: &Client,
     scope: &str,
     // `Some(nonce)`: also issue an ID token (code exchange), `None`: refresh.
@@ -648,15 +702,15 @@ fn issue(
         tid = random_u64().map_err(|_| server())?;
     }
     let act = Action::Login { client: client.num, token_id: tid };
-    if !authz::authorize(&deny_all, &tx.mem().model, &account.user, &act) {
+    if !authz::authorize(&deny_all, &tx.mem().model, user, &act) {
         return Err(invalid());
     }
-    tx.apply(Event::Model { actor: account.user, act });
+    tx.apply(Event::Model { actor: *user, act });
     let ranks =
         tx.mem().model.tokens.first().filter(|t| t.id == tid).map(|t| t.ranks.clone()).ok_or_else(server)?;
     let cfg = &app.0.cfg;
     let iss = app.issuer().to_owned();
-    let sub = account.user.id.to_string();
+    let sub = user.id.to_string();
     let access = AccessClaims {
         iss: iss.clone(),
         sub: sub.clone(),
@@ -684,7 +738,7 @@ fn issue(
         key: key_of(&refresh),
         r: Refresh {
             family: family.clone(),
-            user_id: account.user.id,
+            user_id: user.id,
             client_id: client.client_id.clone(),
             token_id: tid,
             scope: scope.to_owned(),
@@ -707,10 +761,6 @@ fn token_response(app: &App, i: Signed, scope: &str) -> Response {
         v["id_token"] = Value::String(id);
     }
     Json(v).into_response()
-}
-
-fn account_by_id(app: &App, uid: u64) -> Option<&Account> {
-    app.0.cfg.accounts.iter().find(|a| a.user.id == uid)
 }
 
 fn token_code(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, String>) -> Response {
@@ -738,10 +788,10 @@ fn token_code(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, Strin
     };
     let meta = tx.mem().code_meta.get(&key).cloned().unwrap_or(CodeMeta { nonce: None, scope: "openid".into() });
     tx.apply(Event::CodeSpent { key: key.clone() });
-    let Some(account) = account_by_id(app, grant.user_id).cloned() else {
+    let Some(user) = model_user(tx.mem(), grant.user_id) else {
         return invalid();
     };
-    match issue(app, tx, &account, client, &meta.scope, Some(meta.nonce), None) {
+    match issue(app, tx, &user, client, &meta.scope, Some(meta.nonce), None) {
         Ok(i) => {
             tx.apply(Event::CodeTokens { key, issued: Issued { ids: vec![i.token_id], families: vec![i.family.clone()] } });
             token_response(app, i, &meta.scope)
@@ -769,11 +819,11 @@ fn token_refresh(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, St
     }
     tx.apply(Event::RefreshUsed { key });
     tx.apply(Event::DropToken { id: r.token_id });
-    let Some(account) = account_by_id(app, r.user_id).cloned() else {
+    let Some(user) = model_user(tx.mem(), r.user_id) else {
         tx.apply(Event::RevokeFamily { family: r.family });
         return invalid();
     };
-    match issue(app, tx, &account, client, &r.scope, None, Some(r.family.clone())) {
+    match issue(app, tx, &user, client, &r.scope, None, Some(r.family.clone())) {
         Ok(i) => token_response(app, i, &r.scope),
         Err(resp) => {
             tx.apply(Event::RevokeFamily { family: r.family });
@@ -814,7 +864,8 @@ async fn userinfo(State(app): State<App>, headers: HeaderMap) -> Response {
     };
     let mut v = json!({ "sub": c.sub });
     let uid: u64 = c.sub.parse().unwrap_or(u64::MAX);
-    if let Some(e) = account_by_id(&app, uid).and_then(|a| a.email.clone()) {
+    let email = app.lock().mem.accounts.values().find(|c| c.user_id == uid).and_then(|c| c.email.clone());
+    if let Some(e) = email {
         v["email"] = Value::String(e);
     }
     Json(v).into_response()
@@ -857,12 +908,14 @@ fn admin_actor(app: &App, headers: &HeaderMap) -> Result<User, Response> {
         .ok_or_else(|| bearer_error("invalid_request"))?;
     let c = live_access(app, tok.trim()).filter(|c| c.aud == admin.client_id).ok_or_else(|| bearer_error("invalid_token"))?;
     let uid: u64 = c.sub.parse().map_err(|_| bearer_error("invalid_token"))?;
-    let g = app.lock();
-    let mut it = g.mem.model.users.iter().filter(|u| u.id == uid);
-    match (it.next(), it.next()) {
-        (Some(u), None) => Ok(*u),
-        _ => Err(bearer_error("invalid_token")),
-    }
+    model_user(&app.lock().mem, uid).ok_or_else(|| bearer_error("invalid_token"))
+}
+
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")))
 }
 
 fn admin_error(status: StatusCode, error: &str) -> Response {
@@ -892,7 +945,7 @@ async fn admin_state(State(app): State<App>, headers: HeaderMap) -> Response {
     let users: Vec<Value> = users
         .iter()
         .map(|v| {
-            let login = app.0.cfg.accounts.iter().find(|a| a.user == **v).map(|a| a.login.clone());
+            let login = g.mem.accounts.iter().find(|(_, c)| c.user_id == v.id).map(|(l, _)| l.clone());
             let live = m.tokens.iter().filter(|t| t.user == v.id).count();
             json!({ "id": v.id, "scope": v.scope, "level": v.level, "login": login, "live_tokens": live })
         })
@@ -920,11 +973,7 @@ async fn admin_action(State(app): State<App>, headers: HeaderMap, body: Bytes) -
     let Some(admin) = app.0.cfg.admin.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let ct_json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|v| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")));
-    if !ct_json {
+    if !is_json(&headers) {
         return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
     }
     let Ok(act) = serde_json::from_slice::<Action>(&body) else {
@@ -938,7 +987,144 @@ async fn admin_action(State(app): State<App>, headers: HeaderMap, body: Bytes) -
         return admin_error(StatusCode::FORBIDDEN, "forbidden");
     }
     tx.apply(Event::Model { actor, act });
-    tx.finish(Json(json!({ "applied": true })).into_response())
+    let ok = Json(json!({ "applied": true })).into_response();
+    if matches!(act, Action::DeleteUser { .. }) { tx.finish_erasing(ok) } else { tx.finish(ok) }
+}
+
+/// Shortest accepted password, in characters, and longest, in bytes (bounds the
+/// hashing work an attacker can ask for).
+pub const PASSWORD_MIN_CHARS: usize = 12;
+pub const PASSWORD_MAX_BYTES: usize = 1024;
+
+fn password_ok(p: &str) -> bool {
+    p.chars().count() >= PASSWORD_MIN_CHARS && p.len() <= PASSWORD_MAX_BYTES
+}
+
+fn login_ok(l: &str) -> bool {
+    !l.is_empty() && l.len() <= 128 && !l.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn email_ok(e: &str) -> bool {
+    e.len() <= 254 && e.contains('@') && !e.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+async fn hash_off_thread(pw: String) -> Result<String, Response> {
+    let server = || admin_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    tokio::task::spawn_blocking(move || hash_password(&pw)).await.map_err(|_| server())?.map_err(|_| server())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredRequest {
+    login: String,
+    user_id: u64,
+    password: String,
+    email: Option<String>,
+}
+
+/// `POST /admin/credentials`: set the login, password and e-mail of an account of the
+/// model (creating its credentials or resetting them), and sign it out everywhere.
+/// Allowed exactly when the model allows the acting account to revoke the target's
+/// tokens: same organization, not more powerful, user-management permission. So an
+/// organization administrator can never take over an operator or another
+/// organization's account by resetting its password.
+async fn admin_credentials(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let actor = match admin_actor(&app, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(admin) = app.0.cfg.admin.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<CredRequest>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !login_ok(&r.login) || r.email.as_deref().is_some_and(|e| !email_ok(e)) {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if !password_ok(&r.password) {
+        return admin_error(StatusCode::BAD_REQUEST, "weak_password");
+    }
+    let act = Action::RevokeTokens { target: r.user_id };
+    // Decide before the slow hash, and again on the state it is applied to.
+    if !authz::authorize(&admin.policy, &app.lock().mem.model, &actor, &act) {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let hash = match hash_off_thread(r.password).await {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
+    let mut tx = app.tx();
+    if !authz::authorize(&admin.policy, &tx.mem().model, &actor, &act) {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if tx.mem().accounts.get(&r.login).is_some_and(|c| c.user_id != r.user_id) {
+        return admin_error(StatusCode::CONFLICT, "login_taken");
+    }
+    tx.apply(Event::Model { actor, act });
+    tx.apply(Event::AccountSet {
+        login: r.login,
+        cred: Cred { user_id: r.user_id, password_hash: hash, email: r.email },
+    });
+    tx.finish_erasing(Json(json!({ "applied": true })).into_response())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current_password: String,
+    new_password: String,
+}
+
+/// `POST /account/password`: an account changes its own password, with a live access
+/// token of any application and its current password. A wrong current password
+/// revokes the token presented, so a stolen token allows one guess. On success every
+/// token of the account is revoked.
+async fn account_password(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(tok) = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "))
+    else {
+        return bearer_error("invalid_request");
+    };
+    let Some(c) = live_access(&app, tok.trim()) else {
+        return bearer_error("invalid_token");
+    };
+    let (Ok(uid), Ok(tid)) = (c.sub.parse::<u64>(), c.jti.parse::<u64>()) else {
+        return bearer_error("invalid_token");
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<PasswordChange>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !password_ok(&r.new_password) {
+        return admin_error(StatusCode::BAD_REQUEST, "weak_password");
+    }
+    let found = app.lock().mem.accounts.iter().find(|(_, c)| c.user_id == uid).map(|(l, c)| (l.clone(), c.clone()));
+    let Some((login, cred)) = found else {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    };
+    let (h, cur) = (cred.password_hash.clone(), r.current_password);
+    let ok = tokio::task::spawn_blocking(move || verify_password(&h, &cur)).await.unwrap_or(false);
+    if !ok {
+        let mut tx = app.tx();
+        tx.apply(Event::RevokeToken { id: tid });
+        return tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password"));
+    }
+    let hash = match hash_off_thread(r.new_password).await {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
+    let mut tx = app.tx();
+    if tx.mem().accounts.get(&login) != Some(&cred) {
+        return admin_error(StatusCode::CONFLICT, "changed");
+    }
+    tx.apply(Event::AccountSet { login, cred: Cred { password_hash: hash, ..cred } });
+    tx.apply(Event::SignOut { user_id: uid });
+    tx.finish_erasing(Json(json!({ "applied": true })).into_response())
 }
 
 pub fn secret_digest(secret: &str) -> String {

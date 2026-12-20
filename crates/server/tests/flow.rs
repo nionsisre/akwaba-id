@@ -185,10 +185,20 @@ fn request_id(form_html: &str) -> String {
 
 /// Sign in through the form and return the redirect parameters.
 async fn sign_in(t: &T, client: &str, login: &str) -> HashMap<String, String> {
+    sign_in_with(t, client, login, "correct horse").await
+}
+
+/// Status of a sign-in attempt with `password` (303 on success).
+async fn try_password(t: &T, login: &str, password: &str) -> StatusCode {
+    let id = request_id(&get(t, &authorize_uri("web", &[])).await.body);
+    post(t, "/authorize", &[("request", &id), ("login", login), ("password", password)], None).await.status
+}
+
+async fn sign_in_with(t: &T, client: &str, login: &str, password: &str) -> HashMap<String, String> {
     let r = get(t, &authorize_uri(client, &[])).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let id = request_id(&r.body);
-    let r = post(t, "/authorize", &[("request", &id), ("login", login), ("password", "correct horse")], None).await;
+    let r = post(t, "/authorize", &[("request", &id), ("login", login), ("password", password)], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let loc = r.location().unwrap();
     assert!(loc.starts_with(RU));
@@ -226,7 +236,11 @@ async fn admin_get(t: &T, token: Option<&str>) -> Resp {
 }
 
 async fn admin_post(t: &T, token: &str, body: &str) -> Resp {
-    let b = Request::post("/admin/actions")
+    admin_json(t, "/admin/actions", token, body).await
+}
+
+async fn admin_json(t: &T, uri: &str, token: &str, body: &str) -> Resp {
+    let b = Request::post(uri)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json");
     send(t, b.body(Body::from(body.to_owned())).unwrap()).await
@@ -718,7 +732,12 @@ async fn deleting_an_account_signs_it_out_everywhere() {
     let r = get(&t, &authorize_uri("web", &[])).await;
     let id = request_id(&r.body);
     let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "correct horse")], None).await;
-    assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
+    // The credentials went with the account: the sign-in fails like an unknown login.
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.location().is_none());
+    // And they cannot be given back: the account no longer exists in the model.
+    let r = admin_json(&t, "/admin/credentials", &op, r#"{"login":"alice","user_id":4,"password":"a long new password"}"#).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -729,4 +748,137 @@ async fn without_an_administration_client_there_is_no_admin_route() {
     let app = App::new(cfg, keys, model(), Arc::new(|| 1_900_000_000)).unwrap();
     let r = server::router(app).oneshot(Request::get("/admin/state").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------- credentials
+
+#[tokio::test]
+async fn an_invited_account_gets_credentials_and_signs_in() {
+    let mut t = setup();
+    let carol = access_for(&t, "console", "carol").await;
+    let r = admin_post(&t, &carol, r#"{"Invite":{"id":9,"scope":{"Org":7},"level":20}}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(try_password(&t, "dave", "dave's own passphrase").await, StatusCode::UNAUTHORIZED);
+    let body = r#"{"login":"dave","user_id":9,"password":"dave's own passphrase","email":"dave@example.org"}"#;
+    let r = admin_json(&t, "/admin/credentials", &carol, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    restart(&mut t);
+    let q = sign_in_with(&t, "web", "dave", "dave's own passphrase").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let u = userinfo(&t, v["access_token"].as_str().unwrap()).await.json();
+    assert_eq!(u["sub"], "9");
+    assert_eq!(u["email"], "dave@example.org");
+    let state = admin_get(&t, Some(&access_for(&t, "console", "carol").await)).await.json();
+    assert!(state["users"].as_array().unwrap().iter().any(|u| u["id"] == 9 && u["login"] == "dave"));
+}
+
+#[tokio::test]
+async fn resetting_a_password_is_confined_like_the_model() {
+    let t = setup();
+    let carol = access_for(&t, "console", "carol").await;
+    let reset = |login: &str, uid: u64| format!(r#"{{"login":"{login}","user_id":{uid},"password":"a long new password"}}"#);
+    // Operator (more powerful, central) and Bob (other organization): refused.
+    for (login, uid) in [("operator", 1), ("bob", 3), ("ghost", 99)] {
+        let r = admin_json(&t, "/admin/credentials", &carol, &reset(login, uid)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{login}");
+    }
+    assert_eq!(try_password(&t, "operator", "correct horse").await, StatusCode::SEE_OTHER);
+    // Alice has no permission: she cannot reset anyone, not even herself this way.
+    let alice_console = access_for(&t, "console", "alice").await;
+    let r = admin_json(&t, "/admin/credentials", &alice_console, &reset("alice", 4)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Taking another account's login, or a weak password: refused.
+    let r = admin_json(&t, "/admin/credentials", &carol, &reset("carol", 4)).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let r = admin_json(&t, "/admin/credentials", &carol, r#"{"login":"alice","user_id":4,"password":"short"}"#).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"], "weak_password");
+    let r = admin_json(&t, "/admin/credentials", &carol, r#"{"login":"al ice","user_id":4,"password":"a long new password"}"#).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Within the organization: the reset applies and signs Alice out everywhere.
+    let web = access_for(&t, "web", "alice").await;
+    let r = admin_json(&t, "/admin/credentials", &carol, &reset("alice", 4)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(userinfo(&t, &web).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(try_password(&t, "alice", "correct horse").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(try_password(&t, "alice", "a long new password").await, StatusCode::SEE_OTHER);
+    // Renaming the login keeps one login per account.
+    let r = admin_json(&t, "/admin/credentials", &carol, &reset("alice.k", 4)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(try_password(&t, "alice", "a long new password").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(try_password(&t, "alice.k", "a long new password").await, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn an_account_changes_its_own_password() {
+    let t = setup();
+    let change = |cur: &str, new: &str| format!(r#"{{"current_password":"{cur}","new_password":"{new}"}}"#);
+    // A wrong current password burns the token presented.
+    let a = access_for(&t, "web", "alice").await;
+    let r = admin_json(&t, "/account/password", &a, &change("guess", "a long new password")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = admin_json(&t, "/account/password", &a, &change("correct horse", "a long new password")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(userinfo(&t, &a).await.status, StatusCode::UNAUTHORIZED);
+
+    let a = access_for(&t, "web", "alice").await;
+    let other = access_for(&t, "console", "alice").await;
+    let r = admin_json(&t, "/account/password", &a, &change("correct horse", "short")).await;
+    assert_eq!(r.json()["error"], "weak_password");
+    let r = admin_json(&t, "/account/password", &a, &change("correct horse", "a long new password")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // Signed out everywhere, on every application.
+    assert_eq!(userinfo(&t, &a).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(userinfo(&t, &other).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(try_password(&t, "alice", "correct horse").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(try_password(&t, "alice", "a long new password").await, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn passwords_are_never_stored_in_clear() {
+    let t = setup();
+    let carol = access_for(&t, "console", "carol").await;
+    let pw = "a quite distinctive passphrase 7f3a";
+    let r = admin_json(&t, "/admin/credentials", &carol, &format!(r#"{{"login":"alice","user_id":4,"password":"{pw}"}}"#)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let mut bytes = Vec::new();
+    for ext in ["", "-wal"] {
+        if let Ok(b) = std::fs::read(format!("{}{ext}", t.db)) {
+            bytes.extend(b);
+        }
+    }
+    let hay = String::from_utf8_lossy(&bytes);
+    assert!(hay.contains("$argon2id$"));
+    assert!(!hay.contains(pw) && !hay.contains("correct horse"));
+}
+
+fn db_text(t: &T) -> String {
+    let mut bytes = Vec::new();
+    for ext in ["", "-wal"] {
+        if let Ok(b) = std::fs::read(format!("{}{ext}", t.db)) {
+            bytes.extend(b);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn deletion_and_password_changes_leave_no_old_data_on_disk() {
+    let t = setup();
+    let carol = access_for(&t, "console", "carol").await;
+    let set = |pw: &str| format!(r#"{{"login":"alice","user_id":4,"password":"{pw}","email":"alice.private@example.org"}}"#);
+    let r = admin_json(&t, "/admin/credentials", &carol, &set("first long password")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = admin_json(&t, "/admin/credentials", &carol, &set("second long password")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    // One hash per account with credentials: the superseded ones are gone.
+    assert_eq!(db_text(&t).matches("$argon2id$").count(), 4);
+    assert!(db_text(&t).contains("alice.private@example.org"));
+
+    let r = admin_post(&t, &carol, r#"{"DeleteUser":{"target":4}}"#).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let hay = db_text(&t);
+    assert!(!hay.contains("alice.private@example.org"), "a deleted account's e-mail is still on disk");
+    assert_eq!(hay.matches("$argon2id$").count(), 3);
 }

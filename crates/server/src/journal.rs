@@ -7,7 +7,8 @@
 //! steps, the object the confinement theorem of `proofs/` speaks about.
 //!
 //! Nothing secret is stored: codes, refresh tokens and sign-in requests are keyed by
-//! their SHA-256; access and ID tokens are signed and never stored.
+//! their SHA-256; access and ID tokens are signed and never stored; passwords only as
+//! Argon2id hashes.
 
 use authz::{Action, User};
 use oidc_core::{CodeStore, Grant};
@@ -49,6 +50,15 @@ pub struct Refresh {
     pub used: bool,
 }
 
+/// Sign-in credentials of one account of the model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cred {
+    pub user_id: u64,
+    /// Argon2id hash in PHC format.
+    pub password_hash: String,
+    pub email: Option<String>,
+}
+
 /// The whole mutable state of the server.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mem {
@@ -61,6 +71,9 @@ pub struct Mem {
     pub pending: HashMap<String, Pending>,
     pub refresh: HashMap<String, Refresh>,
     pub token_exp: HashMap<u64, u64>,
+    /// Credentials by login; at most one login per account.
+    #[serde(default)]
+    pub accounts: HashMap<String, Cred>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +97,11 @@ pub enum Event {
     TokenExp { id: u64, exp: u64 },
     RevokeToken { id: u64 },
     Purge { now: u64 },
+    /// Set the credentials of `login`, replacing any other login of the same account.
+    AccountSet { login: String, cred: Cred },
+    /// Revoke every token of an account (its own password change). Like every
+    /// revocation, it only removes tokens from the model's state.
+    SignOut { user_id: u64 },
 }
 
 /// How long a spent code is remembered after its expiry, to detect late replays.
@@ -97,6 +115,10 @@ pub fn apply(m: &mut Mem, ev: &Event) {
             // The model removed the account's tokens; its refresh tokens go with them.
             if let Action::DeleteUser { target } | Action::RevokeTokens { target } = act {
                 m.refresh.retain(|_, r| r.user_id != *target);
+            }
+            // A deleted account keeps no way to sign in.
+            if let Action::DeleteUser { target } = act {
+                m.accounts.retain(|_, c| c.user_id != *target);
             }
         }
         Event::PendingNew { key, p } => {
@@ -146,6 +168,15 @@ pub fn apply(m: &mut Mem, ev: &Event) {
         }
         Event::RevokeToken { id } => revoke_ids(m, &[*id]),
         Event::Purge { now } => purge(m, *now),
+        Event::AccountSet { login, cred } => {
+            m.accounts.retain(|l, c| c.user_id != cred.user_id || l == login);
+            m.accounts.insert(login.clone(), cred.clone());
+        }
+        Event::SignOut { user_id } => {
+            let ids: Vec<u64> = m.model.tokens.iter().filter(|t| t.user == *user_id).map(|t| t.id).collect();
+            revoke_ids(m, &ids);
+            m.refresh.retain(|_, r| r.user_id != *user_id);
+        }
     }
 }
 
