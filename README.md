@@ -117,7 +117,12 @@ server run config.json
 cd proofs && lake build && lake build difftest && cd ..
 cargo test --workspace
 AUTHZ_DIFF_CASES=1000000 cargo test --release -p authz --test differential
+cargo deny check
 ```
+
+`cargo deny check` applies `deny.toml`: every RustSec advisory fails the check, only
+permissive licenses compatible with Apache-2.0 are accepted, and dependencies come from
+crates.io only.
 
 ## License
 

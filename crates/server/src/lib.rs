@@ -27,7 +27,8 @@
 pub mod journal;
 pub mod store;
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use authz::{Action, ClientId, User};
 use axum::body::Bytes;
@@ -327,8 +328,7 @@ fn key_of(s: &str) -> String {
 pub fn hash_password(pw: &str) -> Result<String, String> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
-    let salt = SaltString::encode_b64(&salt).map_err(|e| e.to_string())?;
-    Argon2::default().hash_password(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
+    Argon2::default().hash_password_with_salt(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
 }
 
 fn verify_password(hash: &str, pw: &str) -> bool {
@@ -1129,4 +1129,27 @@ async fn account_password(State(app): State<App>, headers: HeaderMap, body: Byte
 
 pub fn secret_digest(secret: &str) -> String {
     URL_SAFE_NO_PAD.encode(sha256(secret))
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    /// Hashes written by earlier releases stay valid: this one was produced by argon2 0.5.
+    const STORED: &str =
+        "$argon2id$v=19$m=19456,t=2,p=1$BwcHBwcHBwcHBwcHBwcHBw$cTLmpgKLeruU6za+t2cUZ3fNfHVCYhGoJ8inpcUNcwc";
+
+    #[test]
+    fn stored_hashes_remain_verifiable() {
+        assert!(verify_password(STORED, "correct horse"));
+        assert!(!verify_password(STORED, "correct horsf"));
+    }
+
+    #[test]
+    fn new_hashes_use_the_same_parameters() {
+        let h = hash_password("correct horse").unwrap();
+        assert!(h.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert!(verify_password(&h, "correct horse"));
+        assert_ne!(h, hash_password("correct horse").unwrap());
+    }
 }
