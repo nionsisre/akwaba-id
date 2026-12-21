@@ -4,7 +4,8 @@
 //! server run <config.json>        serve
 //! server hash-password            read a password on stdin, print its Argon2id hash
 //! server secret-digest            read a client secret on stdin, print its digest
-//! server gen-key <file>           write a new 32-byte Ed25519 seed (mode 0600)
+//! server gen-key <file> [alg]     write a new signing key (mode 0600); alg is EdDSA
+//!                                 (default, 32-byte seed) or ES256 (PKCS#8 DER)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -21,8 +22,11 @@ use std::io::Read;
 struct FileConfig {
     issuer: String,
     bind: String,
-    /// Path of the 32-byte Ed25519 seed written by `gen-key`.
+    /// Path of the key written by `gen-key`: it signs every new token.
     signing_key: String,
+    /// Keys signed with before a rotation, still accepted until their tokens expire.
+    #[serde(default)]
+    retired_signing_keys: Vec<String>,
     /// SQLite database file. Without it, state is kept in memory and lost on restart.
     database: Option<String>,
     #[serde(default = "d_access")]
@@ -90,9 +94,10 @@ fn stdin_line() -> Result<String, String> {
 fn load(path: &str) -> Result<(App, String), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let f: FileConfig = serde_json::from_str(&raw).map_err(|e| format!("{path}: {e}"))?;
-    let seed = std::fs::read(&f.signing_key).map_err(|e| format!("{}: {e}", f.signing_key))?;
-    let seed: [u8; 32] = seed.try_into().map_err(|_| "signing key must be 32 bytes".to_owned())?;
-    let keys = tokens::KeySet::new(tokens::SignKey::from_seed(&seed)?);
+    let mut keys = tokens::KeySet::new(read_key(&f.signing_key)?);
+    for path in &f.retired_signing_keys {
+        keys.retire(read_key(path)?);
+    }
 
     let mut clients = Vec::new();
     for c in f.clients {
@@ -157,6 +162,28 @@ fn load(path: &str) -> Result<(App, String), String> {
     Ok((app, f.bind))
 }
 
+/// A key file is either a 32-byte Ed25519 seed or a P-256 key in PKCS#8 DER.
+fn read_key(path: &str) -> Result<tokens::SignKey, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    match <[u8; 32]>::try_from(bytes.as_slice()) {
+        Ok(seed) => tokens::SignKey::from_seed(&seed),
+        Err(_) => tokens::SignKey::from_p256_pkcs8(&bytes),
+    }
+    .map_err(|e| format!("{path}: {e}"))
+}
+
+fn new_key(alg: &str) -> Result<Vec<u8>, String> {
+    match tokens::Alg::parse(alg) {
+        Some(tokens::Alg::EdDSA) => {
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
+            Ok(seed.to_vec())
+        }
+        Some(tokens::Alg::ES256) => tokens::p256_pkcs8(&tokens::p256_scalar()?),
+        None => Err(format!("unknown algorithm {alg}, expected EdDSA or ES256")),
+    }
+}
+
 #[cfg(unix)]
 fn write_secret(path: &str, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -192,12 +219,11 @@ async fn run() -> Result<(), String> {
             println!("{}", server::secret_digest(&stdin_line()?));
             Ok(())
         }
-        Some("gen-key") if args.len() == 3 => {
-            let mut seed = [0u8; 32];
-            getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
-            write_secret(&args[2], &seed).map_err(|e| format!("{}: {e}", args[2]))
+        Some("gen-key") if args.len() == 3 || args.len() == 4 => {
+            let key = new_key(args.get(3).map_or("EdDSA", String::as_str))?;
+            write_secret(&args[2], &key).map_err(|e| format!("{}: {e}", args[2]))
         }
-        _ => Err("usage: server run <config.json> | hash-password | secret-digest | gen-key <file>".into()),
+        _ => Err("usage: server run <config.json> | hash-password | secret-digest | gen-key <file> [EdDSA|ES256]".into()),
     }
 }
 

@@ -432,7 +432,7 @@ fn public_json(v: Value) -> Response {
 }
 
 async fn discovery(State(app): State<App>) -> Response {
-    public_json(tokens::discovery(app.issuer()))
+    public_json(tokens::discovery(app.issuer(), app.0.keys.signing_alg()))
 }
 
 async fn jwks(State(app): State<App>) -> Response {

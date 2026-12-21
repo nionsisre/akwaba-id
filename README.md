@@ -43,10 +43,14 @@ reported for revocation, exact redirect URI matching (RFC 9700).
 
 ## Signed tokens (`crates/tokens`)
 
-EdDSA over Ed25519 (RFC 8037) through `ed25519-dalek` and `jsonwebtoken`, key
-identifiers as JWK thumbprints (RFC 7638, RFC 8037 test vectors), key rotation with
-retired keys kept for verification, JWK Set and OpenID discovery document. Verification
-pins the algorithm, issuer and audience and requires `exp`; forged payloads, `alg: none`
+EdDSA over Ed25519 (RFC 8037) or ES256, ECDSA over P-256 (RFC 7518), through
+`ed25519-dalek`, `p256` and `jsonwebtoken` with its pure-Rust backend. Key identifiers
+are JWK thumbprints (RFC 7638), checked against the RFC 8037 and RFC 7515 test vectors
+and against an independent implementation. Key rotation keeps retired keys for
+verification, and they may use another algorithm, so changing algorithm is a rotation.
+JWK Set and OpenID discovery document; discovery announces the active key's
+algorithm. Verification pins the algorithm to the key named by `kid`, checks issuer
+and audience and requires `exp`; forged payloads, `alg: none`, relabelled algorithms
 and foreign keys are refused.
 
 ## HTTP server (`crates/server`)
@@ -106,10 +110,15 @@ curl -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' \
 ```
 
 ```
-server gen-key signing.key
+server gen-key signing.key ES256
 printf %s 'password' | server hash-password
 server run config.json
 ```
+
+`gen-key` writes an Ed25519 seed (32 bytes, the default) or, with `ES256`, a P-256 key
+in PKCS#8 DER; the server recognises either. To change key or algorithm, generate a new
+key, make it `signing_key` and list the previous one in `retired_signing_keys` until the
+tokens it signed have expired.
 
 ## Build and test
 

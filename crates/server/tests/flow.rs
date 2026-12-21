@@ -882,3 +882,43 @@ async fn deletion_and_password_changes_leave_no_old_data_on_disk() {
     assert!(!hay.contains("alice.private@example.org"), "a deleted account's e-mail is still on disk");
     assert_eq!(hay.matches("$argon2id$").count(), 3);
 }
+
+/// Switch the running deployment from EdDSA to ES256: tokens signed before the switch stay
+/// valid while the old key is kept as retired, and stop being accepted once it is dropped.
+#[tokio::test]
+async fn changing_the_signing_algorithm_is_a_rotation() {
+    let mut t = setup();
+    let old_access = access_for(&t, "web", "alice").await;
+
+    let p256 = tokens::p256_scalar().unwrap();
+    let es256 = || SignKey::from_p256_scalar(&p256).unwrap();
+    let clock = t.clock.clone();
+    let now = move || clock.load(Ordering::SeqCst);
+    let mut keys = KeySet::new(es256());
+    keys.retire(SignKey::from_seed(&SEED).unwrap());
+    t.app = App::open(config(), keys, model(), Arc::new(now.clone()), &t.db).unwrap();
+    t.router = server::router(t.app.clone());
+
+    let d = get(&t, "/.well-known/openid-configuration").await.json();
+    assert_eq!(d["id_token_signing_alg_values_supported"], serde_json::json!(["ES256"]));
+    let jwks = get(&t, "/jwks").await.json();
+    let kty: Vec<&str> = jwks["keys"].as_array().unwrap().iter().map(|k| k["kty"].as_str().unwrap()).collect();
+    assert_eq!(kty, ["EC", "OKP"]);
+
+    assert_eq!(userinfo(&t, &old_access).await.status, StatusCode::OK);
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let id_token = v["id_token"].as_str().unwrap();
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id_token.split('.').next().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&header).unwrap()["alg"], "ES256");
+    let id: IdClaims = KeySet::new(es256()).verify(id_token, ISS, "web").unwrap();
+    assert_eq!(id.sub, "4");
+    let new_access = v["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(userinfo(&t, &new_access).await.status, StatusCode::OK);
+
+    t.app = App::open(config(), KeySet::new(es256()), model(), Arc::new(now), &t.db).unwrap();
+    t.router = server::router(t.app.clone());
+    assert_eq!(userinfo(&t, &old_access).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(userinfo(&t, &new_access).await.status, StatusCode::OK);
+    assert_eq!(get(&t, "/jwks").await.json()["keys"].as_array().unwrap().len(), 1);
+}
