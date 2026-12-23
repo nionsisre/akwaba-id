@@ -328,7 +328,20 @@ fn key_of(s: &str) -> String {
 pub fn hash_password(pw: &str) -> Result<String, String> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
-    Argon2::default().hash_password_with_salt(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
+    hasher().hash_password_with_salt(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| e.to_string())
+}
+
+/// Argon2id with the crate's recommended parameters. Fuzzing builds (`cfg(fuzzing)`, set
+/// only by cargo-fuzz) use the smallest parameters so that millions of sign-ins can run;
+/// verification always takes the parameters written in the stored hash.
+fn hasher() -> Argon2<'static> {
+    #[cfg(fuzzing)]
+    {
+        let params = argon2::Params::new(8, 1, 1, None).expect("valid parameters");
+        Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+    }
+    #[cfg(not(fuzzing))]
+    Argon2::default()
 }
 
 fn verify_password(hash: &str, pw: &str) -> bool {

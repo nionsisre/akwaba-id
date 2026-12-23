@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/authz", "crates/oidc-core", "crates/tokens", "crates/server"]
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"
@@ -10,6 +11,8 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# Set by cargo-fuzz; see `hash_password`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 # Argon2 is unusably slow without optimisation; tests hash real passwords.
 [profile.dev.package.argon2]

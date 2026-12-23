@@ -133,6 +133,22 @@ cargo deny check
 permissive licenses compatible with Apache-2.0 are accepted, and dependencies come from
 crates.io only.
 
+## Fuzzing
+
+```
+cargo +nightly fuzz run --fuzz-dir fuzz http -- -max_total_time=2400
+cargo +nightly fuzz run --fuzz-dir fuzz verify -- -max_total_time=1200
+```
+
+`http` drives the whole server with sequences of requests: raw and structured requests, the
+sign-in and authorization-code flow, token exchange, refresh, revocation, the account and
+admin endpoints, and clock jumps. Codes and tokens returned by the server are fed back into
+later steps. The oracle is no panic and no 5xx answer. `verify` checks signed tokens, arbitrary
+or mutated: no panic, and a mutated token that verifies must carry exactly the signed claims.
+Under `cfg(fuzzing)` password hashing uses cheap Argon2 parameters, so the fuzzer is not
+bottlenecked by it. With `FUZZ_STATS` set, `http` prints `method path status` for every
+answer, to see which paths a corpus reaches.
+
 ## License
 
 Apache License 2.0, see `LICENSE`.
