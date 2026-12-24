@@ -1,9 +1,9 @@
 //! End-to-end tests of the HTTP server, through the router, without a network socket.
 
 use authz::{Action, Perm, Scope, User};
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use axum::Router;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http_body_util::BodyExt;
@@ -22,11 +22,27 @@ const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const SECRET: &str = "backend-secret-value";
 
-const OPERATOR: User = User { id: 1, scope: Scope::Central, level: 1 };
-const ALICE: User = User { id: 4, scope: Scope::Org(7), level: 20 };
-const BOB: User = User { id: 3, scope: Scope::Org(8), level: 20 };
+const OPERATOR: User = User {
+    id: 1,
+    scope: Scope::Central,
+    level: 1,
+};
+const ALICE: User = User {
+    id: 4,
+    scope: Scope::Org(7),
+    level: 20,
+};
+const BOB: User = User {
+    id: 3,
+    scope: Scope::Org(8),
+    level: 20,
+};
 /// Administrator of organization 7.
-const CAROL: User = User { id: 5, scope: Scope::Org(7), level: 5 };
+const CAROL: User = User {
+    id: 5,
+    scope: Scope::Org(7),
+    level: 5,
+};
 
 struct T {
     app: App,
@@ -42,7 +58,10 @@ impl Drop for T {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             let again = open(&self.db, self.clock.clone());
-            assert!(self.app.same_state(&again), "state rebuilt from the database differs from the live state");
+            assert!(
+                self.app.same_state(&again),
+                "state rebuilt from the database differs from the live state"
+            );
         }
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", self.db));
@@ -63,22 +82,61 @@ fn config() -> Config {
     Config {
         issuer: ISS.into(),
         clients: vec![
-            Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None },
-            Client { client_id: "backend".into(), num: 2, redirect_uris: vec![RU.into()], secret_sha256: Some(secret) },
-            Client { client_id: "console".into(), num: 3, redirect_uris: vec![RU.into()], secret_sha256: None },
+            Client {
+                client_id: "web".into(),
+                num: 1,
+                redirect_uris: vec![RU.into()],
+                secret_sha256: None,
+            },
+            Client {
+                client_id: "backend".into(),
+                num: 2,
+                redirect_uris: vec![RU.into()],
+                secret_sha256: Some(secret),
+            },
+            Client {
+                client_id: "console".into(),
+                num: 3,
+                redirect_uris: vec![RU.into()],
+                secret_sha256: None,
+            },
         ],
         accounts: vec![
-            Account { login: "operator".into(), password_hash: pw.clone(), user: OPERATOR, email: None },
-            Account { login: "alice".into(), password_hash: pw.clone(), user: ALICE, email: Some("alice@example.org".into()) },
-            Account { login: "bob".into(), password_hash: pw.clone(), user: BOB, email: None },
-            Account { login: "carol".into(), password_hash: pw, user: CAROL, email: None },
+            Account {
+                login: "operator".into(),
+                password_hash: pw.clone(),
+                user: OPERATOR,
+                email: None,
+            },
+            Account {
+                login: "alice".into(),
+                password_hash: pw.clone(),
+                user: ALICE,
+                email: Some("alice@example.org".into()),
+            },
+            Account {
+                login: "bob".into(),
+                password_hash: pw.clone(),
+                user: BOB,
+                email: None,
+            },
+            Account {
+                login: "carol".into(),
+                password_hash: pw,
+                user: CAROL,
+                email: None,
+            },
         ],
         access_ttl: 300,
         id_ttl: 300,
         refresh_ttl: 86400,
         admin: Some(AdminConfig {
             client_id: "console".into(),
-            policy: LevelPolicy { manage_users: 10, manage_org_apps: 10, manage_app_roles: 10 },
+            policy: LevelPolicy {
+                manage_users: 10,
+                manage_org_apps: 10,
+                manage_app_roles: 10,
+            },
         }),
     }
 }
@@ -94,16 +152,32 @@ fn model() -> authz::State {
 
 fn open(db: &str, clock: Arc<AtomicU64>) -> App {
     let keys = KeySet::new(SignKey::from_seed(&SEED).unwrap());
-    App::open(config(), keys, model(), Arc::new(move || clock.load(Ordering::SeqCst)), db).unwrap()
+    App::open(
+        config(),
+        keys,
+        model(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        db,
+    )
+    .unwrap()
 }
 
 fn setup() -> T {
     let mut r = [0u8; 8];
     getrandom::fill(&mut r).unwrap();
-    let db = std::env::temp_dir().join(format!("idp-test-{}.db", u64::from_le_bytes(r))).to_string_lossy().into_owned();
+    let db = std::env::temp_dir()
+        .join(format!("idp-test-{}.db", u64::from_le_bytes(r)))
+        .to_string_lossy()
+        .into_owned();
     let clock = Arc::new(AtomicU64::new(1_900_000_000));
     let app = open(&db, clock.clone());
-    T { router: server::router(app.clone()), app, clock, verify_keys: KeySet::new(SignKey::from_seed(&SEED).unwrap()), db }
+    T {
+        router: server::router(app.clone()),
+        app,
+        clock,
+        verify_keys: KeySet::new(SignKey::from_seed(&SEED).unwrap()),
+        db,
+    }
 }
 
 /// Stop the server and start a new one on the same database.
@@ -128,7 +202,9 @@ impl Resp {
         serde_json::from_str(&self.body).unwrap()
     }
     fn location(&self) -> Option<String> {
-        self.headers.get(header::LOCATION).map(|v| v.to_str().unwrap().to_owned())
+        self.headers
+            .get(header::LOCATION)
+            .map(|v| v.to_str().unwrap().to_owned())
     }
 }
 
@@ -136,8 +212,13 @@ async fn send(t: &T, req: Request<Body>) -> Resp {
     let r = t.router.clone().oneshot(req).await.unwrap();
     let status = r.status();
     let headers = r.headers().clone();
-    let body = String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned();
-    Resp { status, headers, body }
+    let body =
+        String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    Resp {
+        status,
+        headers,
+        body,
+    }
 }
 
 async fn get(t: &T, uri: &str) -> Resp {
@@ -149,7 +230,8 @@ async fn post(t: &T, uri: &str, form: &[(&str, &str)], auth: Option<String>) -> 
     for (k, v) in form {
         ser.append_pair(k, v);
     }
-    let mut b = Request::post(uri).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    let mut b =
+        Request::post(uri).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
     if let Some(a) = auth {
         b = b.header(header::AUTHORIZATION, a);
     }
@@ -191,14 +273,27 @@ async fn sign_in(t: &T, client: &str, login: &str) -> HashMap<String, String> {
 /// Status of a sign-in attempt with `password` (303 on success).
 async fn try_password(t: &T, login: &str, password: &str) -> StatusCode {
     let id = request_id(&get(t, &authorize_uri("web", &[])).await.body);
-    post(t, "/authorize", &[("request", &id), ("login", login), ("password", password)], None).await.status
+    post(
+        t,
+        "/authorize",
+        &[("request", &id), ("login", login), ("password", password)],
+        None,
+    )
+    .await
+    .status
 }
 
 async fn sign_in_with(t: &T, client: &str, login: &str, password: &str) -> HashMap<String, String> {
     let r = get(t, &authorize_uri(client, &[])).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let id = request_id(&r.body);
-    let r = post(t, "/authorize", &[("request", &id), ("login", login), ("password", password)], None).await;
+    let r = post(
+        t,
+        "/authorize",
+        &[("request", &id), ("login", login), ("password", password)],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let loc = r.location().unwrap();
     assert!(loc.starts_with(RU));
@@ -213,7 +308,13 @@ async fn exchange_for(t: &T, client: &str, code: &str) -> Resp {
     post(
         t,
         "/token",
-        &[("grant_type", "authorization_code"), ("client_id", client), ("code", code), ("redirect_uri", RU), ("code_verifier", VERIFIER)],
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", client),
+            ("code", code),
+            ("redirect_uri", RU),
+            ("code_verifier", VERIFIER),
+        ],
         None,
     )
     .await
@@ -247,11 +348,28 @@ async fn admin_json(t: &T, uri: &str, token: &str, body: &str) -> Resp {
 }
 
 async fn userinfo(t: &T, access: &str) -> Resp {
-    send(t, Request::get("/userinfo").header(header::AUTHORIZATION, format!("Bearer {access}")).body(Body::empty()).unwrap()).await
+    send(
+        t,
+        Request::get("/userinfo")
+            .header(header::AUTHORIZATION, format!("Bearer {access}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
 }
 
 async fn refresh(t: &T, rt: &str) -> Resp {
-    post(t, "/token", &[("grant_type", "refresh_token"), ("client_id", "web"), ("refresh_token", rt)], None).await
+    post(
+        t,
+        "/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", "web"),
+            ("refresh_token", rt),
+        ],
+        None,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -271,10 +389,16 @@ async fn full_code_flow() {
     assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
     let v = r.json();
     assert_eq!(v["token_type"], "Bearer");
-    let id: IdClaims = t.verify_keys.verify(v["id_token"].as_str().unwrap(), ISS, "web").unwrap();
+    let id: IdClaims = t
+        .verify_keys
+        .verify(v["id_token"].as_str().unwrap(), ISS, "web")
+        .unwrap();
     assert_eq!(id.sub, "4");
     assert_eq!(id.nonce.as_deref(), Some("n-456"));
-    let at: AccessClaims = t.verify_keys.verify(v["access_token"].as_str().unwrap(), ISS, "web").unwrap();
+    let at: AccessClaims = t
+        .verify_keys
+        .verify(v["access_token"].as_str().unwrap(), ISS, "web")
+        .unwrap();
     // Only Alice's ranks on application 1, as the model's claims say.
     assert_eq!(at.ranks, vec![2]);
 
@@ -289,18 +413,46 @@ async fn wrong_password_then_lockout_of_the_form() {
     let t = setup();
     let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
     for i in 1..server::MAX_ATTEMPTS {
-        let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "nope")], None).await;
+        let r = post(
+            &t,
+            "/authorize",
+            &[("request", &id), ("login", "alice"), ("password", "nope")],
+            None,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "attempt {i}");
         assert!(r.location().is_none());
     }
-    let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "nope")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[("request", &id), ("login", "alice"), ("password", "nope")],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     // The form is gone even with the right password.
-    let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "correct horse")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     // Unknown login: same answer as a wrong password.
     let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
-    let r = post(&t, "/authorize", &[("request", &id), ("login", "mallory"), ("password", "x")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[("request", &id), ("login", "mallory"), ("password", "x")],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -323,7 +475,8 @@ async fn client_and_redirect_errors_are_never_redirected() {
 #[tokio::test]
 async fn protocol_errors_redirect_with_state_and_iss() {
     let t = setup();
-    let plain = authorize_uri("web", &[]).replace("code_challenge_method=S256", "code_challenge_method=plain");
+    let plain = authorize_uri("web", &[])
+        .replace("code_challenge_method=S256", "code_challenge_method=plain");
     let r = get(&t, &plain).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     let q = query(&r.location().unwrap());
@@ -332,7 +485,11 @@ async fn protocol_errors_redirect_with_state_and_iss() {
     assert_eq!(q["iss"], ISS);
     let r = get(&t, &authorize_uri("web", &[("prompt", "none")])).await;
     assert_eq!(query(&r.location().unwrap())["error"], "login_required");
-    let r = get(&t, &authorize_uri("web", &[]).replace("openid+email", "email")).await;
+    let r = get(
+        &t,
+        &authorize_uri("web", &[]).replace("openid+email", "email"),
+    )
+    .await;
     assert_eq!(query(&r.location().unwrap())["error"], "invalid_scope");
 }
 
@@ -342,7 +499,17 @@ async fn model_refuses_application_not_enabled_for_the_organization() {
     // Bob holds a rank on application 1, but organization 8 has not enabled it.
     let r = get(&t, &authorize_uri("web", &[])).await;
     let id = request_id(&r.body);
-    let r = post(&t, "/authorize", &[("request", &id), ("login", "bob"), ("password", "correct horse")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "bob"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
     let q = query(&r.location().unwrap());
     assert_eq!(q["error"], "access_denied");
     assert!(!q.contains_key("code"));
@@ -356,8 +523,18 @@ async fn code_replay_revokes_the_first_tokens() {
     let again = exchange(&t, &q["code"]).await;
     assert_eq!(again.status, StatusCode::BAD_REQUEST);
     assert_eq!(again.json()["error"], "invalid_grant");
-    assert_eq!(userinfo(&t, first["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(refresh(&t, first["refresh_token"].as_str().unwrap()).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        userinfo(&t, first["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh(&t, first["refresh_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -367,12 +544,21 @@ async fn wrong_verifier_spends_the_code() {
     let r = post(
         &t,
         "/token",
-        &[("grant_type", "authorization_code"), ("client_id", "web"), ("code", &q["code"]), ("redirect_uri", RU), ("code_verifier", &"a".repeat(43))],
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", "web"),
+            ("code", &q["code"]),
+            ("redirect_uri", RU),
+            ("code_verifier", &"a".repeat(43)),
+        ],
         None,
     )
     .await;
     assert_eq!(r.json()["error"], "invalid_grant");
-    assert_eq!(exchange(&t, &q["code"]).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        exchange(&t, &q["code"]).await.status,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -380,7 +566,10 @@ async fn code_expires() {
     let t = setup();
     let q = sign_in(&t, "web", "alice").await;
     t.clock.fetch_add(oidc_core::CODE_TTL, Ordering::SeqCst);
-    assert_eq!(exchange(&t, &q["code"]).await.json()["error"], "invalid_grant");
+    assert_eq!(
+        exchange(&t, &q["code"]).await.json()["error"],
+        "invalid_grant"
+    );
 }
 
 #[tokio::test]
@@ -393,10 +582,18 @@ async fn refresh_rotates_and_reuse_revokes_the_family() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let v2 = r.json();
     assert!(v2.get("id_token").is_none());
-    let (at2, rt2) = (v2["access_token"].as_str().unwrap(), v2["refresh_token"].as_str().unwrap());
+    let (at2, rt2) = (
+        v2["access_token"].as_str().unwrap(),
+        v2["refresh_token"].as_str().unwrap(),
+    );
     assert_ne!(rt1, rt2);
     // Rotation retires the previous access token.
-    assert_eq!(userinfo(&t, v1["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        userinfo(&t, v1["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(userinfo(&t, at2).await.status, StatusCode::OK);
     // The spent refresh token comes back: everything in the family dies.
     assert_eq!(refresh(&t, rt1).await.json()["error"], "invalid_grant");
@@ -410,7 +607,16 @@ async fn refresh_is_bound_to_its_client() {
     let q = sign_in(&t, "web", "alice").await;
     let v = exchange(&t, &q["code"]).await.json();
     let basic = format!("Basic {}", STANDARD.encode(format!("backend:{SECRET}")));
-    let r = post(&t, "/token", &[("grant_type", "refresh_token"), ("refresh_token", v["refresh_token"].as_str().unwrap())], Some(basic)).await;
+    let r = post(
+        &t,
+        "/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", v["refresh_token"].as_str().unwrap()),
+        ],
+        Some(basic),
+    )
+    .await;
     assert_eq!(r.json()["error"], "invalid_grant");
 }
 
@@ -420,10 +626,26 @@ async fn deleting_an_account_kills_its_tokens_and_codes() {
     let q = sign_in(&t, "web", "alice").await;
     let v = exchange(&t, &q["code"]).await.json();
     let q2 = sign_in(&t, "web", "alice").await;
-    assert!(t.app.admin(&policy, &OPERATOR, &Action::DeleteUser { target: 4 }));
-    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.status, StatusCode::BAD_REQUEST);
-    assert_eq!(exchange(&t, &q2["code"]).await.json()["error"], "invalid_grant");
+    assert!(
+        t.app
+            .admin(&policy, &OPERATOR, &Action::DeleteUser { target: 4 })
+    );
+    assert_eq!(
+        userinfo(&t, v["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh(&t, v["refresh_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        exchange(&t, &q2["code"]).await.json()["error"],
+        "invalid_grant"
+    );
 }
 
 #[tokio::test]
@@ -431,23 +653,47 @@ async fn disabling_the_application_blocks_new_tokens() {
     let t = setup();
     let q = sign_in(&t, "web", "alice").await;
     let v = exchange(&t, &q["code"]).await.json();
-    assert!(t.app.admin(&|l: u64, _| l <= 1, &OPERATOR, &Action::DisableApp { org: 7, client: 1 }));
-    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+    assert!(t.app.admin(
+        &|l: u64, _| l <= 1,
+        &OPERATOR,
+        &Action::DisableApp { org: 7, client: 1 }
+    ));
+    assert_eq!(
+        refresh(&t, v["refresh_token"].as_str().unwrap())
+            .await
+            .json()["error"],
+        "invalid_grant"
+    );
 }
 
 #[tokio::test]
 async fn organization_admin_cannot_touch_another_organization_through_the_server() {
     let t = setup();
-    let org_admin = User { id: 2, scope: Scope::Org(7), level: 10 };
-    assert!(!t.app.admin(&policy, &org_admin, &Action::DeleteUser { target: 3 }));
-    assert!(!t.app.admin(&policy, &org_admin, &Action::RevokeTokens { target: 1 }));
+    let org_admin = User {
+        id: 2,
+        scope: Scope::Org(7),
+        level: 10,
+    };
+    assert!(
+        !t.app
+            .admin(&policy, &org_admin, &Action::DeleteUser { target: 3 })
+    );
+    assert!(
+        !t.app
+            .admin(&policy, &org_admin, &Action::RevokeTokens { target: 1 })
+    );
 }
 
 #[tokio::test]
 async fn confidential_client_authentication() {
     let t = setup();
     let q = sign_in(&t, "backend", "alice").await;
-    let form = [("grant_type", "authorization_code"), ("code", q["code"].as_str()), ("redirect_uri", RU), ("code_verifier", VERIFIER)];
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", q["code"].as_str()),
+        ("redirect_uri", RU),
+        ("code_verifier", VERIFIER),
+    ];
     // No credentials, or claiming to be public: refused before the code is touched.
     let mut with_id = form.to_vec();
     with_id.push(("client_id", "backend"));
@@ -455,14 +701,23 @@ async fn confidential_client_authentication() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(r.headers.contains_key(header::WWW_AUTHENTICATE));
     let wrong = format!("Basic {}", STANDARD.encode("backend:guess"));
-    assert_eq!(post(&t, "/token", &form, Some(wrong)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        post(&t, "/token", &form, Some(wrong)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     let mut post_secret = with_id.clone();
     post_secret.push(("client_secret", SECRET));
-    assert_eq!(post(&t, "/token", &post_secret, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        post(&t, "/token", &post_secret, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     let ok = format!("Basic {}", STANDARD.encode(format!("backend:{SECRET}")));
     let r = post(&t, "/token", &form, Some(ok)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let at: AccessClaims = t.verify_keys.verify(r.json()["access_token"].as_str().unwrap(), ISS, "backend").unwrap();
+    let at: AccessClaims = t
+        .verify_keys
+        .verify(r.json()["access_token"].as_str().unwrap(), ISS, "backend")
+        .unwrap();
     assert_eq!(at.ranks, vec![1]);
 }
 
@@ -471,12 +726,41 @@ async fn revocation_endpoint() {
     let t = setup();
     let q = sign_in(&t, "web", "alice").await;
     let v = exchange(&t, &q["code"]).await.json();
-    let r = post(&t, "/revoke", &[("client_id", "web"), ("token", v["refresh_token"].as_str().unwrap())], None).await;
+    let r = post(
+        &t,
+        "/revoke",
+        &[
+            ("client_id", "web"),
+            ("token", v["refresh_token"].as_str().unwrap()),
+        ],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        userinfo(&t, v["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh(&t, v["refresh_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
     // Unknown token: still 200 (RFC 7009, 2.2).
-    assert_eq!(post(&t, "/revoke", &[("client_id", "web"), ("token", "junk")], None).await.status, StatusCode::OK);
+    assert_eq!(
+        post(
+            &t,
+            "/revoke",
+            &[("client_id", "web"), ("token", "junk")],
+            None
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -487,7 +771,12 @@ async fn access_token_expires() {
     t.clock.fetch_add(301, Ordering::SeqCst);
     // Expired in the model too, not only by the signed `exp` (checked against the real clock).
     let _ = refresh(&t, "junk").await; // any token request purges
-    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        userinfo(&t, v["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -495,7 +784,12 @@ async fn security_headers_on_every_page() {
     let t = setup();
     let r = get(&t, &authorize_uri("web", &[])).await;
     assert_eq!(r.headers[header::X_FRAME_OPTIONS], "DENY");
-    assert!(r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors 'none'"));
+    assert!(
+        r.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
     assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(r.headers[header::REFERRER_POLICY], "no-referrer");
 }
@@ -509,15 +803,43 @@ async fn restart_keeps_tokens_codes_forms_and_replay_detection() {
     let form = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
     restart(&mut t);
     // Access token still live, refresh still valid, pending form and unredeemed code survive.
-    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::OK);
-    let r = post(&t, "/authorize", &[("request", &form), ("login", "alice"), ("password", "correct horse")], None).await;
+    assert_eq!(
+        userinfo(&t, v["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &form),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(exchange(&t, &q2["code"]).await.status, StatusCode::OK);
     // A code redeemed before the restart is still recognised as replayed after it.
-    assert_eq!(exchange(&t, &q["code"]).await.json()["error"], "invalid_grant");
-    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        exchange(&t, &q["code"]).await.json()["error"],
+        "invalid_grant"
+    );
+    assert_eq!(
+        userinfo(&t, v["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
     restart(&mut t);
-    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        userinfo(&t, v["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -529,16 +851,35 @@ async fn refresh_reuse_detected_across_a_restart() {
     let v2 = refresh(&t, &rt1).await.json();
     restart(&mut t);
     assert_eq!(refresh(&t, &rt1).await.json()["error"], "invalid_grant");
-    assert_eq!(userinfo(&t, v2["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        userinfo(&t, v2["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
 async fn admin_changes_survive_a_restart() {
     let mut t = setup();
-    assert!(t.app.admin(&|l: u64, _| l <= 1, &OPERATOR, &Action::DisableApp { org: 7, client: 1 }));
+    assert!(t.app.admin(
+        &|l: u64, _| l <= 1,
+        &OPERATOR,
+        &Action::DisableApp { org: 7, client: 1 }
+    ));
     restart(&mut t);
     let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
-    let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "correct horse")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
     assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
 }
 
@@ -547,10 +888,25 @@ async fn code_replay_after_refresh_revokes_the_rotated_tokens() {
     let t = setup();
     let q = sign_in(&t, "web", "alice").await;
     let v1 = exchange(&t, &q["code"]).await.json();
-    let v2 = refresh(&t, v1["refresh_token"].as_str().unwrap()).await.json();
-    assert_eq!(exchange(&t, &q["code"]).await.json()["error"], "invalid_grant");
-    assert_eq!(userinfo(&t, v2["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(refresh(&t, v2["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+    let v2 = refresh(&t, v1["refresh_token"].as_str().unwrap())
+        .await
+        .json();
+    assert_eq!(
+        exchange(&t, &q["code"]).await.json()["error"],
+        "invalid_grant"
+    );
+    assert_eq!(
+        userinfo(&t, v2["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh(&t, v2["refresh_token"].as_str().unwrap())
+            .await
+            .json()["error"],
+        "invalid_grant"
+    );
 }
 
 #[tokio::test]
@@ -558,9 +914,22 @@ async fn revoking_an_accounts_tokens_also_kills_its_refresh_tokens() {
     let t = setup();
     let q = sign_in(&t, "web", "alice").await;
     let v = exchange(&t, &q["code"]).await.json();
-    assert!(t.app.admin(&policy, &OPERATOR, &Action::RevokeTokens { target: 4 }));
-    assert_eq!(userinfo(&t, v["access_token"].as_str().unwrap()).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.json()["error"], "invalid_grant");
+    assert!(
+        t.app
+            .admin(&policy, &OPERATOR, &Action::RevokeTokens { target: 4 })
+    );
+    assert_eq!(
+        userinfo(&t, v["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh(&t, v["refresh_token"].as_str().unwrap())
+            .await
+            .json()["error"],
+        "invalid_grant"
+    );
 }
 
 #[tokio::test]
@@ -570,8 +939,17 @@ async fn an_unrelated_admin_action_does_not_sign_anyone_out() {
     let v = exchange(&t, &q["code"]).await.json();
     t.clock.fetch_add(301, Ordering::SeqCst); // access token expired, refresh token still valid
     let _ = refresh(&t, "junk").await;
-    assert!(t.app.admin(&|l: u64, _| l <= 1, &OPERATOR, &Action::EnableApp { org: 8, client: 1 }));
-    assert_eq!(refresh(&t, v["refresh_token"].as_str().unwrap()).await.status, StatusCode::OK);
+    assert!(t.app.admin(
+        &|l: u64, _| l <= 1,
+        &OPERATOR,
+        &Action::EnableApp { org: 8, client: 1 }
+    ));
+    assert_eq!(
+        refresh(&t, v["refresh_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -588,7 +966,10 @@ async fn the_database_holds_no_usable_secret() {
         }
     }
     let hay = String::from_utf8_lossy(&bytes);
-    assert!(hay.contains("alice") || hay.contains("\"challenge\""), "database should contain the journal");
+    assert!(
+        hay.contains("alice") || hay.contains("\"challenge\""),
+        "database should contain the journal"
+    );
     for secret in [
         id.as_str(),
         q["code"].as_str(),
@@ -615,20 +996,45 @@ async fn the_database_is_private_to_its_owner() {
 async fn admin_api_takes_only_live_tokens_of_the_console() {
     let t = setup();
     assert_eq!(admin_get(&t, None).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(admin_get(&t, Some("not-a-token")).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        admin_get(&t, Some("not-a-token")).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     // A valid token, but issued to another application.
     let web = access_for(&t, "web", "carol").await;
-    assert_eq!(admin_get(&t, Some(&web)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        admin_get(&t, Some(&web)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     // A console token works until it is revoked.
     let console = access_for(&t, "console", "carol").await;
     assert_eq!(admin_get(&t, Some(&console)).await.status, StatusCode::OK);
-    let r = post(&t, "/revoke", &[("client_id", "console"), ("token", &console)], None).await;
+    let r = post(
+        &t,
+        "/revoke",
+        &[("client_id", "console"), ("token", &console)],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(admin_get(&t, Some(&console)).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        admin_get(&t, Some(&console)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     // Bob's organization has not enabled the console: the model refuses the sign-in.
     let r = get(&t, &authorize_uri("console", &[])).await;
     let id = request_id(&r.body);
-    let r = post(&t, "/authorize", &[("request", &id), ("login", "bob"), ("password", "correct horse")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "bob"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
     assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
 }
 
@@ -638,7 +1044,17 @@ async fn operator_enables_an_application_and_the_next_sign_in_sees_it() {
     // Bob holds rank 3 on application 1, but his organization has not enabled it.
     let r = get(&t, &authorize_uri("web", &[])).await;
     let id = request_id(&r.body);
-    let r = post(&t, "/authorize", &[("request", &id), ("login", "bob"), ("password", "correct horse")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "bob"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
     assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
 
     let op = access_for(&t, "console", "operator").await;
@@ -658,12 +1074,26 @@ async fn organization_administrator_is_confined_to_its_organization() {
 
     // Sees its own organization only.
     let v = admin_get(&t, Some(&carol)).await.json();
-    let mut ids: Vec<u64> = v["users"].as_array().unwrap().iter().map(|u| u["id"].as_u64().unwrap()).collect();
+    let mut ids: Vec<u64> = v["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["id"].as_u64().unwrap())
+        .collect();
     ids.sort();
     assert_eq!(ids, vec![4, 5]);
     assert!(v["org_apps"].as_array().unwrap().iter().all(|x| x[0] == 7));
-    assert!(v["app_roles"].as_array().unwrap().iter().all(|x| x[0] == 4 || x[0] == 5));
-    assert!(!v.to_string().contains("ranks"), "token contents are never shown");
+    assert!(
+        v["app_roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x[0] == 4 || x[0] == 5)
+    );
+    assert!(
+        !v.to_string().contains("ranks"),
+        "token contents are never shown"
+    );
 
     // Outside its organization, or above its own rank: refused, nothing changes.
     for body in [
@@ -682,11 +1112,20 @@ async fn organization_administrator_is_confined_to_its_organization() {
     assert_eq!(admin_get(&t, Some(&carol)).await.json(), v);
 
     // Within both: applied, and kept across a restart.
-    let r = admin_post(&t, &carol, r#"{"GrantRole":{"target":4,"client":1,"rank":5}}"#).await;
+    let r = admin_post(
+        &t,
+        &carol,
+        r#"{"GrantRole":{"target":4,"client":1,"rank":5}}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     restart(&mut t);
     let tok = access_for(&t, "web", "alice").await;
-    let mut ranks = t.verify_keys.verify::<AccessClaims>(&tok, ISS, "web").unwrap().ranks;
+    let mut ranks = t
+        .verify_keys
+        .verify::<AccessClaims>(&tok, ISS, "web")
+        .unwrap()
+        .ranks;
     ranks.sort();
     assert_eq!(ranks, vec![2, 5]);
 }
@@ -705,12 +1144,24 @@ async fn accounts_without_the_permission_change_nothing() {
 async fn malformed_or_non_administrative_actions_are_refused() {
     let t = setup();
     let op = access_for(&t, "console", "operator").await;
-    for body in ["", "{}", "not json", r#"{"Login":{"client":1,"token_id":77}}"#, r#"{"GrantRole":{"target":4}}"#] {
+    for body in [
+        "",
+        "{}",
+        "not json",
+        r#"{"Login":{"client":1,"token_id":77}}"#,
+        r#"{"GrantRole":{"target":4}}"#,
+    ] {
         let r = admin_post(&t, &op, body).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");
     }
     // A form post (what a cross-site page can send without a preflight) is refused.
-    let r = post(&t, "/admin/actions", &[("x", "y")], Some(format!("Bearer {op}"))).await;
+    let r = post(
+        &t,
+        "/admin/actions",
+        &[("x", "y")],
+        Some(format!("Bearer {op}")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
@@ -731,12 +1182,28 @@ async fn deleting_an_account_signs_it_out_everywhere() {
     assert_eq!(refresh(&t, &rt).await.status, StatusCode::BAD_REQUEST);
     let r = get(&t, &authorize_uri("web", &[])).await;
     let id = request_id(&r.body);
-    let r = post(&t, "/authorize", &[("request", &id), ("login", "alice"), ("password", "correct horse")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
     // The credentials went with the account: the sign-in fails like an unknown login.
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(r.location().is_none());
     // And they cannot be given back: the account no longer exists in the model.
-    let r = admin_json(&t, "/admin/credentials", &op, r#"{"login":"alice","user_id":4,"password":"a long new password"}"#).await;
+    let r = admin_json(
+        &t,
+        "/admin/credentials",
+        &op,
+        r#"{"login":"alice","user_id":4,"password":"a long new password"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
 
@@ -746,7 +1213,10 @@ async fn without_an_administration_client_there_is_no_admin_route() {
     cfg.admin = None;
     let keys = KeySet::new(SignKey::from_seed(&SEED).unwrap());
     let app = App::new(cfg, keys, model(), Arc::new(|| 1_900_000_000)).unwrap();
-    let r = server::router(app).oneshot(Request::get("/admin/state").body(Body::empty()).unwrap()).await.unwrap();
+    let r = server::router(app)
+        .oneshot(Request::get("/admin/state").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
 
@@ -756,33 +1226,56 @@ async fn without_an_administration_client_there_is_no_admin_route() {
 async fn an_invited_account_gets_credentials_and_signs_in() {
     let mut t = setup();
     let carol = access_for(&t, "console", "carol").await;
-    let r = admin_post(&t, &carol, r#"{"Invite":{"id":9,"scope":{"Org":7},"level":20}}"#).await;
+    let r = admin_post(
+        &t,
+        &carol,
+        r#"{"Invite":{"id":9,"scope":{"Org":7},"level":20}}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(try_password(&t, "dave", "dave's own passphrase").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        try_password(&t, "dave", "dave's own passphrase").await,
+        StatusCode::UNAUTHORIZED
+    );
     let body = r#"{"login":"dave","user_id":9,"password":"dave's own passphrase","email":"dave@example.org"}"#;
     let r = admin_json(&t, "/admin/credentials", &carol, body).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     restart(&mut t);
     let q = sign_in_with(&t, "web", "dave", "dave's own passphrase").await;
     let v = exchange(&t, &q["code"]).await.json();
-    let u = userinfo(&t, v["access_token"].as_str().unwrap()).await.json();
+    let u = userinfo(&t, v["access_token"].as_str().unwrap())
+        .await
+        .json();
     assert_eq!(u["sub"], "9");
     assert_eq!(u["email"], "dave@example.org");
-    let state = admin_get(&t, Some(&access_for(&t, "console", "carol").await)).await.json();
-    assert!(state["users"].as_array().unwrap().iter().any(|u| u["id"] == 9 && u["login"] == "dave"));
+    let state = admin_get(&t, Some(&access_for(&t, "console", "carol").await))
+        .await
+        .json();
+    assert!(
+        state["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["id"] == 9 && u["login"] == "dave")
+    );
 }
 
 #[tokio::test]
 async fn resetting_a_password_is_confined_like_the_model() {
     let t = setup();
     let carol = access_for(&t, "console", "carol").await;
-    let reset = |login: &str, uid: u64| format!(r#"{{"login":"{login}","user_id":{uid},"password":"a long new password"}}"#);
+    let reset = |login: &str, uid: u64| {
+        format!(r#"{{"login":"{login}","user_id":{uid},"password":"a long new password"}}"#)
+    };
     // Operator (more powerful, central) and Bob (other organization): refused.
     for (login, uid) in [("operator", 1), ("bob", 3), ("ghost", 99)] {
         let r = admin_json(&t, "/admin/credentials", &carol, &reset(login, uid)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{login}");
     }
-    assert_eq!(try_password(&t, "operator", "correct horse").await, StatusCode::SEE_OTHER);
+    assert_eq!(
+        try_password(&t, "operator", "correct horse").await,
+        StatusCode::SEE_OTHER
+    );
     // Alice has no permission: she cannot reset anyone, not even herself this way.
     let alice_console = access_for(&t, "console", "alice").await;
     let r = admin_json(&t, "/admin/credentials", &alice_console, &reset("alice", 4)).await;
@@ -790,10 +1283,22 @@ async fn resetting_a_password_is_confined_like_the_model() {
     // Taking another account's login, or a weak password: refused.
     let r = admin_json(&t, "/admin/credentials", &carol, &reset("carol", 4)).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
-    let r = admin_json(&t, "/admin/credentials", &carol, r#"{"login":"alice","user_id":4,"password":"short"}"#).await;
+    let r = admin_json(
+        &t,
+        "/admin/credentials",
+        &carol,
+        r#"{"login":"alice","user_id":4,"password":"short"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["error"], "weak_password");
-    let r = admin_json(&t, "/admin/credentials", &carol, r#"{"login":"al ice","user_id":4,"password":"a long new password"}"#).await;
+    let r = admin_json(
+        &t,
+        "/admin/credentials",
+        &carol,
+        r#"{"login":"al ice","user_id":4,"password":"a long new password"}"#,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
     // Within the organization: the reset applies and signs Alice out everywhere.
@@ -801,38 +1306,81 @@ async fn resetting_a_password_is_confined_like_the_model() {
     let r = admin_json(&t, "/admin/credentials", &carol, &reset("alice", 4)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(userinfo(&t, &web).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(try_password(&t, "alice", "correct horse").await, StatusCode::UNAUTHORIZED);
-    assert_eq!(try_password(&t, "alice", "a long new password").await, StatusCode::SEE_OTHER);
+    assert_eq!(
+        try_password(&t, "alice", "correct horse").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        try_password(&t, "alice", "a long new password").await,
+        StatusCode::SEE_OTHER
+    );
     // Renaming the login keeps one login per account.
     let r = admin_json(&t, "/admin/credentials", &carol, &reset("alice.k", 4)).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(try_password(&t, "alice", "a long new password").await, StatusCode::UNAUTHORIZED);
-    assert_eq!(try_password(&t, "alice.k", "a long new password").await, StatusCode::SEE_OTHER);
+    assert_eq!(
+        try_password(&t, "alice", "a long new password").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        try_password(&t, "alice.k", "a long new password").await,
+        StatusCode::SEE_OTHER
+    );
 }
 
 #[tokio::test]
 async fn an_account_changes_its_own_password() {
     let t = setup();
-    let change = |cur: &str, new: &str| format!(r#"{{"current_password":"{cur}","new_password":"{new}"}}"#);
+    let change =
+        |cur: &str, new: &str| format!(r#"{{"current_password":"{cur}","new_password":"{new}"}}"#);
     // A wrong current password burns the token presented.
     let a = access_for(&t, "web", "alice").await;
-    let r = admin_json(&t, "/account/password", &a, &change("guess", "a long new password")).await;
+    let r = admin_json(
+        &t,
+        "/account/password",
+        &a,
+        &change("guess", "a long new password"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = admin_json(&t, "/account/password", &a, &change("correct horse", "a long new password")).await;
+    let r = admin_json(
+        &t,
+        "/account/password",
+        &a,
+        &change("correct horse", "a long new password"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert_eq!(userinfo(&t, &a).await.status, StatusCode::UNAUTHORIZED);
 
     let a = access_for(&t, "web", "alice").await;
     let other = access_for(&t, "console", "alice").await;
-    let r = admin_json(&t, "/account/password", &a, &change("correct horse", "short")).await;
+    let r = admin_json(
+        &t,
+        "/account/password",
+        &a,
+        &change("correct horse", "short"),
+    )
+    .await;
     assert_eq!(r.json()["error"], "weak_password");
-    let r = admin_json(&t, "/account/password", &a, &change("correct horse", "a long new password")).await;
+    let r = admin_json(
+        &t,
+        "/account/password",
+        &a,
+        &change("correct horse", "a long new password"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     // Signed out everywhere, on every application.
     assert_eq!(userinfo(&t, &a).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(userinfo(&t, &other).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(try_password(&t, "alice", "correct horse").await, StatusCode::UNAUTHORIZED);
-    assert_eq!(try_password(&t, "alice", "a long new password").await, StatusCode::SEE_OTHER);
+    assert_eq!(
+        try_password(&t, "alice", "correct horse").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        try_password(&t, "alice", "a long new password").await,
+        StatusCode::SEE_OTHER
+    );
 }
 
 #[tokio::test]
@@ -840,7 +1388,13 @@ async fn passwords_are_never_stored_in_clear() {
     let t = setup();
     let carol = access_for(&t, "console", "carol").await;
     let pw = "a quite distinctive passphrase 7f3a";
-    let r = admin_json(&t, "/admin/credentials", &carol, &format!(r#"{{"login":"alice","user_id":4,"password":"{pw}"}}"#)).await;
+    let r = admin_json(
+        &t,
+        "/admin/credentials",
+        &carol,
+        &format!(r#"{{"login":"alice","user_id":4,"password":"{pw}"}}"#),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
     let mut bytes = Vec::new();
     for ext in ["", "-wal"] {
@@ -867,10 +1421,26 @@ fn db_text(t: &T) -> String {
 async fn deletion_and_password_changes_leave_no_old_data_on_disk() {
     let t = setup();
     let carol = access_for(&t, "console", "carol").await;
-    let set = |pw: &str| format!(r#"{{"login":"alice","user_id":4,"password":"{pw}","email":"alice.private@example.org"}}"#);
-    let r = admin_json(&t, "/admin/credentials", &carol, &set("first long password")).await;
+    let set = |pw: &str| {
+        format!(
+            r#"{{"login":"alice","user_id":4,"password":"{pw}","email":"alice.private@example.org"}}"#
+        )
+    };
+    let r = admin_json(
+        &t,
+        "/admin/credentials",
+        &carol,
+        &set("first long password"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
-    let r = admin_json(&t, "/admin/credentials", &carol, &set("second long password")).await;
+    let r = admin_json(
+        &t,
+        "/admin/credentials",
+        &carol,
+        &set("second long password"),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
     // One hash per account with credentials: the superseded ones are gone.
     assert_eq!(db_text(&t).matches("$argon2id$").count(), 4);
@@ -879,7 +1449,10 @@ async fn deletion_and_password_changes_leave_no_old_data_on_disk() {
     let r = admin_post(&t, &carol, r#"{"DeleteUser":{"target":4}}"#).await;
     assert_eq!(r.status, StatusCode::OK);
     let hay = db_text(&t);
-    assert!(!hay.contains("alice.private@example.org"), "a deleted account's e-mail is still on disk");
+    assert!(
+        !hay.contains("alice.private@example.org"),
+        "a deleted account's e-mail is still on disk"
+    );
     assert_eq!(hay.matches("$argon2id$").count(), 3);
 }
 
@@ -900,27 +1473,56 @@ async fn changing_the_signing_algorithm_is_a_rotation() {
     t.router = server::router(t.app.clone());
 
     let d = get(&t, "/.well-known/openid-configuration").await.json();
-    assert_eq!(d["id_token_signing_alg_values_supported"], serde_json::json!(["ES256"]));
+    assert_eq!(
+        d["id_token_signing_alg_values_supported"],
+        serde_json::json!(["ES256"])
+    );
     let jwks = get(&t, "/jwks").await.json();
-    let kty: Vec<&str> = jwks["keys"].as_array().unwrap().iter().map(|k| k["kty"].as_str().unwrap()).collect();
+    let kty: Vec<&str> = jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kty"].as_str().unwrap())
+        .collect();
     assert_eq!(kty, ["EC", "OKP"]);
 
     assert_eq!(userinfo(&t, &old_access).await.status, StatusCode::OK);
     let q = sign_in(&t, "web", "alice").await;
     let v = exchange(&t, &q["code"]).await.json();
     let id_token = v["id_token"].as_str().unwrap();
-    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id_token.split('.').next().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&header).unwrap()["alg"], "ES256");
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(id_token.split('.').next().unwrap())
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&header).unwrap()["alg"],
+        "ES256"
+    );
     let id: IdClaims = KeySet::new(es256()).verify(id_token, ISS, "web").unwrap();
     assert_eq!(id.sub, "4");
     let new_access = v["access_token"].as_str().unwrap().to_owned();
     assert_eq!(userinfo(&t, &new_access).await.status, StatusCode::OK);
 
-    t.app = App::open(config(), KeySet::new(es256()), model(), Arc::new(now), &t.db).unwrap();
+    t.app = App::open(
+        config(),
+        KeySet::new(es256()),
+        model(),
+        Arc::new(now),
+        &t.db,
+    )
+    .unwrap();
     t.router = server::router(t.app.clone());
-    assert_eq!(userinfo(&t, &old_access).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        userinfo(&t, &old_access).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(userinfo(&t, &new_access).await.status, StatusCode::OK);
-    assert_eq!(get(&t, "/jwks").await.json()["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        get(&t, "/jwks").await.json()["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -929,7 +1531,9 @@ async fn pages_follow_the_language_and_the_switch_changes_nothing_else() {
     // ui_locales first, then Accept-Language, then English.
     let ar = get(&t, &authorize_uri("web", &[("ui_locales", "xx ar-EG")])).await;
     assert!(ar.body.contains("lang=\"ar\" dir=\"rtl\""), "{}", ar.body);
-    let req = Request::get(authorize_uri("web", &[])).header(header::ACCEPT_LANGUAGE, "de-CH, fr;q=0.8").body(Body::empty());
+    let req = Request::get(authorize_uri("web", &[]))
+        .header(header::ACCEPT_LANGUAGE, "de-CH, fr;q=0.8")
+        .body(Body::empty());
     let de = send(&t, req.unwrap()).await;
     assert!(de.body.contains("lang=\"de\"") && de.body.contains("Anmelden"));
     let en = get(&t, &authorize_uri("web", &[])).await;
@@ -943,19 +1547,81 @@ async fn pages_follow_the_language_and_the_switch_changes_nothing_else() {
         assert!(r.body.contains("lang=\"ja\"") && r.body.contains(&format!("value=\"{id}\"")));
     }
     // The language travels with the form, also on a refused attempt.
-    let r = post(&t, "/authorize", &[("request", &id), ("lang", "fr"), ("login", "alice"), ("password", "nope")], None).await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("lang", "fr"),
+            ("login", "alice"),
+            ("password", "nope"),
+        ],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert!(r.body.contains("Identifiant ou mot de passe incorrect.") && r.body.contains("value=\"alice\""));
-    let r = post(&t, "/authorize", &[("request", &id), ("lang", "fr"), ("login", "alice"), ("password", "correct horse")], None).await;
+    assert!(
+        r.body.contains("Identifiant ou mot de passe incorrect.")
+            && r.body.contains("value=\"alice\"")
+    );
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("lang", "fr"),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     // A switch without a live request is an error page, in the chosen language.
     let r = post(&t, "/authorize", &[("request", &id), ("lang", "es")], None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("ha caducado"));
 
-    for (path, ctype) in [("/favicon.ico", "image/x-icon"), ("/icon.svg", "image/svg+xml"), ("/apple-touch-icon.png", "image/png")] {
+    for (path, ctype) in [
+        ("/favicon.ico", "image/x-icon"),
+        ("/icon.svg", "image/svg+xml"),
+        ("/apple-touch-icon.png", "image/png"),
+    ] {
         let r = get(&t, path).await;
         assert_eq!(r.status, StatusCode::OK, "{path}");
         assert_eq!(r.headers[header::CONTENT_TYPE], ctype);
     }
+}
+
+#[tokio::test]
+async fn console_is_served_with_its_own_policy() {
+    let t = setup();
+    let r = get(&t, "/console/").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let csp = r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(
+        csp.contains("script-src 'self'")
+            && csp.contains("frame-ancestors 'none'")
+            && !csp.contains("unsafe")
+    );
+    assert!(r.body.contains("./app.js") && !r.body.contains("<script>"));
+    for (p, ctype) in [
+        ("/console/app.js", "text/javascript"),
+        ("/console/app.css", "text/css"),
+    ] {
+        let r = get(&t, p).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(
+            r.headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with(ctype)
+        );
+    }
+    let c = get(&t, "/console/config.json").await;
+    assert!(c.json()["client_id"].is_string());
+    assert_eq!(
+        get(&t, "/console").await.status,
+        StatusCode::PERMANENT_REDIRECT
+    );
 }

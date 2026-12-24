@@ -73,8 +73,20 @@ impl Txt {
 }
 
 impl Lang {
-    pub const ALL: [Lang; 12] =
-        [Lang::En, Lang::Fr, Lang::Es, Lang::Pt, Lang::De, Lang::Ar, Lang::Zh, Lang::Hi, Lang::Bn, Lang::Ru, Lang::Ja, Lang::Sw];
+    pub const ALL: [Lang; 12] = [
+        Lang::En,
+        Lang::Fr,
+        Lang::Es,
+        Lang::Pt,
+        Lang::De,
+        Lang::Ar,
+        Lang::Zh,
+        Lang::Hi,
+        Lang::Bn,
+        Lang::Ru,
+        Lang::Ja,
+        Lang::Sw,
+    ];
 
     /// Code used in forms and matched against requested languages (primary subtag).
     pub fn code(self) -> &'static str {
@@ -133,7 +145,9 @@ impl Lang {
     /// First supported language of `ui_locales` (space separated, in order of preference),
     /// else of `Accept-Language` (by quality, ties in order), else English.
     pub fn negotiate(ui_locales: Option<&str>, accept_language: Option<&str>) -> Lang {
-        if let Some(l) = ui_locales.and_then(|u| u.split_ascii_whitespace().find_map(Lang::from_code)) {
+        if let Some(l) =
+            ui_locales.and_then(|u| u.split_ascii_whitespace().find_map(Lang::from_code))
+        {
             return l;
         }
         let mut ranked: Vec<(u16, &str)> = accept_language
@@ -142,14 +156,23 @@ impl Lang {
             .filter_map(|item| {
                 let mut parts = item.split(';');
                 let tag = parts.next()?.trim();
-                let q = parts
-                    .find_map(|p| p.trim().strip_prefix("q="))
-                    .map_or(Some(1000), |q| q.trim().parse::<f32>().ok().map(|q| (q.clamp(0.0, 1.0) * 1000.0) as u16))?;
+                let q =
+                    parts
+                        .find_map(|p| p.trim().strip_prefix("q="))
+                        .map_or(Some(1000), |q| {
+                            q.trim()
+                                .parse::<f32>()
+                                .ok()
+                                .map(|q| (q.clamp(0.0, 1.0) * 1000.0) as u16)
+                        })?;
                 (q > 0 && !tag.is_empty()).then_some((q, tag))
             })
             .collect();
         ranked.sort_by_key(|r| std::cmp::Reverse(r.0)); // stable: ties keep their order
-        ranked.into_iter().find_map(|(_, t)| Lang::from_code(t)).unwrap_or(Lang::En)
+        ranked
+            .into_iter()
+            .find_map(|(_, t)| Lang::from_code(t))
+            .unwrap_or(Lang::En)
     }
 
     pub fn txt(self) -> &'static Txt {
@@ -418,8 +441,14 @@ mod tests {
     #[test]
     fn negotiation() {
         assert_eq!(Lang::negotiate(Some("xx fr-CA en"), Some("de")), Lang::Fr);
-        assert_eq!(Lang::negotiate(Some("xx"), Some("de-DE,de;q=0.9")), Lang::De);
-        assert_eq!(Lang::negotiate(None, Some("en;q=0.5, ja;q=0.8, ar")), Lang::Ar);
+        assert_eq!(
+            Lang::negotiate(Some("xx"), Some("de-DE,de;q=0.9")),
+            Lang::De
+        );
+        assert_eq!(
+            Lang::negotiate(None, Some("en;q=0.5, ja;q=0.8, ar")),
+            Lang::Ar
+        );
         assert_eq!(Lang::negotiate(None, Some("ja;q=0, pt-PT;q=0.3")), Lang::Pt);
         assert_eq!(Lang::negotiate(None, Some("zh-TW, en;q=0.9")), Lang::Zh);
         assert_eq!(Lang::negotiate(None, Some("*, it;q=0.9")), Lang::En);
@@ -435,8 +464,22 @@ mod tests {
             assert_eq!(Lang::from_code(l.code()), Some(l));
             assert_eq!(t.continue_to.matches("{app}").count(), 1, "{l:?}");
             for s in [
-                t.title, t.submit, t.continue_to, t.login, t.password, t.incorrect, t.language, t.change, t.error_title,
-                t.invalid_request, t.repeated, t.unknown_app, t.bad_redirect, t.unavailable, t.expired, t.too_many,
+                t.title,
+                t.submit,
+                t.continue_to,
+                t.login,
+                t.password,
+                t.incorrect,
+                t.language,
+                t.change,
+                t.error_title,
+                t.invalid_request,
+                t.repeated,
+                t.unknown_app,
+                t.bad_redirect,
+                t.unavailable,
+                t.expired,
+                t.too_many,
                 t.secured_by,
             ] {
                 assert!(!s.trim().is_empty(), "{l:?}");

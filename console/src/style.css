@@ -1,0 +1,106 @@
+/* Laterite palette, the same tokens as the sign-in page (WCAG 2.2 AA in both themes). */
+:root {
+  color-scheme: light dark;
+  --bg: #F6F2EC; --card: #FFFFFF; --ink: #1E1A17; --muted: #5C534B; --line: #857A70; --rule: #E6DFD6;
+  --accent: #C2512E; --on-accent: #FFFFFF; --accent-hover: #A6431F;
+  --err-bg: #FBEEE9; --err: #8A3115; --ok-bg: #EAF3EC; --ok: #1F5F35;
+  --tile: #1E1A17; --roof: #EFE6D8;
+  --shadow: 0 1px 2px rgba(30, 26, 23, .06), 0 8px 34px rgba(30, 26, 23, .08);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141210; --card: #1E1A17; --ink: #EFE6D8; --muted: #B3A898; --line: #7E7368; --rule: #2E2823;
+    --accent: #E0714C; --on-accent: #1E1A17; --accent-hover: #EB8B69;
+    --err-bg: #3A211A; --err: #F5B9A3; --ok-bg: #1B2E21; --ok: #A9DDB8;
+    --tile: #2B2520; --roof: #EFE6D8; --shadow: 0 0 0 1px #2E2823;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
+}
+.ico { width: 1em; height: 1em; flex: none; fill: currentColor; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip { position: absolute; inset-inline-start: 8px; top: -60px; padding: 8px 13px; background: var(--card); border-radius: 8px; }
+.skip:focus { top: 8px; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+.bar {
+  display: flex; align-items: center; gap: 13px; flex-wrap: wrap; padding: 13px 21px;
+  background: var(--card); box-shadow: var(--shadow);
+}
+.brand svg { display: block; height: 34px; width: auto; }
+.logo .tile { fill: var(--tile); } .logo .roof { stroke: var(--roof); }
+.logo .key, .logo .id { fill: var(--accent); } .logo .word { fill: var(--ink); }
+.section { font-weight: 600; color: var(--muted); padding-inline-start: 13px; border-inline-start: 1px solid var(--rule); }
+.spacer { flex: 1; }
+.who { color: var(--muted); font-size: .875rem; }
+.lang { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+
+main { max-width: 68rem; margin: 0 auto; padding: 34px 21px; }
+main:focus { outline: none; }
+.card { background: var(--card); border-radius: 13px; box-shadow: var(--shadow); padding: 34px; margin-block-end: 21px; }
+.card.narrow { max-width: 30rem; }
+.welcome { max-width: 30rem; margin: 55px auto; }
+h1 { font-size: 1.5rem; line-height: 1.25; font-weight: 650; margin: 0 0 21px; }
+h2 { font-size: 1.125rem; font-weight: 650; margin: 0 0 21px; }
+.muted { color: var(--muted); }
+.proof { color: var(--muted); font-size: .875rem; text-align: center; margin: 21px 0 0; }
+
+.tabs { display: flex; gap: 5px; flex-wrap: wrap; margin-block-end: 21px; }
+.tabs button {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px;
+  background: transparent; color: var(--ink); border: 1px solid transparent; border-radius: 8px; font: inherit; cursor: pointer;
+}
+.tabs button:hover { border-color: var(--line); }
+.tabs button[aria-current=page] { background: var(--card); box-shadow: var(--shadow); font-weight: 600; }
+.tabs button[aria-current=page] .ico { color: var(--accent); }
+
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: start; padding: 10px 8px; border-block-end: 1px solid var(--rule); vertical-align: middle; }
+th { font-size: .8125rem; font-weight: 600; color: var(--muted); }
+.num { text-align: end; font-variant-numeric: tabular-nums; }
+.row-actions { display: flex; gap: 5px; }
+.row-actions button { white-space: nowrap; }
+th { white-space: nowrap; }
+tr.editor td { background: var(--bg); }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 21px; align-items: start; }
+.field { margin: 0 0 21px; } .grid .field { margin: 0; }
+fieldset.field { border: 0; padding: 0; }
+label, legend { display: block; font-weight: 600; font-size: .9375rem; margin: 0 0 5px; padding: 0; }
+label.choice { display: flex; align-items: center; gap: 8px; font-weight: 400; min-height: 32px; }
+input:not([type=radio]), select {
+  width: 100%; min-height: 48px; padding: 0 13px; font: inherit; color: var(--ink);
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+}
+input[type=radio] { width: 20px; height: 20px; accent-color: var(--accent); }
+.lang select { width: auto; min-height: 40px; }
+input:focus-visible, select:focus-visible { outline-offset: 0; border-color: var(--accent); }
+.help { margin: 5px 0 0; font-size: .875rem; color: var(--muted); }
+.buttons { display: flex; gap: 8px; flex-wrap: wrap; align-self: end; }
+
+button { font: inherit; cursor: pointer; border-radius: 8px; display: inline-flex; align-items: center; gap: 8px; }
+button:disabled { opacity: .55; cursor: not-allowed; }
+.primary { min-height: 48px; padding: 0 21px; border: 0; background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.ghost, .danger { min-height: 36px; padding: 0 10px; background: transparent; color: var(--ink); border: 1px solid var(--line); font-size: .875rem; }
+.ghost:hover:not(:disabled) { border-color: var(--ink); }
+.danger { color: var(--err); }
+.danger:hover:not(:disabled) { background: var(--err-bg); }
+
+.notice { display: flex; gap: 8px; align-items: flex-start; margin: 0 0 21px; padding: 0; min-height: 0; }
+.notice:not(:empty) { padding: 13px; border-radius: 8px; border-inline-start: 4px solid; }
+.notice.bad:not(:empty) { background: var(--err-bg); color: var(--err); border-color: var(--accent); }
+.notice.good:not(:empty) { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+.notice .ico { margin-block-start: .25em; }
+
+@media (max-width: 40rem) {
+  .bar { padding: 13px; } .who { width: 100%; order: 9; }
+  main { padding: 21px 13px; } .card { padding: 21px; box-shadow: none; }
+}
+@media (forced-colors: active) { .primary, .ghost, .danger, .tabs button { border: 1px solid ButtonText; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

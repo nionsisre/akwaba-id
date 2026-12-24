@@ -112,6 +112,32 @@ curl -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' \
      -d '{"GrantRole":{"target":4,"client":1,"rank":2}}' https://id.example/admin/actions
 ```
 
+When `admin` is configured, the server also serves the web console at `/console/`
+(Vue, built from `console/` into `crates/server/assets/console/` and embedded in the
+binary, so building the server needs no Node.js). It signs in as a public client with
+the authorization code flow and PKCE, keeps its tokens in memory only, checks `state`
+and `iss` on the way back, and runs under its own policy: its own script and style,
+requests to this server only, never framed. Its texts come in the same twelve languages
+as the sign-in page, and the type checker refuses a catalog with a missing text.
+
+The same API has a command line client, `akwaba-id admin`, for scripts and servers
+without a browser. It never touches the database: each command is a request that the
+model decides for the account whose access token it presents, so the command line has
+no more power than the web console.
+
+```
+export AKWABA_ID_ISSUER=https://id.example AKWABA_ID_TOKEN_FILE=~/.akwaba-id/token
+akwaba-id admin state
+akwaba-id admin invite --id 7 --org 3 --level 2
+akwaba-id admin grant --user 7 --client 1 --rank 2
+akwaba-id admin --json revoke-tokens --user 7
+akwaba-id admin set-credentials --user 7 --login awa --email awa@example.org < password.txt
+```
+
+Output is a table, or JSON with `--json`; exit codes are stable (0 done, 2 refused by the
+model, 3 token missing or expired, 4 conflict). Plain `http://` is refused except to
+the local machine.
+
 ```
 akwaba-id gen-key signing.key ES256
 printf %s 'password' | akwaba-id hash-password
@@ -123,6 +149,31 @@ in PKCS#8 DER; the server recognises either. To change key or algorithm, generat
 key, make it `signing_key` and list the previous one in `retired_signing_keys` until the
 tokens it signed have expired.
 
+### Secrets at rest
+
+Signing keys can be sealed by a vault, so that a copy of the disk or of a backup does not
+give them away:
+
+```
+akwaba-id vault init vault.json < passphrase.txt
+akwaba-id gen-key signing.key ES256 --vault vault.json < passphrase.txt
+akwaba-id vault seal vault.json old.key old.sealed < passphrase.txt
+```
+
+The vault uses envelope encryption: a random 256-bit master key seals each key file with
+XChaCha20-Poly1305, and is itself stored only sealed, once per passphrase slot, under a
+key derived with Argon2id (64 MiB, 3 passes). Several slots let several operators unseal
+the server; `vault add-passphrase` and `vault remove-passphrase` change passphrases
+without touching the sealed files. Every ciphertext is bound to its vault and to its
+purpose, so a sealed file cannot be moved to another vault or used as another kind of
+secret, and a wrong passphrase looks the same as an altered file. Passphrases are read
+from standard input only, never from arguments or the environment.
+
+In the configuration, `"vault": {"file": "vault.json", "passphrase_file": "..."}`
+points to the vault and, optionally, to a file holding the passphrase, such as a systemd
+credential; without `passphrase_file`, the server reads it from standard input at
+startup. The master key is wiped from memory once the signing keys are loaded.
+
 ## Build and test
 
 ```
@@ -131,6 +182,9 @@ cargo test --workspace
 AUTHZ_DIFF_CASES=1000000 cargo test --release -p akwaba-id-authz --test differential
 cargo deny check
 ```
+
+The console is rebuilt with `cd console && npm ci && npm run build`; commit the files it
+writes in `crates/server/assets/console/`.
 
 `cargo deny check` applies `deny.toml`: every RustSec advisory fails the check, only
 permissive licenses compatible with Apache-2.0 are accepted, and dependencies come from

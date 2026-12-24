@@ -17,11 +17,19 @@ const ICON_LOCK: &str = include_str!("../assets/icons/lock.svg");
 
 /// An icon inline, hidden from assistive technologies (the text beside it says it all).
 fn icon(svg: &str) -> String {
-    svg.replacen("<svg ", "<svg class=\"ico\" aria-hidden=\"true\" focusable=\"false\" ", 1)
+    svg.replacen(
+        "<svg ",
+        "<svg class=\"ico\" aria-hidden=\"true\" focusable=\"false\" ",
+        1,
+    )
 }
 pub const FAVICON_ICO: &[u8] = include_bytes!("../assets/favicon.ico");
 pub const ICON_SVG: &str = include_str!("../assets/icon.svg");
 pub const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
+// The administration console, built from `console/` with `npm run build`.
+pub const CONSOLE_HTML: &[u8] = include_bytes!("../assets/console/index.html");
+pub const CONSOLE_JS: &[u8] = include_bytes!("../assets/console/app.js");
+pub const CONSOLE_CSS: &[u8] = include_bytes!("../assets/console/app.css");
 
 // Laterite palette. WCAG contrasts, light then dark theme: text 17.3 and 14.0, secondary
 // text 6.7 and 7.4 at least, field borders 4.2 and 3.7, button text 4.7 and 5.5, error
@@ -93,10 +101,15 @@ fn page(lang: Lang, title: &str, main: &str, footer: &str) -> String {
 pub fn login(lang: Lang, request: &str, client_id: &str, failed_login: Option<&str>) -> String {
     let t = lang.txt();
     let r = html_escape(request);
-    let sub = html_escape(t.continue_to).replace("{app}", &format!("<bdi>{}</bdi>", html_escape(client_id)));
+    let sub = html_escape(t.continue_to)
+        .replace("{app}", &format!("<bdi>{}</bdi>", html_escape(client_id)));
     let (alert, invalid, login_value, focus_login, focus_pw) = match failed_login {
         Some(l) => (
-            format!("<p class=\"alert\" id=\"err\" role=\"alert\">{}<span>{}</span></p>", icon(ICON_ALERT), html_escape(t.incorrect)),
+            format!(
+                "<p class=\"alert\" id=\"err\" role=\"alert\">{}<span>{}</span></p>",
+                icon(ICON_ALERT),
+                html_escape(t.incorrect)
+            ),
             " aria-invalid=\"true\" aria-describedby=\"err\"",
             format!(" value=\"{}\"", html_escape(l)),
             "",
@@ -123,7 +136,12 @@ autocomplete=\"current-password\" required{invalid}{focus_pw}></div>\
         .iter()
         .map(|l| {
             let sel = if *l == lang { " selected" } else { "" };
-            format!("<option value=\"{c}\" lang=\"{g}\"{sel}>{n}</option>", c = l.code(), g = l.tag(), n = l.name())
+            format!(
+                "<option value=\"{c}\" lang=\"{g}\"{sel}>{n}</option>",
+                c = l.code(),
+                g = l.tag(),
+                n = l.name()
+            )
         })
         .collect();
     let footer = format!(
