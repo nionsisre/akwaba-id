@@ -3,7 +3,7 @@
 Run: python design/generer.py  (needs fontTools and Pillow; IBM Plex Sans, SIL OFL 1.1, for the wordmark).
 Writes design/out/svg/*.svg and design/out/png/*.png, favicon.ico and site.webmanifest.
 """
-import json, math, pathlib, subprocess
+import json, math, pathlib, re, shutil, subprocess
 from fontTools.ttLib import TTFont
 from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
@@ -62,7 +62,7 @@ class Mot:
             g = self.cmap[ord(ch)]
             pen = SVGPathPen(self.gs)
             self.gs[g].draw(TransformPen(pen, (k, 0, 0, -k, x0 + x * k, base)))
-            out.append(pen.getCommands())
+            out.append(re.sub(r"\d+\.\d+", lambda m: f"{float(m.group()):.2f}".rstrip("0").rstrip("."), pen.getCommands()))
             x += self.hmtx[g][0]
         return " ".join(out), x * k
 
@@ -147,6 +147,26 @@ def main():
                   {"src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}]},
         indent=1))
     (OUT / "_rendu.html").unlink()
+    serveur(files)
+
+
+def serveur(files):
+    """Assets embedded in the server binary (crates/server/assets)."""
+    dst = ICI.parent / "crates/server/assets"
+    dst.mkdir(exist_ok=True)
+    # Inline logo for the pages: colours come from CSS classes, so it follows the light and dark themes.
+    logo = files["akwaba-id-logo.svg"]
+    logo = logo.replace('<svg xmlns="http://www.w3.org/2000/svg"',
+                        '<svg xmlns="http://www.w3.org/2000/svg" class="logo" role="img" aria-label="Akwaba ID"', 1)
+    logo = logo.replace(f'fill="{CHARCOAL}"/><path d="M17', 'class="tile"/><path d="M17', 1)
+    logo = logo.replace(f'stroke="{BONE}"', 'class="roof"', 1)
+    head, word = logo.split("</g>", 1)
+    word = word.replace(f'fill="{CHARCOAL}"', 'class="word"').replace(f'fill="{LATERITE}"', 'class="id"')
+    head = head.replace(f'fill="{LATERITE}"', 'class="key"')
+    (dst / "logo.svg").write_text(head + "</g>" + word)
+    (dst / "icon.svg").write_text(files["akwaba-id-mark-small.svg"])
+    shutil.copy(OUT / "favicon.ico", dst / "favicon.ico")
+    shutil.copy(OUT / "png/apple-touch-icon.png", dst / "apple-touch-icon.png")
 
 
 if __name__ == "__main__":

@@ -24,8 +24,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod i18n;
 pub mod journal;
 pub mod store;
+mod ui;
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
@@ -39,6 +41,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use i18n::{Lang, Msg};
 use journal::{CodeMeta, Cred, Event, Issued, Mem, Pending, Refresh};
 use oidc_core::RedeemError;
 use serde_json::{json, Value};
@@ -413,6 +416,9 @@ pub fn router(app: App) -> Router {
         .route("/token", axum::routing::post(token))
         .route("/userinfo", get(userinfo).post(userinfo))
         .route("/revoke", axum::routing::post(revoke))
+        .route("/favicon.ico", get(|| async { asset("image/x-icon", ui::FAVICON_ICO) }))
+        .route("/icon.svg", get(|| async { asset("image/svg+xml", ui::ICON_SVG.as_bytes()) }))
+        .route("/apple-touch-icon.png", get(|| async { asset("image/png", ui::APPLE_TOUCH_ICON) }))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(axum::middleware::map_response(security_headers))
         .with_state(app)
@@ -431,8 +437,16 @@ async fn security_headers(mut r: Response) -> Response {
     set(
         h,
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     );
+    r
+}
+
+fn asset(ctype: &'static str, bytes: &'static [u8]) -> Response {
+    let mut r = bytes.into_response();
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
     r
 }
 
@@ -454,42 +468,16 @@ async fn jwks(State(app): State<App>) -> Response {
 
 // ---------------------------------------------------------------- /authorize
 
-fn error_page(status: StatusCode, msg: &str) -> Response {
-    (status, page("Error", &format!("<p class=\"err\">{}</p>", html_escape(msg)))).into_response()
+fn error_page(status: StatusCode, lang: Lang, m: Msg) -> Response {
+    (status, Html(ui::error(lang, m))).into_response()
 }
 
-fn page(title: &str, body: &str) -> Html<String> {
-    Html(format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{t}</title>\
-<style>body{{font-family:system-ui,sans-serif;background:#f6f6f8;color:#1c1c22;display:flex;\
-min-height:100vh;align-items:center;justify-content:center;margin:0}}\
-main{{background:#fff;padding:2rem 2.25rem;border-radius:12px;box-shadow:0 2px 16px rgba(0,0,0,.08);\
-width:100%;max-width:22rem}}h1{{font-size:1.25rem;margin:0 0 1.25rem}}\
-label{{display:block;font-size:.875rem;margin:.75rem 0 .25rem}}\
-input{{width:100%;box-sizing:border-box;padding:.6rem .7rem;border:1px solid #c9c9d1;border-radius:8px;font-size:1rem}}\
-button{{margin-top:1.25rem;width:100%;padding:.7rem;border:0;border-radius:8px;background:#3b3b98;\
-color:#fff;font-size:1rem;cursor:pointer}}.err{{color:#a11;font-size:.9rem}}\
-.app{{color:#666;font-size:.875rem;margin:-.75rem 0 1rem}}</style></head><body><main>{b}</main></body></html>",
-        t = html_escape(title),
-        b = body
-    ))
+fn login_form(lang: Lang, request: &str, client_id: &str, failed_login: Option<&str>) -> Html<String> {
+    Html(ui::login(lang, request, client_id, failed_login))
 }
 
-fn login_form(request: &str, client_id: &str, error: Option<&str>) -> Html<String> {
-    let err = error.map(|e| format!("<p class=\"err\">{}</p>", html_escape(e))).unwrap_or_default();
-    page(
-        "Sign in",
-        &format!(
-            "<h1>Sign in</h1><p class=\"app\">to continue to {c}</p>{err}\
-<form method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
-<label for=\"login\">Login</label><input id=\"login\" name=\"login\" autocomplete=\"username\" required autofocus>\
-<label for=\"password\">Password</label><input id=\"password\" name=\"password\" type=\"password\" \
-autocomplete=\"current-password\" required><button type=\"submit\">Sign in</button></form>",
-            c = html_escape(client_id),
-            r = html_escape(request),
-        ),
-    )
+fn accept_language(h: &HeaderMap) -> Option<&str> {
+    h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok())
 }
 
 fn redirect_error(app: &App, redirect_uri: &str, state: Option<&str>, error: &str) -> Response {
@@ -500,17 +488,18 @@ fn redirect_error(app: &App, redirect_uri: &str, state: Option<&str>, error: &st
     Redirect::to(&with_query(redirect_uri, &p)).into_response()
 }
 
-async fn authorize_get(State(app): State<App>, RawQuery(q): RawQuery) -> Response {
+async fn authorize_get(State(app): State<App>, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
     let Ok(p) = params(q.unwrap_or_default().as_bytes()) else {
-        return error_page(StatusCode::BAD_REQUEST, "Invalid request: repeated parameter.");
+        return error_page(StatusCode::BAD_REQUEST, Lang::negotiate(None, accept_language(&headers)), Msg::Repeated);
     };
+    let lang = Lang::negotiate(p.get("ui_locales").map(String::as_str), accept_language(&headers));
     // Client and redirect URI first: until both are verified, never redirect.
     let Some(client) = p.get("client_id").and_then(|c| app.client(c)) else {
-        return error_page(StatusCode::BAD_REQUEST, "Unknown application.");
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
     let Some(ru) = p.get("redirect_uri").filter(|r| oidc_core::redirect_uri_allowed(&client.redirect_uris, r))
     else {
-        return error_page(StatusCode::BAD_REQUEST, "This redirect address is not registered for the application.");
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::BadRedirect);
     };
     let state = p.get("state").map(String::as_str);
     if p.get("response_type").map(String::as_str) != Some("code") {
@@ -531,7 +520,7 @@ async fn authorize_get(State(app): State<App>, RawQuery(q): RawQuery) -> Respons
         _ => return redirect_error(&app, ru, state, "invalid_request"),
     };
     let Ok(id) = random_token() else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Temporarily unavailable.");
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
     };
     let now = app.now();
     let mut tx = app.tx();
@@ -549,21 +538,30 @@ async fn authorize_get(State(app): State<App>, RawQuery(q): RawQuery) -> Respons
             attempts: 0,
         },
     });
-    tx.finish(login_form(&id, &client.client_id, None).into_response())
+    tx.finish(login_form(lang, &id, &client.client_id, None).into_response())
 }
 
-async fn authorize_post(State(app): State<App>, body: Bytes) -> Response {
+async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let Ok(p) = params(&body) else {
-        return error_page(StatusCode::BAD_REQUEST, "Invalid request.");
+        return error_page(StatusCode::BAD_REQUEST, Lang::negotiate(None, accept_language(&headers)), Msg::InvalidRequest);
     };
-    let (Some(req), Some(login), Some(pw)) = (p.get("request"), p.get("login"), p.get("password")) else {
-        return error_page(StatusCode::BAD_REQUEST, "Invalid request.");
+    // The form carries the language chosen on the first page or with the switch.
+    let lang = p.get("lang").and_then(|l| Lang::from_code(l)).unwrap_or_else(|| Lang::negotiate(None, accept_language(&headers)));
+    let Some(req) = p.get("request") else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
     let key = key_of(req);
     let now = app.now();
     let client_id = match app.lock().mem.pending.get(&key) {
         Some(x) if x.expires_at > now => x.client_id.clone(),
-        _ => return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired. Go back to the application and try again."),
+        _ => return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired),
+    };
+    let (Some(login), Some(pw)) = (p.get("login"), p.get("password")) else {
+        // The language switch: the same form again, in the chosen language; nothing else changes.
+        if p.contains_key("lang") && !p.contains_key("login") && !p.contains_key("password") {
+            return login_form(lang, req, &client_id, None).into_response();
+        }
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
 
     // The slow hash runs without holding the lock.
@@ -577,34 +575,35 @@ async fn authorize_post(State(app): State<App>, body: Bytes) -> Response {
     let user = found
         .filter(|c| ok && tx.mem().accounts.get(login.as_str()) == Some(c))
         .and_then(|c| model_user(tx.mem(), c.user_id));
-    let r = authorize_decide(&app, &mut tx, req, &key, &client_id, user, now);
+    let r = authorize_decide(&app, &mut tx, lang, Form { req, key: &key, client_id: &client_id, login }, user, now);
     tx.finish(r)
 }
 
-fn authorize_decide(
-    app: &App,
-    tx: &mut Tx,
-    req: &str,
-    key: &str,
-    client_id: &str,
-    user: Option<User>,
-    now: u64,
-) -> Response {
+/// The submitted sign-in form.
+struct Form<'a> {
+    req: &'a str,
+    key: &'a str,
+    client_id: &'a str,
+    login: &'a str,
+}
+
+fn authorize_decide(app: &App, tx: &mut Tx, lang: Lang, f: Form<'_>, user: Option<User>, now: u64) -> Response {
+    let Form { req, key, client_id, login } = f;
     let Some(pend) = tx.mem().pending.get(key).filter(|x| x.expires_at > now).cloned() else {
-        return error_page(StatusCode::BAD_REQUEST, "This sign-in page has expired.");
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
     };
     let Some(user) = user else {
         if pend.attempts + 1 >= MAX_ATTEMPTS {
             tx.apply(Event::PendingDrop { key: key.to_owned() });
-            return error_page(StatusCode::BAD_REQUEST, "Too many attempts. Go back to the application and try again.");
+            return error_page(StatusCode::BAD_REQUEST, lang, Msg::TooMany);
         }
         tx.apply(Event::PendingAttempt { key: key.to_owned() });
-        return (StatusCode::UNAUTHORIZED, login_form(req, client_id, Some("Incorrect login or password.")))
+        return (StatusCode::UNAUTHORIZED, login_form(lang, req, client_id, Some(login)))
             .into_response();
     };
     tx.apply(Event::PendingDrop { key: key.to_owned() });
     let Some(client) = app.client(&pend.client_id) else {
-        return error_page(StatusCode::BAD_REQUEST, "Unknown application.");
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
     // The model decides: deleted account, application not enabled for the organization.
     if !login_allowed(&tx.mem().model, &user, client.num) {
@@ -613,7 +612,7 @@ fn authorize_decide(
     let Ok((code, ckey, grant)) =
         oidc_core::prepare(&client.client_id, user.id, &pend.redirect_uri, &pend.challenge, "S256", now)
     else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Temporarily unavailable.");
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
     };
     tx.apply(Event::CodeIssued { key: ckey, grant, meta: CodeMeta { nonce: pend.nonce.clone(), scope: pend.scope.clone() } });
     let mut q = vec![("code", code.as_str()), ("iss", app.issuer())];

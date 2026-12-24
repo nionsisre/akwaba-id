@@ -155,3 +155,8 @@ answer, to see which paths a corpus reaches.
 ## License
 
 Apache License 2.0, see `LICENSE`.
+
+The wordmark is set in IBM Plex Sans (SIL Open Font License 1.1), converted to outlines.
+The interface icons are from Font Awesome Free 7 by Fonticons, Inc., under CC BY 4.0
+(https://fontawesome.com/license/free); each file in `crates/server/assets/icons` keeps its
+attribution.

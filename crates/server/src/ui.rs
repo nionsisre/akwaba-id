@@ -1,0 +1,168 @@
+//! Pages shown to people: the sign-in form and the error pages.
+//!
+//! Rendered on the server, without any script (the policy forbids them): the form works
+//! with password managers, screen readers and scripts disabled. Accessibility targets
+//! WCAG 2.2 AA: contrasts checked for both themes, visible focus, 48 px targets, labels
+//! and autocomplete on every field, errors announced and tied to the fields, logical
+//! properties so that right-to-left languages mirror the layout.
+
+use crate::html_escape;
+use crate::i18n::{Lang, Msg};
+
+const LOGO: &str = include_str!("../assets/logo.svg");
+// Font Awesome Free 7 icons (CC BY 4.0, attribution kept in each file).
+const ICON_ALERT: &str = include_str!("../assets/icons/circle-exclamation.svg");
+const ICON_GLOBE: &str = include_str!("../assets/icons/globe.svg");
+const ICON_LOCK: &str = include_str!("../assets/icons/lock.svg");
+
+/// An icon inline, hidden from assistive technologies (the text beside it says it all).
+fn icon(svg: &str) -> String {
+    svg.replacen("<svg ", "<svg class=\"ico\" aria-hidden=\"true\" focusable=\"false\" ", 1)
+}
+pub const FAVICON_ICO: &[u8] = include_bytes!("../assets/favicon.ico");
+pub const ICON_SVG: &str = include_str!("../assets/icon.svg");
+pub const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
+
+// Laterite palette. WCAG contrasts, light then dark theme: text 17.3 and 14.0, secondary
+// text 6.7 and 7.4 at least, field borders 4.2 and 3.7, button text 4.7 and 5.5, error
+// text 7.3 and 8.7, focus ring 4.2 and 5.5 at least (AA: 4.5 for text, 3 for the rest).
+const STYLE: &str = "\
+:root{color-scheme:light dark;--bg:#F6F2EC;--card:#FFFFFF;--ink:#1E1A17;--muted:#5C534B;--line:#857A70;\
+--accent:#C2512E;--on-accent:#FFFFFF;--accent-hover:#A6431F;--err-bg:#FBEEE9;--err:#8A3115;\
+--tile:#1E1A17;--roof:#EFE6D8;--shadow:0 1px 2px rgba(30,26,23,.06),0 8px 34px rgba(30,26,23,.08)}\
+@media (prefers-color-scheme:dark){:root{--bg:#141210;--card:#1E1A17;--ink:#EFE6D8;--muted:#B3A898;--line:#7E7368;\
+--accent:#E0714C;--on-accent:#1E1A17;--accent-hover:#EB8B69;--err-bg:#3A211A;--err:#F5B9A3;\
+--tile:#2B2520;--roof:#EFE6D8;--shadow:0 0 0 1px #2E2823}}\
+*{box-sizing:border-box}\
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}\
+body{margin:0;min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;align-items:center;\
+justify-content:center;gap:21px;padding:34px 13px;background:var(--bg);color:var(--ink);\
+font:1rem/1.5 system-ui,-apple-system,\"Segoe UI\",Roboto,\"Noto Sans\",\"Helvetica Neue\",Arial,sans-serif}\
+main{width:100%;max-width:25rem;background:var(--card);border-radius:13px;box-shadow:var(--shadow);padding:34px}\
+.logo{display:block;height:34px;width:auto;margin-block-end:34px}\
+.logo .tile{fill:var(--tile)}.logo .roof{stroke:var(--roof)}.logo .key,.logo .id{fill:var(--accent)}\
+.logo .word{fill:var(--ink)}\
+h1{font-size:1.5rem;line-height:1.25;font-weight:650;margin:0}\
+.sub{margin:5px 0 0;color:var(--muted)}.sub bdi{color:var(--ink);font-weight:600}\
+.ico{width:1em;height:1em;flex:none;fill:currentColor}\
+.alert .ico{margin-block-start:.25em}.alert{display:flex;gap:8px;align-items:flex-start;margin:21px 0 0;padding:13px;border-radius:8px;background:var(--err-bg);color:var(--err);\
+border-inline-start:4px solid var(--accent);font-weight:500}\
+form.signin{margin-block-start:21px}\
+label{display:block;font-weight:600;font-size:.9375rem;margin:0 0 5px}\
+.field+.field{margin-block-start:21px}\
+input:not([type=hidden]),select{width:100%;min-height:48px;padding:0 13px;font:inherit;color:var(--ink);\
+background:var(--card);border:1px solid var(--line);border-radius:8px}\
+input[aria-invalid=true]{border-color:var(--accent);border-width:2px}\
+button{min-height:48px;padding:0 21px;font:inherit;font-weight:600;border-radius:8px;cursor:pointer}\
+.primary{width:100%;margin-block-start:34px;border:0;background:var(--accent);color:var(--on-accent)}\
+.primary:hover{background:var(--accent-hover)}\
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}\
+input:focus-visible,select:focus-visible{outline-offset:0;border-color:var(--accent)}\
+footer{width:100%;max-width:25rem;display:flex;flex-direction:column;align-items:center;gap:13px;color:var(--muted);\
+font-size:.875rem;text-align:center}\
+.lang{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}\
+.lang label{margin:0;font-size:inherit;font-weight:500}\
+.lang select{width:auto;min-height:40px}\
+.lang button{min-height:40px;padding:0 13px;background:transparent;color:var(--ink);border:1px solid var(--line)}\
+.lang button:hover{border-color:var(--ink)}\
+.sec{margin:0;display:inline-flex;align-items:center;gap:5px}.sec .ico{width:.8125em;height:.8125em}\
+.lang label{display:inline-flex;align-items:center;gap:5px}\
+@media (max-width:30rem){body{justify-content:flex-start;padding-block-start:21px}main{padding:21px;box-shadow:none}}\
+@media (forced-colors:active){.primary,.lang button{border:1px solid ButtonText}.alert{border:1px solid CanvasText}}\
+@media print{footer{display:none}main{box-shadow:none}}";
+
+fn page(lang: Lang, title: &str, main: &str, footer: &str) -> String {
+    let t = lang.txt();
+    format!(
+        "<!DOCTYPE html><html lang=\"{tag}\" dir=\"{dir}\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"color-scheme\" content=\"light dark\"><meta name=\"robots\" content=\"noindex,nofollow\">\
+<title>{title} | Akwaba ID</title>\
+<link rel=\"icon\" href=\"favicon.ico\" sizes=\"48x48\"><link rel=\"icon\" href=\"icon.svg\" type=\"image/svg+xml\">\
+<link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\"><style>{STYLE}</style></head>\
+<body><main>{LOGO}{main}</main><footer>{footer}<p class=\"sec\">{lock}{sec}</p></footer></body></html>",
+        tag = lang.tag(),
+        dir = if lang.rtl() { "rtl" } else { "ltr" },
+        title = html_escape(title),
+        sec = html_escape(t.secured_by),
+        lock = icon(ICON_LOCK),
+    )
+}
+
+/// The sign-in form. `failed_login`: the login of a refused attempt, kept in the field.
+pub fn login(lang: Lang, request: &str, client_id: &str, failed_login: Option<&str>) -> String {
+    let t = lang.txt();
+    let r = html_escape(request);
+    let sub = html_escape(t.continue_to).replace("{app}", &format!("<bdi>{}</bdi>", html_escape(client_id)));
+    let (alert, invalid, login_value, focus_login, focus_pw) = match failed_login {
+        Some(l) => (
+            format!("<p class=\"alert\" id=\"err\" role=\"alert\">{}<span>{}</span></p>", icon(ICON_ALERT), html_escape(t.incorrect)),
+            " aria-invalid=\"true\" aria-describedby=\"err\"",
+            format!(" value=\"{}\"", html_escape(l)),
+            "",
+            " autofocus",
+        ),
+        None => (String::new(), "", String::new(), " autofocus", ""),
+    };
+    let main = format!(
+        "<h1>{title}</h1><p class=\"sub\">{sub}</p>{alert}\
+<form class=\"signin\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
+<input type=\"hidden\" name=\"lang\" value=\"{code}\">\
+<div class=\"field\"><label for=\"login\">{login}</label><input id=\"login\" name=\"login\" autocomplete=\"username\" \
+autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required{login_value}{invalid}{focus_login}></div>\
+<div class=\"field\"><label for=\"password\">{password}</label><input id=\"password\" name=\"password\" type=\"password\" \
+autocomplete=\"current-password\" required{invalid}{focus_pw}></div>\
+<button class=\"primary\" type=\"submit\">{submit}</button></form>",
+        title = html_escape(t.title),
+        code = lang.code(),
+        login = html_escape(t.login),
+        password = html_escape(t.password),
+        submit = html_escape(t.submit),
+    );
+    let options: String = Lang::ALL
+        .iter()
+        .map(|l| {
+            let sel = if *l == lang { " selected" } else { "" };
+            format!("<option value=\"{c}\" lang=\"{g}\"{sel}>{n}</option>", c = l.code(), g = l.tag(), n = l.name())
+        })
+        .collect();
+    let footer = format!(
+        "<form class=\"lang\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
+<label for=\"lang\">{globe}{label}</label><select id=\"lang\" name=\"lang\">{options}</select>\
+<button type=\"submit\">{change}</button></form>",
+        label = html_escape(t.language),
+        globe = icon(ICON_GLOBE),
+        change = html_escape(t.change),
+    );
+    page(lang, t.title, &main, &footer)
+}
+
+/// An error page: the request cannot go on, the person is told what to do.
+pub fn error(lang: Lang, m: Msg) -> String {
+    let t = lang.txt();
+    let main = format!(
+        "<h1>{}</h1><p class=\"alert\" role=\"alert\">{}<span>{}</span></p>",
+        html_escape(t.error_title),
+        icon(ICON_ALERT),
+        html_escape(t.msg(m))
+    );
+    page(lang, t.error_title, &main, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_escape_and_mirror() {
+        let p = login(Lang::Ar, "r\"<", "app<x>", Some("a\"b"));
+        assert!(p.contains("lang=\"ar\" dir=\"rtl\""));
+        assert!(p.contains("name=\"request\" value=\"r&quot;&lt;\""));
+        assert!(p.contains("<bdi>app&lt;x&gt;</bdi>"));
+        assert!(p.contains("value=\"a&quot;b\""));
+        assert!(p.contains("role=\"alert\""));
+        assert!(!p.contains("<script"));
+        let e = error(Lang::Fr, Msg::Expired);
+        assert!(e.contains("lang=\"fr\" dir=\"ltr\"") && e.contains("a expiré"));
+    }
+}

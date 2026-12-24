@@ -136,7 +136,7 @@ async fn send(t: &T, req: Request<Body>) -> Resp {
     let r = t.router.clone().oneshot(req).await.unwrap();
     let status = r.status();
     let headers = r.headers().clone();
-    let body = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let body = String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned();
     Resp { status, headers, body }
 }
 
@@ -921,4 +921,41 @@ async fn changing_the_signing_algorithm_is_a_rotation() {
     assert_eq!(userinfo(&t, &old_access).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(userinfo(&t, &new_access).await.status, StatusCode::OK);
     assert_eq!(get(&t, "/jwks").await.json()["keys"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pages_follow_the_language_and_the_switch_changes_nothing_else() {
+    let t = setup();
+    // ui_locales first, then Accept-Language, then English.
+    let ar = get(&t, &authorize_uri("web", &[("ui_locales", "xx ar-EG")])).await;
+    assert!(ar.body.contains("lang=\"ar\" dir=\"rtl\""), "{}", ar.body);
+    let req = Request::get(authorize_uri("web", &[])).header(header::ACCEPT_LANGUAGE, "de-CH, fr;q=0.8").body(Body::empty());
+    let de = send(&t, req.unwrap()).await;
+    assert!(de.body.contains("lang=\"de\"") && de.body.contains("Anmelden"));
+    let en = get(&t, &authorize_uri("web", &[])).await;
+    assert!(en.body.contains("lang=\"en\"") && !en.body.contains("<script"));
+
+    // The switch shows the same form in another language, without counting an attempt.
+    let id = request_id(&en.body);
+    for _ in 0..10 {
+        let r = post(&t, "/authorize", &[("request", &id), ("lang", "ja")], None).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.contains("lang=\"ja\"") && r.body.contains(&format!("value=\"{id}\"")));
+    }
+    // The language travels with the form, also on a refused attempt.
+    let r = post(&t, "/authorize", &[("request", &id), ("lang", "fr"), ("login", "alice"), ("password", "nope")], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.body.contains("Identifiant ou mot de passe incorrect.") && r.body.contains("value=\"alice\""));
+    let r = post(&t, "/authorize", &[("request", &id), ("lang", "fr"), ("login", "alice"), ("password", "correct horse")], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    // A switch without a live request is an error page, in the chosen language.
+    let r = post(&t, "/authorize", &[("request", &id), ("lang", "es")], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("ha caducado"));
+
+    for (path, ctype) in [("/favicon.ico", "image/x-icon"), ("/icon.svg", "image/svg+xml"), ("/apple-touch-icon.png", "image/png")] {
+        let r = get(&t, path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert_eq!(r.headers[header::CONTENT_TYPE], ctype);
+    }
 }
