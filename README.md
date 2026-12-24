@@ -1,4 +1,7 @@
-# Self-hosted OpenID Connect provider with a proved authorization model
+# Akwaba ID
+
+A self-hosted OpenID Connect provider with a proved authorization model. *Akwaba* means
+*welcome* in Baoulé, the greeting heard all over Côte d'Ivoire.
 
 Work in progress, not ready for use.
 
@@ -110,9 +113,9 @@ curl -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' \
 ```
 
 ```
-server gen-key signing.key ES256
-printf %s 'password' | server hash-password
-server run config.json
+akwaba-id gen-key signing.key ES256
+printf %s 'password' | akwaba-id hash-password
+akwaba-id run config.json
 ```
 
 `gen-key` writes an Ed25519 seed (32 bytes, the default) or, with `ES256`, a P-256 key
@@ -125,7 +128,7 @@ tokens it signed have expired.
 ```
 cd proofs && lake build && lake build difftest && cd ..
 cargo test --workspace
-AUTHZ_DIFF_CASES=1000000 cargo test --release -p authz --test differential
+AUTHZ_DIFF_CASES=1000000 cargo test --release -p akwaba-id-authz --test differential
 cargo deny check
 ```
 

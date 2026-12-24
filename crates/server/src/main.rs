@@ -1,10 +1,10 @@
 //! Command line entry point.
 //!
 //! ```text
-//! server run <config.json>        serve
-//! server hash-password            read a password on stdin, print its Argon2id hash
-//! server secret-digest            read a client secret on stdin, print its digest
-//! server gen-key <file> [alg]     write a new signing key (mode 0600); alg is EdDSA
+//! akwaba-id run <config.json>        serve
+//! akwaba-id hash-password            read a password on stdin, print its Argon2id hash
+//! akwaba-id secret-digest           read a client secret on stdin, print its digest
+//! akwaba-id gen-key <file> [alg]     write a new signing key (mode 0600); alg is EdDSA
 //!                                 (default, 32-byte seed) or ES256 (PKCS#8 DER)
 //! ```
 
@@ -223,7 +223,7 @@ async fn run() -> Result<(), String> {
             let key = new_key(args.get(3).map_or("EdDSA", String::as_str))?;
             write_secret(&args[2], &key).map_err(|e| format!("{}: {e}", args[2]))
         }
-        _ => Err("usage: server run <config.json> | hash-password | secret-digest | gen-key <file> [EdDSA|ES256]".into()),
+        _ => Err("usage: akwaba-id run <config.json> | hash-password | secret-digest | gen-key <file> [EdDSA|ES256]".into()),
     }
 }
 

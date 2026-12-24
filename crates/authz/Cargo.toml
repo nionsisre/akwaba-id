@@ -1,5 +1,5 @@
 [package]
-name = "authz"
+name = "akwaba-id-authz"
 description = "Authorization model of a multi-tenant OpenID Connect provider, a line by line port of the Lean model in proofs/"
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,9 @@ serde = ["dep:serde"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
+
+[lib]
+name = "authz"
 
 [lints]
 workspace = true

@@ -3,6 +3,76 @@
 version = 4
 
 [[package]]
+name = "akwaba-id-authz"
+version = "0.0.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "akwaba-id-fuzz"
+version = "0.0.0"
+dependencies = [
+ "akwaba-id-authz",
+ "akwaba-id-server",
+ "akwaba-id-tokens",
+ "arbitrary",
+ "axum",
+ "base64",
+ "form_urlencoded",
+ "http-body-util",
+ "libfuzzer-sys",
+ "serde_json",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "akwaba-id-oidc"
+version = "0.0.1"
+dependencies = [
+ "base64",
+ "getrandom",
+ "serde",
+ "sha2",
+ "subtle",
+]
+
+[[package]]
+name = "akwaba-id-server"
+version = "0.0.1"
+dependencies = [
+ "akwaba-id-authz",
+ "akwaba-id-oidc",
+ "akwaba-id-tokens",
+ "argon2",
+ "axum",
+ "base64",
+ "form_urlencoded",
+ "getrandom",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+]
+
+[[package]]
+name = "akwaba-id-tokens"
+version = "0.0.1"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "getrandom",
+ "jsonwebtoken",
+ "p256",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -28,13 +98,6 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
-
-[[package]]
-name = "authz"
-version = "0.0.1"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "autocfg"
@@ -449,24 +512,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fuzz"
-version = "0.0.0"
-dependencies = [
- "arbitrary",
- "authz",
- "axum",
- "base64",
- "form_urlencoded",
- "http-body-util",
- "libfuzzer-sys",
- "serde_json",
- "server",
- "tokens",
- "tokio",
- "tower",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -724,17 +769,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "oidc-core"
-version = "0.0.1"
-dependencies = [
- "base64",
- "getrandom",
- "serde",
- "sha2",
- "subtle",
 ]
 
 [[package]]
@@ -1067,26 +1101,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "server"
-version = "0.0.1"
-dependencies = [
- "argon2",
- "authz",
- "axum",
- "base64",
- "form_urlencoded",
- "getrandom",
- "oidc-core",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tokens",
- "tokio",
-]
-
-[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1217,20 +1231,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "tokens"
-version = "0.0.1"
-dependencies = [
- "base64",
- "ed25519-dalek",
- "getrandom",
- "jsonwebtoken",
- "p256",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]

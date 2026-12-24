@@ -1,5 +1,5 @@
 [package]
-name = "fuzz"
+name = "akwaba-id-fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -11,9 +11,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
-authz = { path = "../crates/authz" }
-server = { path = "../crates/server" }
-tokens = { path = "../crates/tokens" }
+akwaba-id-authz = { path = "../crates/authz" }
+akwaba-id-server = { path = "../crates/server" }
+akwaba-id-tokens = { path = "../crates/tokens" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
