@@ -10,15 +10,16 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 /// RFC 7636, 4.1: 43 to 128 characters from the unreserved set.
 pub fn verifier_is_well_formed(v: &str) -> bool {
     (43..=128).contains(&v.len())
-        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
 /// `BASE64URL(SHA256(verifier))` without padding.
@@ -61,7 +62,10 @@ pub struct Grant {
 pub enum RedeemError {
     UnknownCode,
     /// The code was already redeemed: revoke everything issued from it.
-    Replay { user_id: u64, client_id: String },
+    Replay {
+        user_id: u64,
+        client_id: String,
+    },
     Expired,
     ClientMismatch,
     RedirectMismatch,
@@ -125,7 +129,14 @@ impl CodeStore {
         method: &str,
         now: u64,
     ) -> Result<String, &'static str> {
-        let (code, key, grant) = prepare(client_id, user_id, redirect_uri, code_challenge, method, now)?;
+        let (code, key, grant) = prepare(
+            client_id,
+            user_id,
+            redirect_uri,
+            code_challenge,
+            method,
+            now,
+        )?;
         self.insert(key, grant);
         Ok(code)
     }
@@ -155,9 +166,16 @@ impl CodeStore {
     ) -> Result<Grant, RedeemError> {
         let key = code_key(code);
         if let Some(g) = self.spent.get(&key) {
-            return Err(RedeemError::Replay { user_id: g.user_id, client_id: g.client_id.clone() });
+            return Err(RedeemError::Replay {
+                user_id: g.user_id,
+                client_id: g.client_id.clone(),
+            });
         }
-        let g = self.live.get(&key).cloned().ok_or(RedeemError::UnknownCode)?;
+        let g = self
+            .live
+            .get(&key)
+            .cloned()
+            .ok_or(RedeemError::UnknownCode)?;
         self.spend(&key);
         if now >= g.expires_at {
             return Err(RedeemError::Expired);
@@ -194,7 +212,10 @@ mod tests {
     fn rfc7636_vector() {
         assert_eq!(s256_challenge(V), C);
         assert!(verify_pkce_s256(V, C));
-        assert!(!verify_pkce_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXj", C));
+        assert!(!verify_pkce_s256(
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXj",
+            C
+        ));
     }
 
     #[test]
@@ -202,7 +223,10 @@ mod tests {
         assert!(!verify_pkce_s256("short", &s256_challenge("short")));
         let bad = "a".repeat(42) + " ";
         assert!(!verify_pkce_s256(&bad, &s256_challenge(&bad)));
-        assert!(!verify_pkce_s256(&"a".repeat(129), &s256_challenge(&"a".repeat(129))));
+        assert!(!verify_pkce_s256(
+            &"a".repeat(129),
+            &s256_challenge(&"a".repeat(129))
+        ));
     }
 
     #[test]
@@ -210,8 +234,14 @@ mod tests {
         let reg = vec![RU.to_owned()];
         assert!(redirect_uri_allowed(&reg, RU));
         assert!(!redirect_uri_allowed(&reg, "https://app.example/callback/"));
-        assert!(!redirect_uri_allowed(&reg, "https://app.example/callback?x=1"));
-        assert!(!redirect_uri_allowed(&reg, "https://app.example.evil/callback"));
+        assert!(!redirect_uri_allowed(
+            &reg,
+            "https://app.example/callback?x=1"
+        ));
+        assert!(!redirect_uri_allowed(
+            &reg,
+            "https://app.example.evil/callback"
+        ));
         assert!(!redirect_uri_allowed(&reg, "HTTPS://app.example/callback"));
     }
 
@@ -229,7 +259,10 @@ mod tests {
         assert_eq!(g.user_id, 4);
         assert_eq!(
             s.redeem(&code, "c1", RU, V, 1011),
-            Err(RedeemError::Replay { user_id: 4, client_id: "c1".into() })
+            Err(RedeemError::Replay {
+                user_id: 4,
+                client_id: "c1".into()
+            })
         );
     }
 
@@ -237,14 +270,29 @@ mod tests {
     fn every_mismatch_spends_the_code() {
         for (client, ru, v, now, err) in [
             ("c2", RU, V, 1010, RedeemError::ClientMismatch),
-            ("c1", "https://app.example/other", V, 1010, RedeemError::RedirectMismatch),
-            ("c1", RU, "x".repeat(43).as_str(), 1010, RedeemError::PkceFailed),
+            (
+                "c1",
+                "https://app.example/other",
+                V,
+                1010,
+                RedeemError::RedirectMismatch,
+            ),
+            (
+                "c1",
+                RU,
+                "x".repeat(43).as_str(),
+                1010,
+                RedeemError::PkceFailed,
+            ),
             ("c1", RU, V, 1000 + CODE_TTL, RedeemError::Expired),
         ] {
             let mut s = CodeStore::new();
             let code = s.issue("c1", 4, RU, C, "S256", 1000).unwrap();
             assert_eq!(s.redeem(&code, client, ru, v, now), Err(err));
-            assert!(matches!(s.redeem(&code, "c1", RU, V, 1010), Err(RedeemError::Replay { .. })));
+            assert!(matches!(
+                s.redeem(&code, "c1", RU, V, 1010),
+                Err(RedeemError::Replay { .. })
+            ));
         }
     }
 
@@ -270,7 +318,10 @@ mod tests {
     #[test]
     fn unknown_code() {
         let mut s = CodeStore::new();
-        assert_eq!(s.redeem("nope", "c1", RU, V, 0), Err(RedeemError::UnknownCode));
+        assert_eq!(
+            s.redeem("nope", "c1", RU, V, 0),
+            Err(RedeemError::UnknownCode)
+        );
     }
 
     #[test]

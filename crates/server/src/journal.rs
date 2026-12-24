@@ -81,27 +81,69 @@ pub enum Event {
     /// Initial state of the authorization model (first start only).
     Seed(authz::State),
     /// A step of the model, recorded only after `authz::authorize` accepted it.
-    Model { actor: User, act: Action },
-    PendingNew { key: String, p: Pending },
-    PendingAttempt { key: String },
-    PendingDrop { key: String },
-    CodeIssued { key: String, grant: Grant, meta: CodeMeta },
-    CodeSpent { key: String },
-    CodeTokens { key: String, issued: Issued },
-    RefreshNew { key: String, r: Refresh },
-    RefreshUsed { key: String },
-    RevokeFamily { family: String },
-    RevokeCode { key: String },
+    Model {
+        actor: User,
+        act: Action,
+    },
+    PendingNew {
+        key: String,
+        p: Pending,
+    },
+    PendingAttempt {
+        key: String,
+    },
+    PendingDrop {
+        key: String,
+    },
+    CodeIssued {
+        key: String,
+        grant: Grant,
+        meta: CodeMeta,
+    },
+    CodeSpent {
+        key: String,
+    },
+    CodeTokens {
+        key: String,
+        issued: Issued,
+    },
+    RefreshNew {
+        key: String,
+        r: Refresh,
+    },
+    RefreshUsed {
+        key: String,
+    },
+    RevokeFamily {
+        family: String,
+    },
+    RevokeCode {
+        key: String,
+    },
     /// Retire one access token (rotation), keeping the refresh history.
-    DropToken { id: u64 },
-    TokenExp { id: u64, exp: u64 },
-    RevokeToken { id: u64 },
-    Purge { now: u64 },
+    DropToken {
+        id: u64,
+    },
+    TokenExp {
+        id: u64,
+        exp: u64,
+    },
+    RevokeToken {
+        id: u64,
+    },
+    Purge {
+        now: u64,
+    },
     /// Set the credentials of `login`, replacing any other login of the same account.
-    AccountSet { login: String, cred: Cred },
+    AccountSet {
+        login: String,
+        cred: Cred,
+    },
     /// Revoke every token of an account (its own password change). Like every
     /// revocation, it only removes tokens from the model's state.
-    SignOut { user_id: u64 },
+    SignOut {
+        user_id: u64,
+    },
 }
 
 /// How long a spent code is remembered after its expiry, to detect late replays.
@@ -169,11 +211,18 @@ pub fn apply(m: &mut Mem, ev: &Event) {
         Event::RevokeToken { id } => revoke_ids(m, &[*id]),
         Event::Purge { now } => purge(m, *now),
         Event::AccountSet { login, cred } => {
-            m.accounts.retain(|l, c| c.user_id != cred.user_id || l == login);
+            m.accounts
+                .retain(|l, c| c.user_id != cred.user_id || l == login);
             m.accounts.insert(login.clone(), cred.clone());
         }
         Event::SignOut { user_id } => {
-            let ids: Vec<u64> = m.model.tokens.iter().filter(|t| t.user == *user_id).map(|t| t.id).collect();
+            let ids: Vec<u64> = m
+                .model
+                .tokens
+                .iter()
+                .filter(|t| t.user == *user_id)
+                .map(|t| t.id)
+                .collect();
             revoke_ids(m, &ids);
             m.refresh.retain(|_, r| r.user_id != *user_id);
         }
@@ -189,7 +238,12 @@ fn revoke_ids(m: &mut Mem, ids: &[u64]) {
 }
 
 fn revoke_family(m: &mut Mem, family: &str) {
-    let ids: Vec<u64> = m.refresh.values().filter(|r| r.family == family).map(|r| r.token_id).collect();
+    let ids: Vec<u64> = m
+        .refresh
+        .values()
+        .filter(|r| r.family == family)
+        .map(|r| r.token_id)
+        .collect();
     m.refresh.retain(|_, r| r.family != family);
     revoke_ids(m, &ids);
 }
@@ -198,7 +252,12 @@ fn purge(m: &mut Mem, now: u64) {
     m.codes.purge(now, SPENT_CODE_MEMORY);
     m.pending.retain(|_, x| x.expires_at > now);
     m.refresh.retain(|_, r| r.expires_at > now);
-    let expired: Vec<u64> = m.token_exp.iter().filter(|(_, e)| **e <= now).map(|(t, _)| *t).collect();
+    let expired: Vec<u64> = m
+        .token_exp
+        .iter()
+        .filter(|(_, e)| **e <= now)
+        .map(|(t, _)| *t)
+        .collect();
     for t in &expired {
         m.token_exp.remove(t);
     }
@@ -206,6 +265,8 @@ fn purge(m: &mut Mem, now: u64) {
     // Keep what a code issued while any of it is alive.
     let live: Vec<u64> = m.model.tokens.iter().map(|t| t.id).collect();
     let fams: Vec<&str> = m.refresh.values().map(|r| r.family.as_str()).collect();
-    m.code_tokens
-        .retain(|_, i| i.ids.iter().any(|t| live.contains(t)) || i.families.iter().any(|f| fams.contains(&f.as_str())));
+    m.code_tokens.retain(|_, i| {
+        i.ids.iter().any(|t| live.contains(t))
+            || i.families.iter().any(|f| fams.contains(&f.as_str()))
+    });
 }

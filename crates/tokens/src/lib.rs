@@ -62,7 +62,9 @@ pub fn okp_thumbprint(x_b64: &str) -> String {
 /// RFC 7638 thumbprint of a P-256 public key: SHA-256 of the canonical JWK
 /// `{"crv":"P-256","kty":"EC","x":...,"y":...}`.
 pub fn ec_thumbprint(x_b64: &str, y_b64: &str) -> String {
-    thumbprint(&format!(r#"{{"crv":"P-256","kty":"EC","x":"{x_b64}","y":"{y_b64}"}}"#))
+    thumbprint(&format!(
+        r#"{{"crv":"P-256","kty":"EC","x":"{x_b64}","y":"{y_b64}"}}"#
+    ))
 }
 
 fn thumbprint(canonical: &str) -> String {
@@ -89,19 +91,26 @@ impl SignKey {
         let sk = ed25519_dalek::SigningKey::from_bytes(seed);
         let x = URL_SAFE_NO_PAD.encode(sk.verifying_key().as_bytes());
         let der = sk.to_pkcs8_der().map_err(|e| e.to_string())?;
-        Ok(Self { alg: Alg::EdDSA, kid: okp_thumbprint(&x), public: Public::Okp { x }, encoding: EncodingKey::from_ed_der(der.as_bytes()) })
+        Ok(Self {
+            alg: Alg::EdDSA,
+            kid: okp_thumbprint(&x),
+            public: Public::Okp { x },
+            encoding: EncodingKey::from_ed_der(der.as_bytes()),
+        })
     }
 
     /// P-256 key from its 32-byte secret scalar (big-endian, in `1..n`).
     pub fn from_p256_scalar(d: &[u8; 32]) -> Result<Self, String> {
-        let sk = p256::ecdsa::SigningKey::from_slice(d).map_err(|_| "invalid P-256 secret".to_owned())?;
+        let sk = p256::ecdsa::SigningKey::from_slice(d)
+            .map_err(|_| "invalid P-256 secret".to_owned())?;
         Self::from_p256(&sk)
     }
 
     /// P-256 key from a PKCS#8 DER document (the format written by `p256_pkcs8`).
     pub fn from_p256_pkcs8(der: &[u8]) -> Result<Self, String> {
         use p256::pkcs8::DecodePrivateKey;
-        let sk = p256::ecdsa::SigningKey::from_pkcs8_der(der).map_err(|_| "invalid P-256 PKCS#8 key".to_owned())?;
+        let sk = p256::ecdsa::SigningKey::from_pkcs8_der(der)
+            .map_err(|_| "invalid P-256 PKCS#8 key".to_owned())?;
         Self::from_p256(&sk)
     }
 
@@ -140,8 +149,12 @@ impl SignKey {
     /// The public JWK (RFC 7517) of this key.
     pub fn jwk(&self) -> Value {
         match &self.public {
-            Public::Okp { x } => json!({"kty": "OKP", "crv": "Ed25519", "x": x, "kid": self.kid, "use": "sig", "alg": "EdDSA"}),
-            Public::Ec { x, y } => json!({"kty": "EC", "crv": "P-256", "x": x, "y": y, "kid": self.kid, "use": "sig", "alg": "ES256"}),
+            Public::Okp { x } => {
+                json!({"kty": "OKP", "crv": "Ed25519", "x": x, "kid": self.kid, "use": "sig", "alg": "EdDSA"})
+            }
+            Public::Ec { x, y } => {
+                json!({"kty": "EC", "crv": "P-256", "x": x, "y": y, "kid": self.kid, "use": "sig", "alg": "ES256"})
+            }
         }
     }
 
@@ -174,8 +187,13 @@ pub fn p256_scalar() -> Result<[u8; 32], String> {
 /// PKCS#8 DER document of the P-256 key with secret scalar `d`.
 pub fn p256_pkcs8(d: &[u8; 32]) -> Result<Vec<u8>, String> {
     use p256::pkcs8::EncodePrivateKey;
-    let sk = p256::ecdsa::SigningKey::from_slice(d).map_err(|_| "invalid P-256 secret".to_owned())?;
-    Ok(sk.to_pkcs8_der().map_err(|e| e.to_string())?.as_bytes().to_vec())
+    let sk =
+        p256::ecdsa::SigningKey::from_slice(d).map_err(|_| "invalid P-256 secret".to_owned())?;
+    Ok(sk
+        .to_pkcs8_der()
+        .map_err(|e| e.to_string())?
+        .as_bytes()
+        .to_vec())
 }
 
 /// Active signing key plus retired keys still accepted for verification.
@@ -186,7 +204,10 @@ pub struct KeySet {
 
 impl KeySet {
     pub fn new(active: SignKey) -> Self {
-        Self { active, retired: Vec::new() }
+        Self {
+            active,
+            retired: Vec::new(),
+        }
     }
 
     /// Make `next` the signing key; the previous one is kept for verification.
@@ -211,10 +232,7 @@ impl KeySet {
 
     /// The public JWK Set served at `jwks_uri`.
     pub fn jwks(&self) -> Value {
-        let keys: Vec<Value> = self
-            .all()
-            .map(SignKey::jwk)
-            .collect();
+        let keys: Vec<Value> = self.all().map(SignKey::jwk).collect();
         json!({ "keys": keys })
     }
 
@@ -232,12 +250,22 @@ impl KeySet {
 
     /// Verify signature (key chosen by `kid` among published keys, algorithm pinned to
     /// that key's), issuer, audience and expiry.
-    pub fn verify<C: for<'de> Deserialize<'de>>(&self, token: &str, issuer: &str, audience: &str) -> Result<C, String> {
+    pub fn verify<C: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        issuer: &str,
+        audience: &str,
+    ) -> Result<C, String> {
         self.verify_for(token, issuer, &[audience])
     }
 
     /// As `verify`, accepting any of the given audiences (a resource shared by several clients).
-    pub fn verify_for<C: for<'de> Deserialize<'de>>(&self, token: &str, issuer: &str, audiences: &[&str]) -> Result<C, String> {
+    pub fn verify_for<C: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        issuer: &str,
+        audiences: &[&str],
+    ) -> Result<C, String> {
         if audiences.is_empty() {
             return Err("no audience".into());
         }
@@ -253,7 +281,9 @@ impl KeySet {
         v.set_audience(audiences);
         v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         v.leeway = 0;
-        jsonwebtoken::decode::<C>(token, &dk, &v).map(|d| d.claims).map_err(|e| e.to_string())
+        jsonwebtoken::decode::<C>(token, &dk, &v)
+            .map(|d| d.claims)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -323,7 +353,10 @@ mod tests {
     }
 
     fn now() -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
     }
 
     fn access(aud: &str, exp: u64) -> AccessClaims {
@@ -359,7 +392,10 @@ mod tests {
         let ks = KeySet::new(SignKey::generate(Alg::EdDSA).unwrap());
         let t = ks.sign(&access("app-100", now() + 300)).unwrap();
         assert!(ks.verify::<AccessClaims>(&t, ISS, "app-101").is_err());
-        assert!(ks.verify::<AccessClaims>(&t, "https://evil.example", "app-100").is_err());
+        assert!(
+            ks.verify::<AccessClaims>(&t, "https://evil.example", "app-100")
+                .is_err()
+        );
         let old = ks.sign(&access("app-100", now() - 1)).unwrap();
         assert!(ks.verify::<AccessClaims>(&old, ISS, "app-100").is_err());
     }
@@ -370,13 +406,20 @@ mod tests {
         let t = ks.sign(&access("app-100", now() + 300)).unwrap();
         let parts: Vec<&str> = t.split('.').collect();
         let forged_payload = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&AccessClaims { ranks: vec![3], ..access("app-100", now() + 300) }).unwrap(),
+            serde_json::to_vec(&AccessClaims {
+                ranks: vec![3],
+                ..access("app-100", now() + 300)
+            })
+            .unwrap(),
         );
         let forged = format!("{}.{}.{}", parts[0], forged_payload, parts[2]);
         assert!(ks.verify::<AccessClaims>(&forged, ISS, "app-100").is_err());
         let none_header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
         let unsigned = format!("{}.{}.", none_header, parts[1]);
-        assert!(ks.verify::<AccessClaims>(&unsigned, ISS, "app-100").is_err());
+        assert!(
+            ks.verify::<AccessClaims>(&unsigned, ISS, "app-100")
+                .is_err()
+        );
     }
 
     #[test]
@@ -394,7 +437,10 @@ mod tests {
         let old_kid = jsonwebtoken::decode_header(&before).unwrap().kid.unwrap();
         ks.rotate(SignKey::generate(Alg::EdDSA).unwrap());
         let after = ks.sign(&access("app-100", now() + 300)).unwrap();
-        assert_ne!(jsonwebtoken::decode_header(&after).unwrap().kid.unwrap(), old_kid);
+        assert_ne!(
+            jsonwebtoken::decode_header(&after).unwrap().kid.unwrap(),
+            old_kid
+        );
         assert!(ks.verify::<AccessClaims>(&before, ISS, "app-100").is_ok());
         assert_eq!(ks.jwks()["keys"].as_array().unwrap().len(), 2);
         ks.drop_retired(&old_kid);
@@ -405,7 +451,14 @@ mod tests {
     #[test]
     fn id_token_nonce() {
         let ks = KeySet::new(rfc_key());
-        let c = IdClaims { iss: ISS.into(), sub: "4".into(), aud: "app-100".into(), exp: now() + 300, iat: now(), nonce: Some("n-0S6_WzA2Mj".into()) };
+        let c = IdClaims {
+            iss: ISS.into(),
+            sub: "4".into(),
+            aud: "app-100".into(),
+            exp: now() + 300,
+            iat: now(),
+            nonce: Some("n-0S6_WzA2Mj".into()),
+        };
         let t = ks.sign(&c).unwrap();
         let back: IdClaims = ks.verify(&t, ISS, "app-100").unwrap();
         assert_eq!(back, c);
@@ -441,15 +494,25 @@ mod tests {
         assert_eq!(k.jwk()["y"], EC_Y);
         let (signing_input, sig) = EC_JWS.rsplit_once('.').unwrap();
         let dk = k.decoding().unwrap();
-        assert!(jsonwebtoken::crypto::verify(sig, signing_input.as_bytes(), &dk, Algorithm::ES256).unwrap());
-        assert!(!jsonwebtoken::crypto::verify(sig, b"eyJhbGciOiJFUzI1NiJ9.e30", &dk, Algorithm::ES256).unwrap_or(false));
+        assert!(
+            jsonwebtoken::crypto::verify(sig, signing_input.as_bytes(), &dk, Algorithm::ES256)
+                .unwrap()
+        );
+        assert!(
+            !jsonwebtoken::crypto::verify(sig, b"eyJhbGciOiJFUzI1NiJ9.e30", &dk, Algorithm::ES256)
+                .unwrap_or(false)
+        );
     }
 
     /// Our thumbprints agree with an independent implementation (jsonwebtoken's).
     #[test]
     fn thumbprints_match_jsonwebtoken() {
         use jsonwebtoken::jwk::{Jwk, ThumbprintHash};
-        for k in [rfc_key(), rfc_ec_key(), SignKey::generate(Alg::ES256).unwrap()] {
+        for k in [
+            rfc_key(),
+            rfc_ec_key(),
+            SignKey::generate(Alg::ES256).unwrap(),
+        ] {
             let jwk: Jwk = serde_json::from_value(k.jwk()).unwrap();
             assert_eq!(jwk.thumbprint(ThumbprintHash::SHA256).unwrap(), k.kid());
         }
@@ -464,7 +527,10 @@ mod tests {
         let ks = KeySet::new(k);
         assert_eq!(ks.signing_alg(), Alg::ES256);
         let t = ks.sign(&access("app-100", now() + 300)).unwrap();
-        assert_eq!(jsonwebtoken::decode_header(&t).unwrap().alg, Algorithm::ES256);
+        assert_eq!(
+            jsonwebtoken::decode_header(&t).unwrap().alg,
+            Algorithm::ES256
+        );
         let c: AccessClaims = ks.verify(&t, ISS, "app-100").unwrap();
         assert_eq!(c.ranks, vec![1]);
         assert!(ks.verify::<AccessClaims>(&t, ISS, "app-101").is_err());
@@ -486,14 +552,22 @@ mod tests {
         ks.rotate(SignKey::generate(Alg::ES256).unwrap());
         let t = ks.sign(&access("app-100", now() + 300)).unwrap();
         let (h, rest) = t.split_once('.').unwrap();
-        let mut header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).unwrap()).unwrap();
+        let mut header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).unwrap()).unwrap();
         header["alg"] = json!("EdDSA");
         let relabelled = format!("{}.{rest}", URL_SAFE_NO_PAD.encode(header.to_string()));
-        assert_eq!(ks.verify::<AccessClaims>(&relabelled, ISS, "app-100").unwrap_err(), "unexpected algorithm");
+        assert_eq!(
+            ks.verify::<AccessClaims>(&relabelled, ISS, "app-100")
+                .unwrap_err(),
+            "unexpected algorithm"
+        );
         for alg in ["HS256", "RS256", "ES384"] {
             header["alg"] = json!(alg);
             let relabelled = format!("{}.{rest}", URL_SAFE_NO_PAD.encode(header.to_string()));
-            assert!(ks.verify::<AccessClaims>(&relabelled, ISS, "app-100").is_err());
+            assert!(
+                ks.verify::<AccessClaims>(&relabelled, ISS, "app-100")
+                    .is_err()
+            );
         }
     }
 
@@ -507,7 +581,12 @@ mod tests {
         let after = ks.sign(&access("app-100", now() + 300)).unwrap();
         assert!(ks.verify::<AccessClaims>(&before, ISS, "app-100").is_ok());
         assert!(ks.verify::<AccessClaims>(&after, ISS, "app-100").is_ok());
-        let kty: Vec<Value> = ks.jwks()["keys"].as_array().unwrap().iter().map(|k| k["kty"].clone()).collect();
+        let kty: Vec<Value> = ks.jwks()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kty"].clone())
+            .collect();
         assert_eq!(kty, vec![json!("EC"), json!("OKP")]);
     }
 }

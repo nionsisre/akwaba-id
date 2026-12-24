@@ -34,18 +34,28 @@ impl Rng {
 const LEVELS: [u64; 6] = [0, 1, 5, 10, 20, 30];
 
 fn scope(r: &mut Rng) -> Scope {
-    if r.below(4) == 0 { Scope::Central } else { Scope::Org(r.below(3)) }
+    if r.below(4) == 0 {
+        Scope::Central
+    } else {
+        Scope::Org(r.below(3))
+    }
 }
 
 fn user(r: &mut Rng) -> User {
-    User { id: r.below(6), scope: scope(r), level: r.pick(&LEVELS) }
+    User {
+        id: r.below(6),
+        scope: scope(r),
+        level: r.pick(&LEVELS),
+    }
 }
 
 fn gen_case(r: &mut Rng) -> ([u64; 3], State, User, Action) {
     let thr = [r.pick(&LEVELS), r.pick(&LEVELS), r.pick(&LEVELS)];
     let users: Vec<User> = (0..r.below(6)).map(|_| user(r)).collect();
     let org_apps = (0..r.below(5)).map(|_| (r.below(3), r.below(3))).collect();
-    let app_roles = (0..r.below(7)).map(|_| (r.below(6), r.below(3), r.below(5))).collect();
+    let app_roles = (0..r.below(7))
+        .map(|_| (r.below(6), r.below(3), r.below(5)))
+        .collect();
     let tokens = (0..r.below(4))
         .map(|_| Token {
             id: r.below(4),
@@ -60,16 +70,47 @@ fn gen_case(r: &mut Rng) -> ([u64; 3], State, User, Action) {
         user(r)
     };
     let act = match r.below(8) {
-        0 => Action::Invite { id: r.below(7), scope: scope(r), level: r.pick(&LEVELS) },
-        1 => Action::EnableApp { org: r.below(3), client: r.below(3) },
-        2 => Action::DisableApp { org: r.below(3), client: r.below(3) },
-        3 => Action::GrantRole { target: r.below(6), client: r.below(3), rank: r.below(5) },
-        4 => Action::RevokeRole { target: r.below(6), client: r.below(3), rank: r.below(5) },
+        0 => Action::Invite {
+            id: r.below(7),
+            scope: scope(r),
+            level: r.pick(&LEVELS),
+        },
+        1 => Action::EnableApp {
+            org: r.below(3),
+            client: r.below(3),
+        },
+        2 => Action::DisableApp {
+            org: r.below(3),
+            client: r.below(3),
+        },
+        3 => Action::GrantRole {
+            target: r.below(6),
+            client: r.below(3),
+            rank: r.below(5),
+        },
+        4 => Action::RevokeRole {
+            target: r.below(6),
+            client: r.below(3),
+            rank: r.below(5),
+        },
         5 => Action::DeleteUser { target: r.below(6) },
         6 => Action::RevokeTokens { target: r.below(6) },
-        _ => Action::Login { client: r.below(3), token_id: r.below(5) },
+        _ => Action::Login {
+            client: r.below(3),
+            token_id: r.below(5),
+        },
     };
-    (thr, State { users, org_apps, app_roles, tokens }, actor, act)
+    (
+        thr,
+        State {
+            users,
+            org_apps,
+            app_roles,
+            tokens,
+        },
+        actor,
+        act,
+    )
 }
 
 fn ser_scope(sc: Scope, o: &mut Vec<u64>) {
@@ -108,8 +149,16 @@ fn ser_action(a: &Action, o: &mut Vec<u64>) {
         }
         Action::EnableApp { org, client } => o.extend([1, org, client]),
         Action::DisableApp { org, client } => o.extend([2, org, client]),
-        Action::GrantRole { target, client, rank } => o.extend([3, target, client, rank]),
-        Action::RevokeRole { target, client, rank } => o.extend([4, target, client, rank]),
+        Action::GrantRole {
+            target,
+            client,
+            rank,
+        } => o.extend([3, target, client, rank]),
+        Action::RevokeRole {
+            target,
+            client,
+            rank,
+        } => o.extend([4, target, client, rank]),
         Action::DeleteUser { target } => o.extend([5, target]),
         Action::RevokeTokens { target } => o.extend([6, target]),
         Action::Login { client, token_id } => o.extend([7, client, token_id]),
@@ -137,14 +186,19 @@ fn rust_answer(thr: [u64; 3], s: &State, a: &User, act: &Action) -> String {
 }
 
 fn oracle_path() -> PathBuf {
-    std::env::var_os("AUTHZ_ORACLE").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proofs/.lake/build/bin/difftest")
-    })
+    std::env::var_os("AUTHZ_ORACLE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proofs/.lake/build/bin/difftest")
+        })
 }
 
 #[test]
 fn rust_agrees_with_lean_model() {
-    let n: usize = std::env::var("AUTHZ_DIFF_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let n: usize = std::env::var("AUTHZ_DIFF_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20_000);
     let oracle = oracle_path();
     assert!(
         oracle.exists(),
@@ -178,15 +232,30 @@ fn rust_agrees_with_lean_model() {
         .collect();
     writer.join().unwrap().unwrap();
     assert!(child.wait().unwrap().success());
-    assert_eq!(answers.len(), n, "the oracle answered {} cases out of {n}", answers.len());
+    assert_eq!(
+        answers.len(),
+        n,
+        "the oracle answered {} cases out of {n}",
+        answers.len()
+    );
 
     let (mut allowed, mut refused) = (0usize, 0usize);
     for (i, ((thr, s, a, act), lean)) in cases.iter().zip(&answers).enumerate() {
         let rust = rust_answer(*thr, s, a, act);
-        assert_eq!(&rust, lean, "case {i} differs\nstate {s:?}\nactor {a:?}\naction {act:?}");
-        if rust.starts_with('1') { allowed += 1 } else { refused += 1 }
+        assert_eq!(
+            &rust, lean,
+            "case {i} differs\nstate {s:?}\nactor {a:?}\naction {act:?}"
+        );
+        if rust.starts_with('1') {
+            allowed += 1
+        } else {
+            refused += 1
+        }
     }
     // The generator must exercise both outcomes, or the comparison proves little.
-    assert!(allowed > n / 50 && refused > n / 50, "allowed {allowed}, refused {refused}");
+    assert!(
+        allowed > n / 50 && refused > n / 50,
+        "allowed {allowed}, refused {refused}"
+    );
     eprintln!("{n} cases agree: {allowed} allowed, {refused} refused");
 }

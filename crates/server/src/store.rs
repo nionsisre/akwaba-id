@@ -25,7 +25,12 @@ fn err(e: impl std::fmt::Display) -> String {
 #[cfg(unix)]
 fn create_private(path: &str) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(format!("{path}: {e}")),
@@ -42,10 +47,13 @@ impl Store {
     pub fn open(path: &str) -> Result<(Store, Mem, bool), String> {
         create_private(path)?;
         let conn = Connection::open(path).map_err(err)?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
-        conn.pragma_update(None, "synchronous", "FULL").map_err(err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(err)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(err)?;
         // Deleted content is overwritten with zeros, not left in free pages.
-        conn.pragma_update(None, "secure_delete", "ON").map_err(err)?;
+        conn.pragma_update(None, "secure_delete", "ON")
+            .map_err(err)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -54,16 +62,25 @@ impl Store {
                  event TEXT NOT NULL);",
         )
         .map_err(err)?;
-        let v: Option<String> =
-            conn.query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0)).optional().map_err(err)?;
+        let v: Option<String> = conn
+            .query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
         match v.as_deref() {
             None => {
-                conn.execute("INSERT INTO meta (k, v) VALUES ('schema', ?1)", [SCHEMA_VERSION]).map_err(err)?;
+                conn.execute(
+                    "INSERT INTO meta (k, v) VALUES ('schema', ?1)",
+                    [SCHEMA_VERSION],
+                )
+                .map_err(err)?;
             }
             Some(SCHEMA_VERSION) => {}
             Some(other) => return Err(format!("{path}: unknown schema version {other}")),
         }
-        let mut store = Store { conn, since_snapshot: 0 };
+        let mut store = Store {
+            conn,
+            since_snapshot: 0,
+        };
         let (mem, empty) = store.load()?;
         Ok((store, mem, empty))
     }
@@ -73,19 +90,32 @@ impl Store {
     pub fn load(&mut self) -> Result<(Mem, bool), String> {
         let snap: Option<(i64, String)> = self
             .conn
-            .query_row("SELECT upto, state FROM snapshot WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT upto, state FROM snapshot WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()
             .map_err(err)?;
         let (upto, mut mem) = match &snap {
-            Some((u, s)) => (*u, serde_json::from_str::<Mem>(s).map_err(|e| format!("snapshot: {e}"))?),
+            Some((u, s)) => (
+                *u,
+                serde_json::from_str::<Mem>(s).map_err(|e| format!("snapshot: {e}"))?,
+            ),
             None => (0, Mem::default()),
         };
-        let mut stmt = self.conn.prepare("SELECT seq, event FROM journal WHERE seq > ?1 ORDER BY seq").map_err(err)?;
-        let rows = stmt.query_map([upto], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(err)?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT seq, event FROM journal WHERE seq > ?1 ORDER BY seq")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([upto], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
         let mut n = 0;
         for row in rows {
             let (seq, text) = row.map_err(err)?;
-            let ev: Event = serde_json::from_str(&text).map_err(|e| format!("journal entry {seq}: {e}"))?;
+            let ev: Event =
+                serde_json::from_str(&text).map_err(|e| format!("journal entry {seq}: {e}"))?;
             apply(&mut mem, &ev);
             n += 1;
         }
@@ -97,9 +127,12 @@ impl Store {
     pub fn append(&mut self, events: &[Event]) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(err)?;
         {
-            let mut stmt = tx.prepare_cached("INSERT INTO journal (event) VALUES (?1)").map_err(err)?;
+            let mut stmt = tx
+                .prepare_cached("INSERT INTO journal (event) VALUES (?1)")
+                .map_err(err)?;
             for ev in events {
-                stmt.execute([serde_json::to_string(ev).map_err(err)?]).map_err(err)?;
+                stmt.execute([serde_json::to_string(ev).map_err(err)?])
+                    .map_err(err)?;
             }
         }
         tx.commit().map_err(err)?;
@@ -116,7 +149,11 @@ impl Store {
     pub fn compact(&mut self, mem: &Mem) -> Result<(), String> {
         let state = serde_json::to_string(mem).map_err(err)?;
         let tx = self.conn.transaction().map_err(err)?;
-        let upto: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM journal", [], |r| r.get(0)).map_err(err)?;
+        let upto: i64 = tx
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM journal", [], |r| {
+                r.get(0)
+            })
+            .map_err(err)?;
         let prev: i64 = tx
             .query_row("SELECT upto FROM snapshot WHERE id = 1", [], |r| r.get(0))
             .optional()
@@ -129,7 +166,8 @@ impl Store {
             params![upto, state],
         )
         .map_err(err)?;
-        tx.execute("DELETE FROM journal WHERE seq <= ?1", [upto]).map_err(err)?;
+        tx.execute("DELETE FROM journal WHERE seq <= ?1", [upto])
+            .map_err(err)?;
         tx.commit().map_err(err)?;
         self.since_snapshot = 0;
         Ok(())
@@ -142,7 +180,9 @@ impl Store {
     /// e-mail) is left anywhere in the database files.
     pub fn erase_history(&mut self, mem: &Mem) -> Result<(), String> {
         self.compact(mem)?;
-        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).map_err(err)
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(err)
     }
 }
 
@@ -154,7 +194,10 @@ mod tests {
     fn db() -> String {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
-        std::env::temp_dir().join(format!("idp-store-{}.db", u64::from_le_bytes(r))).to_string_lossy().into_owned()
+        std::env::temp_dir()
+            .join(format!("idp-store-{}.db", u64::from_le_bytes(r)))
+            .to_string_lossy()
+            .into_owned()
     }
 
     fn pending(i: u64) -> Event {
@@ -206,7 +249,8 @@ mod tests {
         let path = db();
         drop(Store::open(&path).unwrap());
         let c = Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = '99' WHERE k = 'schema'", []).unwrap();
+        c.execute("UPDATE meta SET v = '99' WHERE k = 'schema'", [])
+            .unwrap();
         drop(c);
         assert!(Store::open(&path).is_err());
         for ext in ["", "-wal", "-shm"] {

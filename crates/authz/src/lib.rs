@@ -62,14 +62,39 @@ pub struct State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Action {
-    Invite { id: UserId, scope: Scope, level: u64 },
-    EnableApp { org: OrgId, client: ClientId },
-    DisableApp { org: OrgId, client: ClientId },
-    GrantRole { target: UserId, client: ClientId, rank: u64 },
-    RevokeRole { target: UserId, client: ClientId, rank: u64 },
-    DeleteUser { target: UserId },
-    RevokeTokens { target: UserId },
-    Login { client: ClientId, token_id: u64 },
+    Invite {
+        id: UserId,
+        scope: Scope,
+        level: u64,
+    },
+    EnableApp {
+        org: OrgId,
+        client: ClientId,
+    },
+    DisableApp {
+        org: OrgId,
+        client: ClientId,
+    },
+    GrantRole {
+        target: UserId,
+        client: ClientId,
+        rank: u64,
+    },
+    RevokeRole {
+        target: UserId,
+        client: ClientId,
+        rank: u64,
+    },
+    DeleteUser {
+        target: UserId,
+    },
+    RevokeTokens {
+        target: UserId,
+    },
+    Login {
+        client: ClientId,
+        token_id: u64,
+    },
 }
 
 /// Which account levels hold which permission. Every proved property holds for every policy.
@@ -128,7 +153,9 @@ pub fn max_rank(s: &State, uid: UserId, c: ClientId) -> u64 {
 
 /// Every account carrying identifier `t` is covered by `a` and not more powerful than `a`.
 fn manages_all(s: &State, a: &User, t: UserId) -> bool {
-    s.users.iter().all(|v| v.id != t || (covers(a, v.scope) && a.level <= v.level))
+    s.users
+        .iter()
+        .all(|v| v.id != t || (covers(a, v.scope) && a.level <= v.level))
 }
 
 fn exists(s: &State, t: UserId) -> bool {
@@ -138,7 +165,11 @@ fn exists(s: &State, t: UserId) -> bool {
 /// Role ranks put in a token issued to account `u` for application `c`.
 pub fn claims(s: &State, u: &User, c: ClientId) -> Vec<u64> {
     if client_ok(s, u, c) {
-        s.app_roles.iter().filter(|x| x.0 == u.id && x.1 == c).map(|x| x.2).collect()
+        s.app_roles
+            .iter()
+            .filter(|x| x.0 == u.id && x.1 == c)
+            .map(|x| x.2)
+            .collect()
     } else {
         Vec::new()
     }
@@ -156,14 +187,24 @@ pub fn authorize(p: &impl Policy, s: &State, a: &User, act: &Action) -> bool {
         Action::EnableApp { org, .. } | Action::DisableApp { org, .. } => {
             p.allows(a.level, Perm::ManageOrgApps) && covers(a, Scope::Org(org))
         }
-        Action::GrantRole { target, client, rank } => {
+        Action::GrantRole {
+            target,
+            client,
+            rank,
+        } => {
             p.allows(a.level, Perm::ManageAppRoles)
                 && exists(s, target)
                 && manages_all(s, a, target)
-                && s.users.iter().all(|v| v.id != target || client_ok(s, v, client))
+                && s.users
+                    .iter()
+                    .all(|v| v.id != target || client_ok(s, v, client))
                 && (is_central(a) || rank <= max_rank(s, a.id, client))
         }
-        Action::RevokeRole { target, client, rank } => {
+        Action::RevokeRole {
+            target,
+            client,
+            rank,
+        } => {
             p.allows(a.level, Perm::ManageAppRoles)
                 && exists(s, target)
                 && manages_all(s, a, target)
@@ -194,10 +235,16 @@ pub fn step(s: &State, a: &User, act: &Action) -> State {
         Action::Invite { id, scope, level } => n.users.insert(0, User { id, scope, level }),
         Action::EnableApp { org, client } => n.org_apps.insert(0, (org, client)),
         Action::DisableApp { org, client } => n.org_apps.retain(|p| *p != (org, client)),
-        Action::GrantRole { target, client, rank } => n.app_roles.insert(0, (target, client, rank)),
-        Action::RevokeRole { target, client, rank } => {
-            n.app_roles.retain(|x| *x != (target, client, rank))
-        }
+        Action::GrantRole {
+            target,
+            client,
+            rank,
+        } => n.app_roles.insert(0, (target, client, rank)),
+        Action::RevokeRole {
+            target,
+            client,
+            rank,
+        } => n.app_roles.retain(|x| *x != (target, client, rank)),
         Action::DeleteUser { target } => {
             n.users.retain(|v| v.id != target);
             n.app_roles.retain(|x| x.0 != target);
@@ -206,7 +253,12 @@ pub fn step(s: &State, a: &User, act: &Action) -> State {
         Action::RevokeTokens { target } => n.tokens.retain(|k| k.user != target),
         Action::Login { client, token_id } => n.tokens.insert(
             0,
-            Token { id: token_id, user: a.id, client, ranks: claims(s, a, client) },
+            Token {
+                id: token_id,
+                user: a.id,
+                client,
+                ranks: claims(s, a, client),
+            },
         ),
     }
     n
@@ -237,10 +289,26 @@ mod tests {
         }
     }
 
-    const OPERATOR: User = User { id: 1, scope: Scope::Central, level: 1 };
-    const ORG_ADMIN: User = User { id: 2, scope: Scope::Org(7), level: 10 };
-    const OTHER_EMP: User = User { id: 3, scope: Scope::Org(8), level: 20 };
-    const EMPLOYEE: User = User { id: 4, scope: Scope::Org(7), level: 20 };
+    const OPERATOR: User = User {
+        id: 1,
+        scope: Scope::Central,
+        level: 1,
+    };
+    const ORG_ADMIN: User = User {
+        id: 2,
+        scope: Scope::Org(7),
+        level: 10,
+    };
+    const OTHER_EMP: User = User {
+        id: 3,
+        scope: Scope::Org(8),
+        level: 20,
+    };
+    const EMPLOYEE: User = User {
+        id: 4,
+        scope: Scope::Org(7),
+        level: 20,
+    };
 
     fn s0() -> State {
         State {
@@ -257,50 +325,234 @@ mod tests {
 
     #[test]
     fn attacks_are_refused() {
-        assert!(!ok(&ORG_ADMIN, GrantRole { target: 3, client: 100, rank: 1 }));
-        assert!(!ok(&ORG_ADMIN, RevokeRole { target: 3, client: 100, rank: 2 }));
-        assert!(!ok(&ORG_ADMIN, GrantRole { target: 4, client: 100, rank: 4 }));
-        assert!(!ok(&ORG_ADMIN, GrantRole { target: 4, client: 101, rank: 1 }));
-        assert!(!ok(&ORG_ADMIN, EnableApp { org: 7, client: 101 }));
-        assert!(!ok(&ORG_ADMIN, EnableApp { org: 8, client: 101 }));
-        assert!(!ok(&ORG_ADMIN, Invite { id: 9, scope: Scope::Central, level: 1 }));
-        assert!(!ok(&ORG_ADMIN, Invite { id: 9, scope: Scope::Org(8), level: 20 }));
-        assert!(!ok(&ORG_ADMIN, Invite { id: 9, scope: Scope::Org(7), level: 5 }));
-        assert!(!ok(&ORG_ADMIN, Invite { id: 1, scope: Scope::Org(7), level: 20 }));
-        assert!(!ok(&ORG_ADMIN, RevokeRole { target: 1, client: 100, rank: 1 }));
-        assert!(!ok(&EMPLOYEE, GrantRole { target: 4, client: 100, rank: 3 }));
-        assert!(!ok(&OPERATOR, GrantRole { target: 42, client: 100, rank: 1 }));
+        assert!(!ok(
+            &ORG_ADMIN,
+            GrantRole {
+                target: 3,
+                client: 100,
+                rank: 1
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            RevokeRole {
+                target: 3,
+                client: 100,
+                rank: 2
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            GrantRole {
+                target: 4,
+                client: 100,
+                rank: 4
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            GrantRole {
+                target: 4,
+                client: 101,
+                rank: 1
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            EnableApp {
+                org: 7,
+                client: 101
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            EnableApp {
+                org: 8,
+                client: 101
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            Invite {
+                id: 9,
+                scope: Scope::Central,
+                level: 1
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            Invite {
+                id: 9,
+                scope: Scope::Org(8),
+                level: 20
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            Invite {
+                id: 9,
+                scope: Scope::Org(7),
+                level: 5
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            Invite {
+                id: 1,
+                scope: Scope::Org(7),
+                level: 20
+            }
+        ));
+        assert!(!ok(
+            &ORG_ADMIN,
+            RevokeRole {
+                target: 1,
+                client: 100,
+                rank: 1
+            }
+        ));
+        assert!(!ok(
+            &EMPLOYEE,
+            GrantRole {
+                target: 4,
+                client: 100,
+                rank: 3
+            }
+        ));
+        assert!(!ok(
+            &OPERATOR,
+            GrantRole {
+                target: 42,
+                client: 100,
+                rank: 1
+            }
+        ));
         assert!(!ok(&ORG_ADMIN, DeleteUser { target: 3 }));
         assert!(!ok(&ORG_ADMIN, DeleteUser { target: 1 }));
         assert!(!ok(&ORG_ADMIN, RevokeTokens { target: 3 }));
-        let impostor = User { id: 3, scope: Scope::Org(7), level: 1 };
-        assert!(!ok(&impostor, Login { client: 100, token_id: 1 }));
-        assert!(!ok(&EMPLOYEE, Login { client: 101, token_id: 1 }));
+        let impostor = User {
+            id: 3,
+            scope: Scope::Org(7),
+            level: 1,
+        };
+        assert!(!ok(
+            &impostor,
+            Login {
+                client: 100,
+                token_id: 1
+            }
+        ));
+        assert!(!ok(
+            &EMPLOYEE,
+            Login {
+                client: 101,
+                token_id: 1
+            }
+        ));
     }
 
     #[test]
     fn legitimate_requests_are_accepted() {
-        assert!(ok(&ORG_ADMIN, Invite { id: 9, scope: Scope::Org(7), level: 20 }));
-        assert!(ok(&ORG_ADMIN, GrantRole { target: 4, client: 100, rank: 2 }));
-        assert!(ok(&ORG_ADMIN, RevokeRole { target: 4, client: 100, rank: 1 }));
-        assert!(ok(&OPERATOR, EnableApp { org: 8, client: 101 }));
-        assert!(ok(&OPERATOR, GrantRole { target: 3, client: 100, rank: 3 }));
+        assert!(ok(
+            &ORG_ADMIN,
+            Invite {
+                id: 9,
+                scope: Scope::Org(7),
+                level: 20
+            }
+        ));
+        assert!(ok(
+            &ORG_ADMIN,
+            GrantRole {
+                target: 4,
+                client: 100,
+                rank: 2
+            }
+        ));
+        assert!(ok(
+            &ORG_ADMIN,
+            RevokeRole {
+                target: 4,
+                client: 100,
+                rank: 1
+            }
+        ));
+        assert!(ok(
+            &OPERATOR,
+            EnableApp {
+                org: 8,
+                client: 101
+            }
+        ));
+        assert!(ok(
+            &OPERATOR,
+            GrantRole {
+                target: 3,
+                client: 100,
+                rank: 3
+            }
+        ));
         assert!(ok(&ORG_ADMIN, DeleteUser { target: 4 }));
-        assert!(ok(&EMPLOYEE, Login { client: 100, token_id: 1 }));
+        assert!(ok(
+            &EMPLOYEE,
+            Login {
+                client: 100,
+                token_id: 1
+            }
+        ));
     }
 
     #[test]
     fn traces() {
-        let colleague = User { id: 9, scope: Scope::Org(7), level: 10 };
+        let colleague = User {
+            id: 9,
+            scope: Scope::Org(7),
+            level: 10,
+        };
         let bad = [
-            (ORG_ADMIN, Invite { id: 9, scope: Scope::Org(7), level: 10 }),
-            (colleague, GrantRole { target: 3, client: 100, rank: 1 }),
+            (
+                ORG_ADMIN,
+                Invite {
+                    id: 9,
+                    scope: Scope::Org(7),
+                    level: 10,
+                },
+            ),
+            (
+                colleague,
+                GrantRole {
+                    target: 3,
+                    client: 100,
+                    rank: 1,
+                },
+            ),
         ];
         assert!(run(&policy, &s0(), &bad).is_none());
         let good = [
-            (ORG_ADMIN, Invite { id: 9, scope: Scope::Org(7), level: 20 }),
-            (ORG_ADMIN, GrantRole { target: 9, client: 100, rank: 1 }),
-            (ORG_ADMIN, RevokeRole { target: 4, client: 100, rank: 1 }),
+            (
+                ORG_ADMIN,
+                Invite {
+                    id: 9,
+                    scope: Scope::Org(7),
+                    level: 20,
+                },
+            ),
+            (
+                ORG_ADMIN,
+                GrantRole {
+                    target: 9,
+                    client: 100,
+                    rank: 1,
+                },
+            ),
+            (
+                ORG_ADMIN,
+                RevokeRole {
+                    target: 4,
+                    client: 100,
+                    rank: 1,
+                },
+            ),
         ];
         assert!(run(&policy, &s0(), &good).is_some());
     }
@@ -311,11 +563,33 @@ mod tests {
         let mut s = s0();
         s.app_roles.insert(0, (4, 101, 3));
         assert!(claims(&s, &EMPLOYEE, 101).is_empty());
-        let s = step(&s0(), &OPERATOR, &DisableApp { org: 8, client: 100 });
+        let s = step(
+            &s0(),
+            &OPERATOR,
+            &DisableApp {
+                org: 8,
+                client: 100,
+            },
+        );
         assert!(claims(&s, &OTHER_EMP, 100).is_empty());
 
-        let s1 = step(&s0(), &EMPLOYEE, &Login { client: 100, token_id: 1 });
-        assert_eq!(s1.tokens, vec![Token { id: 1, user: 4, client: 100, ranks: vec![1] }]);
+        let s1 = step(
+            &s0(),
+            &EMPLOYEE,
+            &Login {
+                client: 100,
+                token_id: 1,
+            },
+        );
+        assert_eq!(
+            s1.tokens,
+            vec![Token {
+                id: 1,
+                user: 4,
+                client: 100,
+                ranks: vec![1]
+            }]
+        );
         let s2 = step(&s1, &ORG_ADMIN, &DeleteUser { target: 4 });
         assert!(s2.tokens.is_empty());
         assert_eq!(s2.app_roles, vec![(2, 100, 3), (3, 100, 2)]);
