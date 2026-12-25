@@ -72,6 +72,7 @@ fn thumbprint(canonical: &str) -> String {
 }
 
 /// Public coordinates of a signing key, as published in the JWK Set.
+#[derive(Clone, Debug)]
 enum Public {
     Okp { x: String },
     Ec { x: String, y: String },
@@ -164,6 +165,54 @@ impl SignKey {
             Public::Ec { x, y } => DecodingKey::from_ec_components(x, y),
         }
         .map_err(|e| e.to_string())
+    }
+
+    /// Client side of RFC 9449: a DPoP proof by this key for the request `htm` `htu`,
+    /// with `ath` when an access token is presented.
+    pub fn dpop_proof(
+        &self,
+        htm: &str,
+        htu: &str,
+        access_token: Option<&str>,
+        iat: u64,
+        jti: &str,
+    ) -> Result<String, String> {
+        let mut jwk = self.jwk();
+        if let Some(o) = jwk.as_object_mut() {
+            o.remove("kid");
+        }
+        let header = json!({"typ": "dpop+jwt", "alg": self.alg.name(), "jwk": jwk});
+        let mut claims = json!({"jti": jti, "htm": htm, "htu": htu, "iat": iat});
+        if let Some(t) = access_token {
+            claims["ath"] = json!(URL_SAFE_NO_PAD.encode(Sha256::digest(t.as_bytes())));
+        }
+        self.compact(&header, &claims)
+    }
+
+    /// Client side of RFC 7523: an assertion of `client_id` for the server `issuer`,
+    /// valid `ttl` seconds from `iat`.
+    pub fn client_assertion(
+        &self,
+        client_id: &str,
+        issuer: &str,
+        iat: u64,
+        ttl: u64,
+        jti: &str,
+    ) -> Result<String, String> {
+        let header = json!({"typ": "JWT", "alg": self.alg.name(), "kid": self.kid});
+        let claims = json!({"iss": client_id, "sub": client_id, "aud": issuer, "iat": iat, "exp": iat + ttl, "jti": jti});
+        self.compact(&header, &claims)
+    }
+
+    fn compact(&self, header: &Value, claims: &Value) -> Result<String, String> {
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let sig = jsonwebtoken::crypto::sign(input.as_bytes(), &self.encoding, self.alg.jwt())
+            .map_err(|e| e.to_string())?;
+        Ok(format!("{input}.{sig}"))
     }
 }
 
@@ -287,6 +336,251 @@ impl KeySet {
     }
 }
 
+/// Public key of a client that authenticates with `private_key_jwt` (RFC 7523, OpenID
+/// Connect Core 9): Ed25519 or P-256, read from its JWK. A JWK carrying private members
+/// is refused, so a configuration cannot hold a client's secret by mistake.
+#[derive(Clone, Debug)]
+pub struct ClientKey {
+    alg: Alg,
+    kid: String,
+    public: Public,
+}
+
+impl ClientKey {
+    pub fn from_jwk(jwk: &Value) -> Result<Self, String> {
+        let field = |k: &str| jwk.get(k).and_then(Value::as_str);
+        if jwk.get("d").is_some() {
+            return Err("the JWK holds a private key; give the public key only".into());
+        }
+        if let Some(u) = field("use")
+            && u != "sig"
+        {
+            return Err("the JWK is not a signature key".into());
+        }
+        let b64 = |k: &str| -> Result<Vec<u8>, String> {
+            URL_SAFE_NO_PAD
+                .decode(field(k).ok_or(format!("JWK member {k} missing"))?)
+                .map_err(|_| format!("JWK member {k} is not base64url"))
+        };
+        let (alg, public) = match (field("kty"), field("crv")) {
+            (Some("OKP"), Some("Ed25519")) => {
+                let x: [u8; 32] = b64("x")?
+                    .try_into()
+                    .map_err(|_| "Ed25519 key of wrong length")?;
+                ed25519_dalek::VerifyingKey::from_bytes(&x).map_err(|_| "invalid Ed25519 key")?;
+                (
+                    Alg::EdDSA,
+                    Public::Okp {
+                        x: URL_SAFE_NO_PAD.encode(x),
+                    },
+                )
+            }
+            (Some("EC"), Some("P-256")) => {
+                let (x, y) = (b64("x")?, b64("y")?);
+                if x.len() != 32 || y.len() != 32 {
+                    return Err("P-256 key of wrong length".into());
+                }
+                let sec1 = [&[4u8][..], &x, &y].concat();
+                p256::PublicKey::from_sec1_bytes(&sec1).map_err(|_| "invalid P-256 key")?;
+                let (x, y) = (URL_SAFE_NO_PAD.encode(x), URL_SAFE_NO_PAD.encode(y));
+                (Alg::ES256, Public::Ec { x, y })
+            }
+            _ => return Err("only Ed25519 (OKP) and P-256 (EC) keys are accepted".into()),
+        };
+        if let Some(a) = field("alg")
+            && a != alg.name()
+        {
+            return Err("the JWK's alg does not match its key".into());
+        }
+        let kid = match &public {
+            Public::Okp { x } => okp_thumbprint(x),
+            Public::Ec { x, y } => ec_thumbprint(x, y),
+        };
+        Ok(Self { alg, kid, public })
+    }
+
+    /// RFC 7638 thumbprint, whatever `kid` the JWK itself carried.
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    fn decoding(&self) -> Result<DecodingKey, String> {
+        match &self.public {
+            Public::Okp { x } => DecodingKey::from_ed_components(x),
+            Public::Ec { x, y } => DecodingKey::from_ec_components(x, y),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Claims of a client assertion. `aud` is a single string: RFC 7523bis requires the
+/// issuer identifier alone, which closes the audience confusion found in 2025 where an
+/// assertion made for one server was replayed at another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assertion {
+    pub iss: String,
+    pub sub: String,
+    pub aud: String,
+    pub exp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<u64>,
+    pub jti: String,
+}
+
+/// Longest accepted lifetime of an assertion, which bounds how long its `jti` must be
+/// remembered to refuse a replay.
+pub const ASSERTION_MAX_LIFETIME: u64 = 300;
+/// Tolerated clock difference with the client.
+pub const ASSERTION_SKEW: u64 = 30;
+
+/// Verify a client assertion of `client_id` for the server `issuer` at time `now`:
+/// signature by one of the client's keys (chosen by `kid`, or the only key of the
+/// header's algorithm), algorithm pinned to that key, `iss` = `sub` = `client_id`,
+/// `aud` = `issuer`, unexpired, not valid for longer than `ASSERTION_MAX_LIFETIME`, and a
+/// `jti`. The caller refuses a `jti` seen before.
+pub fn verify_client_assertion(
+    jwt: &str,
+    keys: &[ClientKey],
+    client_id: &str,
+    issuer: &str,
+    now: u64,
+) -> Result<Assertion, String> {
+    let header = jsonwebtoken::decode_header(jwt).map_err(|e| e.to_string())?;
+    // An assertion is not another kind of token presented in its place.
+    if let Some(t) = header.typ.as_deref()
+        && !t.eq_ignore_ascii_case("JWT")
+        && !t.eq_ignore_ascii_case("client-authentication+jwt")
+    {
+        return Err("unexpected token type".into());
+    }
+    let key = match header.kid.as_deref() {
+        Some(kid) => keys.iter().find(|k| k.kid == kid),
+        None => {
+            let mut same = keys.iter().filter(|k| k.alg.jwt() == header.alg);
+            match (same.next(), same.next()) {
+                (Some(k), None) => Some(k),
+                _ => None,
+            }
+        }
+    }
+    .ok_or("no key of the client matches the assertion")?;
+    if header.alg != key.alg.jwt() {
+        return Err("unexpected algorithm".into());
+    }
+    let mut v = Validation::new(key.alg.jwt());
+    v.set_issuer(&[client_id]);
+    v.set_audience(&[issuer]);
+    v.sub = Some(client_id.to_owned());
+    v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    v.validate_exp = false; // checked below against `now`
+    v.validate_nbf = false;
+    let a = jsonwebtoken::decode::<Assertion>(jwt, &key.decoding()?, &v)
+        .map_err(|e| e.to_string())?
+        .claims;
+    if a.exp + ASSERTION_SKEW <= now {
+        return Err("expired assertion".into());
+    }
+    if a.exp > now + ASSERTION_MAX_LIFETIME + ASSERTION_SKEW {
+        return Err("assertion valid for too long".into());
+    }
+    if a.iat.is_some_and(|t| t > now + ASSERTION_SKEW)
+        || a.nbf.is_some_and(|t| t > now + ASSERTION_SKEW)
+    {
+        return Err("assertion not yet valid".into());
+    }
+    if a.jti.is_empty() || a.jti.len() > 256 {
+        return Err("assertion without a usable jti".into());
+    }
+    Ok(a)
+}
+
+/// How long after its `iat` a DPoP proof is accepted; its `jti` is remembered as long.
+pub const DPOP_WINDOW: u64 = 60;
+
+#[derive(Deserialize)]
+struct DpopClaims {
+    jti: String,
+    htm: String,
+    htu: String,
+    iat: u64,
+    #[serde(default)]
+    ath: Option<String>,
+}
+
+/// A verified DPoP proof: the thumbprint of the key that signed it, and what the caller
+/// records to refuse a replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpopProof {
+    pub jkt: String,
+    pub jti: String,
+    pub iat: u64,
+}
+
+/// Verify a DPoP proof (RFC 9449, 4.3) for the request `htm` `htu` at time `now`: type
+/// `dpop+jwt`, signed by the public key in its own header (Ed25519 or P-256, never a
+/// private key), algorithm pinned to that key, method and URI of this request (query and
+/// fragment ignored), recent `iat`, a `jti`, and with an access token, `ath` its hash.
+pub fn verify_dpop_proof(
+    proof: &str,
+    htm: &str,
+    htu: &str,
+    access_token: Option<&str>,
+    now: u64,
+) -> Result<DpopProof, String> {
+    let h64 = proof.split('.').next().ok_or("malformed proof")?;
+    let header: Value = URL_SAFE_NO_PAD
+        .decode(h64)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or("malformed proof header")?;
+    if header.get("typ").and_then(Value::as_str) != Some("dpop+jwt") {
+        return Err("not a DPoP proof".into());
+    }
+    let key = ClientKey::from_jwk(header.get("jwk").ok_or("proof without jwk")?)?;
+    let alg = header
+        .get("alg")
+        .and_then(Value::as_str)
+        .and_then(Alg::parse)
+        .ok_or("unsupported algorithm")?;
+    if alg != key.alg {
+        return Err("unexpected algorithm".into());
+    }
+    let mut v = Validation::new(key.alg.jwt());
+    v.set_required_spec_claims::<&str>(&[]);
+    v.validate_exp = false;
+    v.validate_nbf = false;
+    v.validate_aud = false;
+    let c = jsonwebtoken::decode::<DpopClaims>(proof, &key.decoding()?, &v)
+        .map_err(|e| e.to_string())?
+        .claims;
+    if c.htm != htm || c.htu.split(['?', '#']).next() != Some(htu) {
+        return Err("proof made for another request".into());
+    }
+    if c.iat + DPOP_WINDOW < now || c.iat > now + ASSERTION_SKEW {
+        return Err("proof too old or from the future".into());
+    }
+    if c.jti.is_empty() || c.jti.len() > 256 {
+        return Err("proof without a usable jti".into());
+    }
+    if let Some(t) = access_token
+        && c.ath.as_deref()
+            != Some(
+                URL_SAFE_NO_PAD
+                    .encode(Sha256::digest(t.as_bytes()))
+                    .as_str(),
+            )
+    {
+        return Err("proof made for another access token".into());
+    }
+    Ok(DpopProof {
+        jkt: key.kid,
+        jti: c.jti,
+        iat: c.iat,
+    })
+}
+
 /// Claims of an ID token (OpenID Connect Core, 2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdClaims {
@@ -310,6 +604,15 @@ pub struct AccessClaims {
     pub iat: u64,
     pub jti: String,
     pub ranks: Vec<u64>,
+    /// Key the token is bound to (RFC 9449, 6): only its holder can present it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnf: Option<Cnf>,
+}
+
+/// Confirmation claim: the RFC 7638 thumbprint of the DPoP key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cnf {
+    pub jkt: String,
 }
 
 /// OpenID Provider metadata (OpenID Connect Discovery 1.0, 3), restricted to what is
@@ -329,7 +632,11 @@ pub fn discovery(issuer: &str, alg: Alg) -> Value {
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": [alg.name()],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt", "none"],
+        "token_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256"],
+        "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt", "none"],
+        "revocation_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256"],
+        "dpop_signing_alg_values_supported": ["EdDSA", "ES256"],
         "scopes_supported": ["openid", "profile", "email"],
         "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "email"],
         "authorization_response_iss_parameter_supported": true
@@ -368,6 +675,7 @@ mod tests {
             iat: now(),
             jti: "t1".into(),
             ranks: vec![1],
+            cnf: None,
         }
     }
 
@@ -588,5 +896,250 @@ mod tests {
             .map(|k| k["kty"].clone())
             .collect();
         assert_eq!(kty, vec![json!("EC"), json!("OKP")]);
+    }
+
+    fn assertion(k: &SignKey, kid: bool, typ: Option<&str>, claims: Value) -> String {
+        let mut h = Header::new(k.alg.jwt());
+        h.kid = kid.then(|| k.kid.clone());
+        h.typ = typ.map(str::to_owned);
+        jsonwebtoken::encode(&h, &claims, &k.encoding).unwrap()
+    }
+
+    fn claims(t: u64) -> Value {
+        json!({"iss": "billing", "sub": "billing", "aud": ISS, "exp": t + 60, "iat": t, "jti": "a1"})
+    }
+
+    #[test]
+    fn client_assertions() {
+        let t = 1_800_000_000;
+        let ed = SignKey::generate(Alg::EdDSA).unwrap();
+        let ec = SignKey::generate(Alg::ES256).unwrap();
+        let keys = vec![
+            ClientKey::from_jwk(&ed.jwk()).unwrap(),
+            ClientKey::from_jwk(&ec.jwk()).unwrap(),
+        ];
+        let ok = |jwt: &str| verify_client_assertion(jwt, &keys, "billing", ISS, t);
+        for k in [&ed, &ec] {
+            for kid in [true, false] {
+                for typ in [None, Some("JWT"), Some("client-authentication+jwt")] {
+                    assert_eq!(ok(&assertion(k, kid, typ, claims(t))).unwrap().jti, "a1");
+                }
+            }
+        }
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut c = claims(t);
+            f(&mut c);
+            assertion(&ed, true, None, c)
+        };
+        // Audience: the issuer alone, as a string.
+        assert!(ok(&with(&|c| c["aud"] = json!(format!("{ISS}/token")))).is_err());
+        assert!(ok(&with(&|c| c["aud"] = json!([ISS]))).is_err());
+        assert!(ok(&with(&|c| c["aud"] = json!("https://other.example"))).is_err());
+        // Issuer and subject: the client itself.
+        assert!(ok(&with(&|c| c["sub"] = json!("other"))).is_err());
+        assert!(ok(&with(&|c| c["iss"] = json!("other"))).is_err());
+        assert!(
+            verify_client_assertion(
+                &assertion(&ed, true, None, claims(t)),
+                &keys,
+                "other",
+                ISS,
+                t
+            )
+            .is_err()
+        );
+        // Time: expired, too long, from the future; skew tolerated.
+        assert!(ok(&with(&|c| c["exp"] = json!(t - 31))).is_err());
+        assert!(ok(&with(&|c| c["exp"] = json!(t - 29))).is_ok());
+        assert!(ok(&with(&|c| c["exp"] = json!(t + 331))).is_err());
+        assert!(ok(&with(&|c| c["iat"] = json!(t + 31))).is_err());
+        assert!(ok(&with(&|c| c["nbf"] = json!(t + 31))).is_err());
+        assert!(
+            ok(&with(&|c| c
+                .as_object_mut()
+                .unwrap()
+                .remove("exp")
+                .map(drop)
+                .unwrap()))
+            .is_err()
+        );
+        // jti required.
+        assert!(
+            ok(&with(&|c| c
+                .as_object_mut()
+                .unwrap()
+                .remove("jti")
+                .map(drop)
+                .unwrap()))
+            .is_err()
+        );
+        assert!(ok(&with(&|c| c["jti"] = json!(""))).is_err());
+        // Another kind of token, another key, a relabelled algorithm.
+        assert!(ok(&assertion(&ed, true, Some("at+jwt"), claims(t))).is_err());
+        let stranger = SignKey::generate(Alg::EdDSA).unwrap();
+        assert!(ok(&assertion(&stranger, true, None, claims(t))).is_err());
+        assert!(ok(&assertion(&stranger, false, None, claims(t))).is_err());
+        let jwt = assertion(&ed, true, None, claims(t));
+        let (h, rest) = jwt.split_once('.').unwrap();
+        let mut header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).unwrap()).unwrap();
+        for alg in ["ES256", "HS256", "none"] {
+            header["alg"] = json!(alg);
+            assert!(
+                ok(&format!(
+                    "{}.{rest}",
+                    URL_SAFE_NO_PAD.encode(header.to_string())
+                ))
+                .is_err()
+            );
+        }
+        // Two keys of one algorithm: without kid, the assertion names no key.
+        let two = vec![
+            ClientKey::from_jwk(&ed.jwk()).unwrap(),
+            ClientKey::from_jwk(&stranger.jwk()).unwrap(),
+        ];
+        assert!(
+            verify_client_assertion(
+                &assertion(&ed, false, None, claims(t)),
+                &two,
+                "billing",
+                ISS,
+                t
+            )
+            .is_err()
+        );
+        assert!(
+            verify_client_assertion(
+                &assertion(&ed, true, None, claims(t)),
+                &two,
+                "billing",
+                ISS,
+                t
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn client_keys_are_public_signature_keys() {
+        let ed = SignKey::generate(Alg::EdDSA).unwrap();
+        let mut j = ed.jwk();
+        assert_eq!(ClientKey::from_jwk(&j).unwrap().kid(), ed.kid());
+        j["kid"] = json!("chosen-by-the-client");
+        assert_eq!(ClientKey::from_jwk(&j).unwrap().kid(), ed.kid());
+        let refused = |f: &dyn Fn(&mut Value)| {
+            let mut j = ed.jwk();
+            f(&mut j);
+            ClientKey::from_jwk(&j).is_err()
+        };
+        assert!(refused(&|j| j["d"] = json!(D)));
+        assert!(refused(&|j| j["use"] = json!("enc")));
+        assert!(refused(&|j| j["alg"] = json!("ES256")));
+        assert!(refused(&|j| j["x"] = json!("AAAA")));
+        assert!(refused(&|j| j["kty"] = json!("RSA")));
+        assert!(refused(&|j| j["crv"] = json!("X25519")));
+        let ec = SignKey::generate(Alg::ES256).unwrap();
+        let mut j = ec.jwk();
+        j["y"] = j["x"].clone(); // not a point of the curve
+        assert!(ClientKey::from_jwk(&j).is_err());
+    }
+
+    fn dpop(k: &SignKey, typ: &str, jwk: Value, claims: Value) -> String {
+        let h = json!({"typ": typ, "alg": k.alg.name(), "jwk": jwk});
+        let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let input = format!("{}.{p}", URL_SAFE_NO_PAD.encode(h.to_string()));
+        let sig = jsonwebtoken::crypto::sign(input.as_bytes(), &k.encoding, k.alg.jwt()).unwrap();
+        format!("{input}.{sig}")
+    }
+
+    #[test]
+    fn dpop_proofs() {
+        let t = 1_800_000_000;
+        const URI: &str = "https://id.example/userinfo";
+        let at = "the-access-token";
+        let ath = URL_SAFE_NO_PAD.encode(Sha256::digest(at.as_bytes()));
+        let base = json!({"jti": "p1", "htm": "GET", "htu": URI, "iat": t, "ath": ath});
+        for k in [
+            SignKey::generate(Alg::EdDSA).unwrap(),
+            SignKey::generate(Alg::ES256).unwrap(),
+        ] {
+            let mut public = k.jwk();
+            public.as_object_mut().unwrap().remove("kid");
+            let ok = |c: Value| {
+                verify_dpop_proof(
+                    &dpop(&k, "dpop+jwt", public.clone(), c),
+                    "GET",
+                    URI,
+                    Some(at),
+                    t,
+                )
+            };
+            let p = ok(base.clone()).unwrap();
+            assert_eq!((p.jkt.as_str(), p.jti.as_str(), p.iat), (k.kid(), "p1", t));
+            let with = |f: &dyn Fn(&mut Value)| {
+                let mut c = base.clone();
+                f(&mut c);
+                ok(c)
+            };
+            // Query and fragment of htu are ignored; everything else must match.
+            assert!(with(&|c| c["htu"] = json!(format!("{URI}?x=1#y"))).is_ok());
+            assert!(with(&|c| c["htu"] = json!("https://id.example/token")).is_err());
+            assert!(with(&|c| c["htm"] = json!("POST")).is_err());
+            assert!(with(&|c| c["ath"] = json!("AAAA")).is_err());
+            assert!(
+                with(&|c| c.as_object_mut().unwrap().remove("ath").map(drop).unwrap()).is_err()
+            );
+            assert!(with(&|c| c["iat"] = json!(t - DPOP_WINDOW - 1)).is_err());
+            assert!(with(&|c| c["iat"] = json!(t - DPOP_WINDOW)).is_ok());
+            assert!(with(&|c| c["iat"] = json!(t + ASSERTION_SKEW + 1)).is_err());
+            assert!(with(&|c| c["jti"] = json!("")).is_err());
+            // Without an access token (the token endpoint), ath is not needed.
+            let mut no_ath = base.clone();
+            no_ath.as_object_mut().unwrap().remove("ath");
+            assert!(
+                verify_dpop_proof(
+                    &dpop(&k, "dpop+jwt", public.clone(), no_ath),
+                    "GET",
+                    URI,
+                    None,
+                    t
+                )
+                .is_ok()
+            );
+            // Another type, a private key in the header, a header key that did not sign.
+            assert!(
+                verify_dpop_proof(
+                    &dpop(&k, "JWT", public.clone(), base.clone()),
+                    "GET",
+                    URI,
+                    Some(at),
+                    t
+                )
+                .is_err()
+            );
+            let mut private = public.clone();
+            private["d"] = json!(D);
+            assert!(
+                verify_dpop_proof(
+                    &dpop(&k, "dpop+jwt", private, base.clone()),
+                    "GET",
+                    URI,
+                    Some(at),
+                    t
+                )
+                .is_err()
+            );
+            let other = SignKey::generate(k.alg).unwrap().jwk();
+            assert!(
+                verify_dpop_proof(
+                    &dpop(&k, "dpop+jwt", other, base.clone()),
+                    "GET",
+                    URI,
+                    Some(at),
+                    t
+                )
+                .is_err()
+            );
+        }
     }
 }

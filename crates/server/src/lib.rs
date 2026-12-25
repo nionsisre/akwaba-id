@@ -36,7 +36,7 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use authz::{Action, ClientId, User};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -63,6 +63,9 @@ pub struct Client {
     /// SHA-256 of the client secret for confidential clients, `None` for public clients
     /// (which authenticate by PKCE alone).
     pub secret_sha256: Option<[u8; 32]>,
+    /// Public keys of a client that authenticates with `private_key_jwt`: it holds its
+    /// private key and the server stores no secret for it. Exclusive with a secret.
+    pub keys: Vec<tokens::ClientKey>,
 }
 
 /// A sign-in identity tied to an account of the authorization model. Accounts of the
@@ -850,16 +853,47 @@ fn oauth_error(status: StatusCode, error: &str) -> Response {
     r
 }
 
-/// Client authentication (RFC 6749, 2.3): `client_secret_basic` for confidential
-/// clients, `client_id` alone for public clients.
+const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+/// Client authentication (RFC 6749, 2.3), one method per request: `private_key_jwt`
+/// (RFC 7523) for clients registered with keys, `client_secret_basic` for clients with
+/// a secret, `client_id` alone for public clients. A used assertion is recorded in `tx`
+/// and refused afterwards.
 fn authenticate_client<'a>(
     app: &'a App,
+    tx: &mut Tx,
     headers: &HeaderMap,
     p: &HashMap<String, String>,
 ) -> Result<&'a Client, Response> {
     let bad = || oauth_error(StatusCode::UNAUTHORIZED, "invalid_client");
     if p.contains_key("client_secret") {
         return Err(bad()); // client_secret_post is not offered
+    }
+    if p.contains_key("client_assertion") || p.contains_key("client_assertion_type") {
+        if headers.contains_key(header::AUTHORIZATION)
+            || p.get("client_assertion_type").map(String::as_str) != Some(JWT_BEARER)
+        {
+            return Err(bad());
+        }
+        let jwt = p.get("client_assertion").ok_or_else(bad)?;
+        // The client is named by the assertion; a `client_id` parameter must agree.
+        let iss = unverified_iss(jwt).ok_or_else(bad)?;
+        if p.get("client_id").is_some_and(|c| *c != iss) {
+            return Err(bad());
+        }
+        let c = app.client(&iss).ok_or_else(bad)?;
+        if c.keys.is_empty() {
+            return Err(bad());
+        }
+        let a =
+            tokens::verify_client_assertion(jwt, &c.keys, &c.client_id, app.issuer(), app.now())
+                .map_err(|_| bad())?;
+        let key = key_of(&format!("{}\n{}", c.client_id, a.jti));
+        if tx.mem().assertions.contains_key(&key) {
+            return Err(bad());
+        }
+        tx.apply(Event::AssertionUsed { key, exp: a.exp });
+        return Ok(c);
     }
     if let Some(h) = headers.get(header::AUTHORIZATION) {
         let h = h.to_str().map_err(|_| bad())?;
@@ -888,7 +922,7 @@ fn authenticate_client<'a>(
             .get("client_id")
             .and_then(|id| app.client(id))
             .ok_or_else(bad)?;
-        if c.secret_sha256.is_some() {
+        if c.secret_sha256.is_some() || !c.keys.is_empty() {
             Err(bad())
         } else {
             Ok(c)
@@ -896,25 +930,74 @@ fn authenticate_client<'a>(
     }
 }
 
+/// The `iss` of a JWT, read before its signature is checked only to find which client's
+/// keys must check it.
+fn unverified_iss(jwt: &str) -> Option<String> {
+    let payload = jwt.split('.').nth(1)?;
+    let v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+    v.get("iss")?.as_str().map(str::to_owned)
+}
+
 async fn token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let Ok(p) = params(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let client = match authenticate_client(&app, &headers, &p) {
-        Ok(c) => c.clone(),
-        Err(r) => return r,
-    };
     let mut tx = app.tx();
     tx.apply(Event::Purge { now: app.now() });
+    let client = match authenticate_client(&app, &mut tx, &headers, &p) {
+        Ok(c) => c.clone(),
+        Err(r) => return tx.finish(r),
+    };
+    let Ok(jkt) = dpop_proof(&app, &mut tx, &headers, "POST", "/token", None) else {
+        return tx.finish(oauth_error(StatusCode::BAD_REQUEST, "invalid_dpop_proof"));
+    };
     let r = match p.get("grant_type").map(String::as_str) {
-        Some("authorization_code") => token_code(&app, &mut tx, &client, &p),
-        Some("refresh_token") => token_refresh(&app, &mut tx, &client, &p),
+        Some("authorization_code") => token_code(&app, &mut tx, &client, &p, jkt),
+        Some("refresh_token") => token_refresh(&app, &mut tx, &client, &p, jkt),
         _ => oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
     };
     tx.finish(r)
 }
 
+/// The DPoP proof sent with a request, if any (a single `DPoP` header): the thumbprint
+/// of its key, its `jti` recorded in `tx` and refused afterwards.
+fn dpop_proof(
+    app: &App,
+    tx: &mut Tx,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    access_token: Option<&str>,
+) -> Result<Option<String>, ()> {
+    let mut all = headers.get_all("dpop").iter();
+    let Some(h) = all.next() else {
+        return Ok(None);
+    };
+    if all.next().is_some() {
+        return Err(());
+    }
+    let proof = h.to_str().map_err(|_| ())?;
+    let uri = format!("{}{path}", app.issuer());
+    let p =
+        tokens::verify_dpop_proof(proof, method, &uri, access_token, app.now()).map_err(|_| ())?;
+    let key = key_of(&format!("dpop\n{}\n{}", p.jkt, p.jti));
+    if tx.mem().assertions.contains_key(&key) {
+        return Err(());
+    }
+    tx.apply(Event::AssertionUsed {
+        key,
+        exp: p.iat + tokens::DPOP_WINDOW,
+    });
+    Ok(Some(p.jkt))
+}
+
+/// A public client: no secret and no keys, so only DPoP can tie its refresh token to it.
+fn is_public(c: &Client) -> bool {
+    c.secret_sha256.is_none() && c.keys.is_empty()
+}
+
 struct Signed {
+    bound: bool,
     access: String,
     id_token: Option<String>,
     refresh: String,
@@ -922,7 +1005,9 @@ struct Signed {
     family: String,
 }
 
-/// Sign in `account` to `client` through the model, then sign the tokens.
+/// Sign in `account` to `client` through the model, then sign the tokens; with a DPoP
+/// key, the access token is bound to it, and so is a public client's refresh token.
+#[allow(clippy::too_many_arguments)]
 fn issue(
     app: &App,
     tx: &mut Tx,
@@ -932,6 +1017,7 @@ fn issue(
     // `Some(nonce)`: also issue an ID token (code exchange), `None`: refresh.
     id_token: Option<Option<String>>,
     family: Option<String>,
+    jkt: Option<String>,
 ) -> Result<Signed, Response> {
     let now = app.now();
     let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
@@ -967,6 +1053,7 @@ fn issue(
         iat: now,
         jti: tid.to_string(),
         ranks,
+        cnf: jkt.clone().map(|jkt| tokens::Cnf { jkt }),
     };
     let access = app.0.keys.sign(&access).map_err(|_| server())?;
     let id_token = match id_token {
@@ -1002,9 +1089,11 @@ fn issue(
             scope: scope.to_owned(),
             expires_at: now + cfg.refresh_ttl,
             used: false,
+            jkt: jkt.clone().filter(|_| is_public(client)),
         },
     });
     Ok(Signed {
+        bound: jkt.is_some(),
         access,
         id_token,
         refresh,
@@ -1016,7 +1105,7 @@ fn issue(
 fn token_response(app: &App, i: Signed, scope: &str) -> Response {
     let mut v = json!({
         "access_token": i.access,
-        "token_type": "Bearer",
+        "token_type": if i.bound { "DPoP" } else { "Bearer" },
         "expires_in": app.0.cfg.access_ttl,
         "refresh_token": i.refresh,
         "scope": scope,
@@ -1027,7 +1116,13 @@ fn token_response(app: &App, i: Signed, scope: &str) -> Response {
     Json(v).into_response()
 }
 
-fn token_code(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, String>) -> Response {
+fn token_code(
+    app: &App,
+    tx: &mut Tx,
+    client: &Client,
+    p: &HashMap<String, String>,
+    jkt: Option<String>,
+) -> Response {
     let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
     let (Some(code), Some(ru), Some(verifier)) =
         (p.get("code"), p.get("redirect_uri"), p.get("code_verifier"))
@@ -1060,7 +1155,16 @@ fn token_code(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, Strin
     let Some(user) = model_user(tx.mem(), grant.user_id) else {
         return invalid();
     };
-    match issue(app, tx, &user, client, &meta.scope, Some(meta.nonce), None) {
+    match issue(
+        app,
+        tx,
+        &user,
+        client,
+        &meta.scope,
+        Some(meta.nonce),
+        None,
+        jkt,
+    ) {
         Ok(i) => {
             tx.apply(Event::CodeTokens {
                 key,
@@ -1075,7 +1179,13 @@ fn token_code(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, Strin
     }
 }
 
-fn token_refresh(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, String>) -> Response {
+fn token_refresh(
+    app: &App,
+    tx: &mut Tx,
+    client: &Client,
+    p: &HashMap<String, String>,
+    jkt: Option<String>,
+) -> Response {
     let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
     let Some(rt) = p.get("refresh_token") else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
@@ -1085,6 +1195,10 @@ fn token_refresh(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, St
         return invalid();
     };
     if r.client_id != client.client_id {
+        return invalid();
+    }
+    // A bound refresh token is refused, untouched, without a proof of its key.
+    if r.jkt.is_some() && r.jkt != jkt {
         return invalid();
     }
     if r.used {
@@ -1106,6 +1220,7 @@ fn token_refresh(app: &App, tx: &mut Tx, client: &Client, p: &HashMap<String, St
         &r.scope,
         None,
         Some(r.family.clone()),
+        jkt,
     ) {
         Ok(i) => token_response(app, i, &r.scope),
         Err(resp) => {
@@ -1124,6 +1239,53 @@ fn bearer_error(error: &str) -> Response {
         r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }
     r
+}
+
+fn dpop_error(error: &str) -> Response {
+    let mut r = (StatusCode::UNAUTHORIZED, Json(json!({ "error": error }))).into_response();
+    let v = format!("DPoP error=\"{error}\", algs=\"EdDSA ES256\"");
+    if let Ok(v) = HeaderValue::from_str(&v) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
+/// The live access token presented with a request to `path` (RFC 9449, 7): with the
+/// `Bearer` scheme for an unbound token; with the `DPoP` scheme and a proof by the bound
+/// key, for this request and this token, for a bound one. Returns the token too.
+fn presented_access(
+    app: &App,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+) -> Result<(AccessClaims, String), Response> {
+    let mut all = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(h), None) = (all.next(), all.next()) else {
+        return Err(bearer_error("invalid_request"));
+    };
+    let (scheme, tok) = h
+        .to_str()
+        .ok()
+        .and_then(|h| h.split_once(' '))
+        .ok_or_else(|| bearer_error("invalid_request"))?;
+    let tok = tok.trim();
+    let c = live_access(app, tok).ok_or_else(|| bearer_error("invalid_token"))?;
+    match &c.cnf {
+        None if scheme.eq_ignore_ascii_case("Bearer") => Ok((c, tok.to_owned())),
+        Some(cnf) if scheme.eq_ignore_ascii_case("DPoP") => {
+            let mut tx = app.tx();
+            let jkt = dpop_proof(app, &mut tx, headers, method.as_str(), path, Some(tok));
+            // Written before deciding: a proof by another key is spent all the same.
+            tx.flush()
+                .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"))?;
+            if !matches!(&jkt, Ok(Some(k)) if *k == cnf.jkt) {
+                return Err(dpop_error("invalid_dpop_proof"));
+            }
+            Ok((c, tok.to_owned()))
+        }
+        Some(_) => Err(dpop_error("invalid_token")),
+        None => Err(bearer_error("invalid_token")),
+    }
 }
 
 /// Verify an access token issued to any registered client, and check that the model
@@ -1148,16 +1310,10 @@ fn live_access(app: &App, tok: &str) -> Option<AccessClaims> {
         .then_some(c)
 }
 
-async fn userinfo(State(app): State<App>, headers: HeaderMap) -> Response {
-    let Some(tok) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-    else {
-        return bearer_error("invalid_request");
-    };
-    let Some(c) = live_access(&app, tok.trim()) else {
-        return bearer_error("invalid_token");
+async fn userinfo(State(app): State<App>, method: Method, headers: HeaderMap) -> Response {
+    let c = match presented_access(&app, &headers, &method, "/userinfo") {
+        Ok((c, _)) => c,
+        Err(r) => return r,
     };
     let mut v = json!({ "sub": c.sub });
     let uid: u64 = c.sub.parse().unwrap_or(u64::MAX);
@@ -1179,19 +1335,19 @@ async fn revoke(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
     let Ok(p) = params(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let client = match authenticate_client(&app, &headers, &p) {
+    let mut tx = app.tx();
+    let client = match authenticate_client(&app, &mut tx, &headers, &p) {
         Ok(c) => c.clone(),
-        Err(r) => return r,
+        Err(r) => return tx.finish(r),
     };
     let Some(tok) = p.get("token") else {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+        return tx.finish(oauth_error(StatusCode::BAD_REQUEST, "invalid_request"));
     };
     let access = app
         .0
         .keys
         .verify::<AccessClaims>(tok, app.issuer(), &client.client_id)
         .ok();
-    let mut tx = app.tx();
     let fam = tx
         .mem()
         .refresh
@@ -1211,21 +1367,22 @@ async fn revoke(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
 /// The account acting on the administration API: the bearer token must be a live
 /// access token issued to the administration client, and its subject must name exactly
 /// one account of the model.
-fn admin_actor(app: &App, headers: &HeaderMap) -> Result<User, Response> {
+fn admin_actor(
+    app: &App,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+) -> Result<User, Response> {
     let admin = app
         .0
         .cfg
         .admin
         .as_ref()
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    let tok = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or_else(|| bearer_error("invalid_request"))?;
-    let c = live_access(app, tok.trim())
-        .filter(|c| c.aud == admin.client_id)
-        .ok_or_else(|| bearer_error("invalid_token"))?;
+    let (c, _) = presented_access(app, headers, method, path)?;
+    if c.aud != admin.client_id {
+        return Err(bearer_error("invalid_token"));
+    }
     let uid: u64 = c.sub.parse().map_err(|_| bearer_error("invalid_token"))?;
     model_user(&app.lock().mem, uid).ok_or_else(|| bearer_error("invalid_token"))
 }
@@ -1256,8 +1413,8 @@ fn sees(a: &User, sc: authz::Scope) -> bool {
 /// sees everything; an organization account sees its organization's accounts, enabled
 /// applications and their roles. Token contents are never shown, only how many each
 /// account holds.
-async fn admin_state(State(app): State<App>, headers: HeaderMap) -> Response {
-    let actor = match admin_actor(&app, &headers) {
+async fn admin_state(State(app): State<App>, method: Method, headers: HeaderMap) -> Response {
+    let actor = match admin_actor(&app, &headers, &method, "/admin/state") {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -1296,8 +1453,13 @@ async fn admin_state(State(app): State<App>, headers: HeaderMap) -> Response {
 /// `{"GrantRole":{"target":4,"client":1,"rank":2}}`). It is applied only if
 /// `authz::authorize` accepts it for the acting account; then it is stored before the
 /// answer. Sign-in (`Login`) is not an administrative action and is refused.
-async fn admin_action(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let actor = match admin_actor(&app, &headers) {
+async fn admin_action(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match admin_actor(&app, &headers, &method, "/admin/actions") {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -1366,8 +1528,13 @@ struct CredRequest {
 /// tokens: same organization, not more powerful, user-management permission. So an
 /// organization administrator can never take over an operator or another
 /// organization's account by resetting its password.
-async fn admin_credentials(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let actor = match admin_actor(&app, &headers) {
+async fn admin_credentials(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match admin_actor(&app, &headers, &method, "/admin/credentials") {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -1430,16 +1597,15 @@ struct PasswordChange {
 /// token of any application and its current password. A wrong current password
 /// revokes the token presented, so a stolen token allows one guess. On success every
 /// token of the account is revoked.
-async fn account_password(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(tok) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-    else {
-        return bearer_error("invalid_request");
-    };
-    let Some(c) = live_access(&app, tok.trim()) else {
-        return bearer_error("invalid_token");
+async fn account_password(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let c = match presented_access(&app, &headers, &method, "/account/password") {
+        Ok((c, _)) => c,
+        Err(r) => return r,
     };
     let (Ok(uid), Ok(tid)) = (c.sub.parse::<u64>(), c.jti.parse::<u64>()) else {
         return bearer_error("invalid_token");

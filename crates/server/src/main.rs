@@ -102,6 +102,10 @@ struct FileClient {
     redirect_uris: Vec<String>,
     /// Output of `secret-digest`; absent for public clients.
     secret_digest: Option<String>,
+    /// Public JWKs (Ed25519 or P-256) of a client that authenticates with
+    /// `private_key_jwt`, instead of a secret.
+    #[serde(default)]
+    jwks: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -252,11 +256,24 @@ fn load(path: &str) -> Result<(App, String), String> {
             }
             None => None,
         };
+        if secret_sha256.is_some() && !c.jwks.is_empty() {
+            return Err(format!(
+                "{}: a client has a secret or keys, not both",
+                c.client_id
+            ));
+        }
+        let keys = c
+            .jwks
+            .iter()
+            .map(tokens::ClientKey::from_jwk)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{}: {e}", c.client_id))?;
         clients.push(Client {
             client_id: c.client_id,
             num: c.num,
             redirect_uris: c.redirect_uris,
             secret_sha256,
+            keys,
         });
     }
     let accounts: Vec<Account> = f

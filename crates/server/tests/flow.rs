@@ -87,18 +87,28 @@ fn config() -> Config {
                 num: 1,
                 redirect_uris: vec![RU.into()],
                 secret_sha256: None,
+                keys: vec![],
             },
             Client {
                 client_id: "backend".into(),
                 num: 2,
                 redirect_uris: vec![RU.into()],
                 secret_sha256: Some(secret),
+                keys: vec![],
             },
             Client {
                 client_id: "console".into(),
                 num: 3,
                 redirect_uris: vec![RU.into()],
                 secret_sha256: None,
+                keys: vec![],
+            },
+            Client {
+                client_id: "agent".into(),
+                num: 4,
+                redirect_uris: vec![RU.into()],
+                secret_sha256: None,
+                keys: vec![tokens::ClientKey::from_jwk(&agent_key().jwk()).unwrap()],
             },
         ],
         accounts: vec![
@@ -141,10 +151,23 @@ fn config() -> Config {
     }
 }
 
+/// Private key of the `agent` client, which the server never sees.
+const AGENT_SEED: [u8; 32] = [9u8; 32];
+
+fn agent_key() -> SignKey {
+    SignKey::from_seed(&AGENT_SEED).unwrap()
+}
+
+fn agent_assertion(seed: [u8; 32], aud: &str, jti: &str, exp: u64) -> String {
+    KeySet::new(SignKey::from_seed(&seed).unwrap())
+        .sign(&serde_json::json!({"iss": "agent", "sub": "agent", "aud": aud, "exp": exp, "jti": jti}))
+        .unwrap()
+}
+
 fn model() -> authz::State {
     authz::State {
         users: vec![OPERATOR, ALICE, BOB, CAROL],
-        org_apps: vec![(7, 1), (7, 2), (7, 3)],
+        org_apps: vec![(7, 1), (7, 2), (7, 3), (7, 4)],
         app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3), (5, 1, 5)],
         tokens: vec![],
     }
@@ -1623,5 +1646,306 @@ async fn console_is_served_with_its_own_policy() {
     assert_eq!(
         get(&t, "/console").await.status,
         StatusCode::PERMANENT_REDIRECT
+    );
+}
+
+async fn post_owned(t: &T, f: Vec<(&str, String)>, auth: Option<String>) -> Resp {
+    let f: Vec<(&str, &str)> = f.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    post(t, "/token", &f, auth).await
+}
+
+#[tokio::test]
+async fn private_key_jwt_client_authentication() {
+    let mut t = setup();
+    let now = t.clock.load(Ordering::SeqCst);
+    let d = get(&t, "/.well-known/openid-configuration").await.json();
+    assert!(
+        d["token_endpoint_auth_methods_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&"private_key_jwt".into())
+    );
+    let q = sign_in(&t, "agent", "alice").await;
+    let form = |assertion: &str| {
+        vec![
+            ("grant_type", "authorization_code".to_owned()),
+            ("code", q["code"].clone()),
+            ("redirect_uri", RU.to_owned()),
+            ("code_verifier", VERIFIER.to_owned()),
+            (
+                "client_assertion_type",
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_owned(),
+            ),
+            ("client_assertion", assertion.to_owned()),
+        ]
+    };
+    // Refused before the code is touched: no assertion, another key, the token
+    // endpoint as audience, an assertion plus a secret, a client_id that disagrees.
+    let only_id = vec![
+        ("grant_type", "authorization_code".to_owned()),
+        ("client_id", "agent".to_owned()),
+        ("code", q["code"].clone()),
+        ("redirect_uri", RU.to_owned()),
+        ("code_verifier", VERIFIER.to_owned()),
+    ];
+    assert_eq!(
+        post_owned(&t, only_id, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_owned(
+            &t,
+            form(&agent_assertion([10u8; 32], ISS, "j0", now + 60)),
+            None
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_owned(
+            &t,
+            form(&agent_assertion(
+                AGENT_SEED,
+                &format!("{ISS}/token"),
+                "j1",
+                now + 60
+            )),
+            None
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let basic = format!("Basic {}", STANDARD.encode("agent:x"));
+    assert_eq!(
+        post_owned(
+            &t,
+            form(&agent_assertion(AGENT_SEED, ISS, "j2", now + 60)),
+            Some(basic)
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut other_id = form(&agent_assertion(AGENT_SEED, ISS, "j3", now + 60));
+    other_id.push(("client_id", "web".to_owned()));
+    assert_eq!(
+        post_owned(&t, other_id, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // The right assertion exchanges the code.
+    let good = agent_assertion(AGENT_SEED, ISS, "j4", now + 60);
+    let r = post_owned(&t, form(&good), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let rt = r.json()["refresh_token"].as_str().unwrap().to_owned();
+    // An assertion authenticates once, even after a restart.
+    restart(&mut t);
+    let again = vec![
+        ("grant_type", "refresh_token".to_owned()),
+        ("refresh_token", rt.clone()),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_owned(),
+        ),
+        ("client_assertion", good.clone()),
+    ];
+    assert_eq!(
+        post_owned(&t, again.clone(), None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let fresh = agent_assertion(AGENT_SEED, ISS, "j5", now + 60);
+    let mut renewed = again;
+    renewed[3].1 = fresh;
+    let r = post_owned(&t, renewed, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // A used assertion is remembered while it could pass, then purged; the state
+    // rebuilt from the database (checked when `t` is dropped) agrees.
+    t.clock
+        .store(now + 60 + tokens::ASSERTION_SKEW, Ordering::SeqCst);
+    let later = agent_assertion(AGENT_SEED, ISS, "j6", now + 120 + tokens::ASSERTION_SKEW);
+    let r = post_owned(
+        &t,
+        vec![
+            ("token", rt),
+            (
+                "client_assertion_type",
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".to_owned(),
+            ),
+            ("client_assertion", later),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body); // authenticated, then an unsupported grant
+}
+
+fn form_body(form: &[(&str, &str)]) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in form {
+        ser.append_pair(k, v);
+    }
+    ser.finish()
+}
+
+async fn token_with_proof(t: &T, form: &[(&str, &str)], proof: Option<String>) -> Resp {
+    let mut b =
+        Request::post("/token").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(p) = proof {
+        b = b.header("DPoP", p);
+    }
+    send(t, b.body(Body::from(form_body(form))).unwrap()).await
+}
+
+async fn userinfo_with(t: &T, authorization: &str, proof: Option<String>) -> Resp {
+    let mut b = Request::get("/userinfo").header(header::AUTHORIZATION, authorization);
+    if let Some(p) = proof {
+        b = b.header("DPoP", p);
+    }
+    send(t, b.body(Body::empty()).unwrap()).await
+}
+
+#[tokio::test]
+async fn dpop_binds_tokens_to_the_client_key() {
+    let mut t = setup();
+    let now = t.clock.load(Ordering::SeqCst);
+    let key = SignKey::from_seed(&[11u8; 32]).unwrap();
+    let thief = SignKey::from_seed(&[12u8; 32]).unwrap();
+    let token_uri = format!("{ISS}/token");
+    let info_uri = format!("{ISS}/userinfo");
+    let d = get(&t, "/.well-known/openid-configuration").await.json();
+    assert_eq!(
+        d["dpop_signing_alg_values_supported"],
+        serde_json::json!(["EdDSA", "ES256"])
+    );
+
+    // A proof for another URI is refused at the token endpoint, before the code is used.
+    let q = sign_in(&t, "web", "alice").await;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", "web"),
+        ("code", q["code"].as_str()),
+        ("redirect_uri", RU),
+        ("code_verifier", VERIFIER),
+    ];
+    let wrong = key.dpop_proof("POST", &info_uri, None, now, "t0").unwrap();
+    let r = token_with_proof(&t, &form, Some(wrong)).await;
+    assert_eq!(
+        (r.status, r.json()["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_dpop_proof"))
+    );
+    let r = token_with_proof(
+        &t,
+        &form,
+        Some(key.dpop_proof("POST", &token_uri, None, now, "t1").unwrap()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["token_type"], "DPoP");
+    let at = r.json()["access_token"].as_str().unwrap().to_owned();
+    let rt = r.json()["refresh_token"].as_str().unwrap().to_owned();
+    let c: AccessClaims = t.verify_keys.verify(&at, ISS, "web").unwrap();
+    assert_eq!(c.cnf.unwrap().jkt, key.kid());
+
+    // The bound token is useless without the key.
+    assert_eq!(
+        userinfo_with(&t, &format!("Bearer {at}"), None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let r = userinfo_with(&t, &format!("DPoP {at}"), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        r.headers[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .starts_with("DPoP ")
+    );
+    let stolen = thief
+        .dpop_proof("GET", &info_uri, Some(&at), now, "u0")
+        .unwrap();
+    assert_eq!(
+        userinfo_with(&t, &format!("DPoP {at}"), Some(stolen))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let elsewhere = key
+        .dpop_proof("GET", &format!("{ISS}/admin/state"), Some(&at), now, "u1")
+        .unwrap();
+    assert_eq!(
+        userinfo_with(&t, &format!("DPoP {at}"), Some(elsewhere))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let other_token = key
+        .dpop_proof("GET", &info_uri, Some("another token"), now, "u2")
+        .unwrap();
+    assert_eq!(
+        userinfo_with(&t, &format!("DPoP {at}"), Some(other_token))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let good = key
+        .dpop_proof("GET", &info_uri, Some(&at), now, "u3")
+        .unwrap();
+    let r = userinfo_with(&t, &format!("DPoP {at}"), Some(good.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // A proof is used once, even after a restart.
+    restart(&mut t);
+    assert_eq!(
+        userinfo_with(&t, &format!("DPoP {at}"), Some(good))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // The public client's refresh token is bound too: refused untouched without the key.
+    let refresh = [
+        ("grant_type", "refresh_token"),
+        ("client_id", "web"),
+        ("refresh_token", rt.as_str()),
+    ];
+    let r = token_with_proof(&t, &refresh, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = token_with_proof(
+        &t,
+        &refresh,
+        Some(
+            thief
+                .dpop_proof("POST", &token_uri, None, now, "t2")
+                .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = token_with_proof(
+        &t,
+        &refresh,
+        Some(key.dpop_proof("POST", &token_uri, None, now, "t3").unwrap()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["token_type"], "DPoP");
+
+    // An unbound token is presented as Bearer only.
+    let plain = access_for(&t, "web", "alice").await;
+    assert_eq!(
+        userinfo_with(&t, &format!("Bearer {plain}"), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let p = key
+        .dpop_proof("GET", &info_uri, Some(&plain), now, "u4")
+        .unwrap();
+    assert_eq!(
+        userinfo_with(&t, &format!("DPoP {plain}"), Some(p))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
     );
 }

@@ -48,6 +48,9 @@ pub struct Refresh {
     pub scope: String,
     pub expires_at: u64,
     pub used: bool,
+    /// DPoP key a public client's refresh token is bound to (RFC 9449, 5).
+    #[serde(default)]
+    pub jkt: Option<String>,
 }
 
 /// Sign-in credentials of one account of the model.
@@ -74,6 +77,11 @@ pub struct Mem {
     /// Credentials by login; at most one login per account.
     #[serde(default)]
     pub accounts: HashMap<String, Cred>,
+    /// One-time proofs already used, client assertions and DPoP proofs (SHA-256 of their
+    /// key and `jti`), with the time after which they could no longer pass, so that each
+    /// is accepted once, across restarts too.
+    #[serde(default)]
+    pub assertions: HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +151,10 @@ pub enum Event {
     /// revocation, it only removes tokens from the model's state.
     SignOut {
         user_id: u64,
+    },
+    AssertionUsed {
+        key: String,
+        exp: u64,
     },
 }
 
@@ -215,6 +227,9 @@ pub fn apply(m: &mut Mem, ev: &Event) {
                 .retain(|l, c| c.user_id != cred.user_id || l == login);
             m.accounts.insert(login.clone(), cred.clone());
         }
+        Event::AssertionUsed { key, exp } => {
+            m.assertions.insert(key.clone(), *exp);
+        }
         Event::SignOut { user_id } => {
             let ids: Vec<u64> = m
                 .model
@@ -251,6 +266,9 @@ fn revoke_family(m: &mut Mem, family: &str) {
 fn purge(m: &mut Mem, now: u64) {
     m.codes.purge(now, SPENT_CODE_MEMORY);
     m.pending.retain(|_, x| x.expires_at > now);
+    // Kept past the expiry by the tolerated skew, while the assertion could still pass.
+    m.assertions
+        .retain(|_, exp| *exp + tokens::ASSERTION_SKEW > now);
     m.refresh.retain(|_, r| r.expires_at > now);
     let expired: Vec<u64> = m
         .token_exp

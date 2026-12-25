@@ -107,9 +107,9 @@ fn config() -> Config {
     Config {
         issuer: ISS.into(),
         clients: vec![
-            Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None },
-            Client { client_id: "backend".into(), num: 2, redirect_uris: vec![RU.into()], secret_sha256: Some(digest) },
-            Client { client_id: "console".into(), num: 3, redirect_uris: vec![RU.into()], secret_sha256: None },
+            Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None, keys: vec![] },
+            Client { client_id: "backend".into(), num: 2, redirect_uris: vec![RU.into()], secret_sha256: Some(digest), keys: vec![] },
+            Client { client_id: "console".into(), num: 3, redirect_uris: vec![RU.into()], secret_sha256: None, keys: vec![] },
         ],
         accounts: vec![
             Account { login: "operator".into(), password_hash: pw.clone(), user: user(1, Scope::Central, 1), email: None },

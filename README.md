@@ -72,6 +72,25 @@ family; repeated parameters are refused; Argon2id passwords with equal work for
 unknown logins; a sign-in form is dropped after five wrong passwords; `no-store`,
 CSP and anti-framing headers.
 
+Applications authenticate in one of three ways: public clients by PKCE alone,
+confidential clients with a secret (`client_secret_basic`, kept as a SHA-256 digest),
+or, without any shared secret, with `private_key_jwt` (RFC 7523): the client is
+registered with its public keys (`"jwks": [...]`, Ed25519 or P-256) and signs a short
+assertion for each request. Following RFC 7523bis, the assertion's audience must be the
+issuer identifier alone, as a string, which closes the audience confusion found in
+2025; it lives at most five minutes, names its key or has only one candidate, and its
+`jti` is accepted once. The used `jti` go through the journal, so a replay is refused
+after a restart too. A JWK holding a private key is rejected at startup.
+
+Tokens can be bound to a key with DPoP (RFC 9449). A client that sends a `DPoP` proof
+to `/token` receives an access token of type `DPoP` carrying the thumbprint of its key
+(`cnf.jkt`); `/userinfo`, the administration API and `/account/password` then accept it
+only with the `DPoP` scheme and a fresh proof by that key, for that request and that
+token, so a stolen token is useless on its own. A public client's refresh token is bound
+the same way and is refused, untouched, without a proof. Proofs are accepted once, the
+used ones going through the journal like client assertions. `tokens::SignKey` has the
+client side: `dpop_proof` and `client_assertion`.
+
 State is a journal of events applied by a single function, live and on replay, so
 the state rebuilt after a restart is the state before it; for the authorization model
 the journal is a trace of `(actor, action)` steps, the object the confinement theorem
