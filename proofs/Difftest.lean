@@ -8,12 +8,12 @@ the decision (0 or 1), the state after `step` (computed even when refused, so th
 the effect function is compared too), and the token claims of the acting account for
 applications 0, 1 and 2. The text format is shared with `crates/authz/tests/differential.rs`.
 
-Case: t_users t_orgApps t_roles  state  actor  action
+Case: t_users t_orgApps t_roles t_apps  state  actor  action
   policy     level ≤ t_x grants permission x
   state      nU (id tag org level)*  nA (org client)*  nR (user client rank)*
-             nT (id user client nRanks rank*)*
+             nT (id user client nRanks rank*)*  nP (client)*
   actor      id tag org level        (tag 0 central, 1 org)
-  action     0 id tag org level | 1 org c | 2 org c | 3 t c r | 4 t c r | 5 t | 6 t | 7 c tid
+  action     0 id tag org level | 1 org c | 2 org c | 3 t c r | 4 t c r | 5 t | 6 t | 7 c tid | 8 c | 9 c | 10 c
 -/
 open Authz
 
@@ -54,7 +54,8 @@ def state : Parser State := do
   let as ← many (← nat) (do let o ← nat; let c ← nat; pure (o, c))
   let rs ← many (← nat) (do let u ← nat; let c ← nat; let r ← nat; pure (u, c, r))
   let ts ← many (← nat) token
-  pure { users := us, orgApps := as, appRoles := rs, tokens := ts }
+  let ps ← many (← nat) nat
+  pure { users := us, orgApps := as, appRoles := rs, tokens := ts, apps := ps }
 
 def action : Parser Action := do
   match (← nat) with
@@ -66,12 +67,16 @@ def action : Parser Action := do
   | 5 => do pure (.deleteUser (← nat))
   | 6 => do pure (.revokeTokens (← nat))
   | 7 => do let c ← nat; let tid ← nat; pure (.login c tid)
+  | 8 => do pure (.registerApp (← nat))
+  | 9 => do pure (.retireApp (← nat))
+  | 10 => do pure (.updateApp (← nat))
   | k => throw s!"unknown action {k}"
 
-def policyOf (tu to tr : Nat) : Policy
+def policyOf (tu to tr tp : Nat) : Policy
   | lvl, .manageUsers    => decide (lvl ≤ tu)
   | lvl, .manageOrgApps  => decide (lvl ≤ to)
   | lvl, .manageAppRoles => decide (lvl ≤ tr)
+  | lvl, .manageApps     => decide (lvl ≤ tp)
 
 def serScope : Scope → List Nat
   | .central => [0, 0]
@@ -82,15 +87,17 @@ def serState (s : State) : List Nat :=
   ++ [s.orgApps.length] ++ (s.orgApps.flatMap fun p => [p.1, p.2])
   ++ [s.appRoles.length] ++ (s.appRoles.flatMap fun x => [x.1, x.2.1, x.2.2])
   ++ [s.tokens.length] ++ (s.tokens.flatMap fun k => [k.id, k.user, k.client, k.ranks.length] ++ k.ranks)
+  ++ [s.apps.length] ++ s.apps
 
 def oneCase : Parser String := do
   let tu ← nat
   let to ← nat
   let tr ← nat
+  let tp ← nat
   let s ← state
   let a ← user
   let act ← action
-  let P := policyOf tu to tr
+  let P := policyOf tu to tr tp
   let d : Nat := if authorize P s a act then 1 else 0
   let cl := [0, 1, 2].flatMap fun c => let r := claims s a c; [r.length] ++ r
   let out := [d] ++ serState (step s a act) ++ cl

@@ -31,6 +31,39 @@ pub struct Pending {
 pub struct CodeMeta {
     pub nonce: Option<String>,
     pub scope: String,
+    /// When the person authenticated, and the session, for the ID token.
+    #[serde(default)]
+    pub auth_time: Option<u64>,
+    #[serde(default)]
+    pub sid: Option<String>,
+}
+
+/// A registered application, as stored: its public settings and, for a confidential
+/// client, only the SHA-256 of its secret. Whether it may be registered, changed or
+/// retired is decided by the model (`RegisterApp`, `UpdateApp`, `RetireApp`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRec {
+    pub num: u64,
+    pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub secret_sha256: Option<[u8; 32]>,
+    /// Public JWKs of a `private_key_jwt` client, canonical form.
+    #[serde(default)]
+    pub jwks: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub exchange_to: Vec<String>,
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
+}
+
+/// A browser session (single sign-on), keyed by the SHA-256 of its cookie.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub user_id: u64,
+    /// Public identifier of the session, the `sid` claim; not the cookie secret.
+    pub sid: String,
+    pub auth_time: u64,
+    pub expires_at: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,12 +115,20 @@ pub struct Mem {
     /// is accepted once, across restarts too.
     #[serde(default)]
     pub assertions: HashMap<String, u64>,
+    #[serde(default)]
+    pub sessions: HashMap<String, Session>,
+    /// Registered applications by `client_id`.
+    #[serde(default)]
+    pub apps: HashMap<String, AppRec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     /// Initial state of the authorization model (first start only).
     Seed(authz::State),
+    /// Applications of the configuration, registered in the model at startup if they
+    /// are not yet (configuration, like `Seed`, is the operator's own setup).
+    AppsConfigured(Vec<u64>),
     /// A step of the model, recorded only after `authz::authorize` accepted it.
     Model {
         actor: User,
@@ -156,6 +197,24 @@ pub enum Event {
         key: String,
         exp: u64,
     },
+    SessionNew {
+        key: String,
+        s: Session,
+    },
+    SessionEnd {
+        key: String,
+    },
+    /// An application registered or changed (after `RegisterApp` or `UpdateApp`, or from
+    /// the configuration).
+    AppSet {
+        client_id: String,
+        rec: AppRec,
+    },
+    /// An application retired (after `RetireApp`): what the server keeps for it outside
+    /// the model goes too.
+    AppDrop {
+        client_id: String,
+    },
 }
 
 /// How long a spent code is remembered after its expiry, to detect late replays.
@@ -164,11 +223,19 @@ pub const SPENT_CODE_MEMORY: u64 = 3600;
 pub fn apply(m: &mut Mem, ev: &Event) {
     match ev {
         Event::Seed(s) => m.model = s.clone(),
+        Event::AppsConfigured(cs) => {
+            for c in cs {
+                if !m.model.apps.contains(c) {
+                    m.model.apps.insert(0, *c);
+                }
+            }
+        }
         Event::Model { actor, act } => {
             m.model = authz::step(&m.model, actor, act);
             // The model removed the account's tokens; its refresh tokens go with them.
             if let Action::DeleteUser { target } | Action::RevokeTokens { target } = act {
                 m.refresh.retain(|_, r| r.user_id != *target);
+                m.sessions.retain(|_, s| s.user_id != *target);
             }
             // A deleted account keeps no way to sign in.
             if let Action::DeleteUser { target } = act {
@@ -230,6 +297,23 @@ pub fn apply(m: &mut Mem, ev: &Event) {
         Event::AssertionUsed { key, exp } => {
             m.assertions.insert(key.clone(), *exp);
         }
+        Event::SessionNew { key, s } => {
+            m.sessions.insert(key.clone(), s.clone());
+        }
+        Event::SessionEnd { key } => {
+            m.sessions.remove(key);
+        }
+        Event::AppSet { client_id, rec } => {
+            m.apps.insert(client_id.clone(), rec.clone());
+        }
+        Event::AppDrop { client_id } => {
+            m.apps.remove(client_id);
+            m.refresh.retain(|_, r| r.client_id != *client_id);
+            m.pending.retain(|_, p| p.client_id != *client_id);
+            for a in m.apps.values_mut() {
+                a.exchange_to.retain(|t| t != client_id);
+            }
+        }
         Event::SignOut { user_id } => {
             let ids: Vec<u64> = m
                 .model
@@ -240,6 +324,7 @@ pub fn apply(m: &mut Mem, ev: &Event) {
                 .collect();
             revoke_ids(m, &ids);
             m.refresh.retain(|_, r| r.user_id != *user_id);
+            m.sessions.retain(|_, s| s.user_id != *user_id);
         }
     }
 }
@@ -266,6 +351,7 @@ fn revoke_family(m: &mut Mem, family: &str) {
 fn purge(m: &mut Mem, now: u64) {
     m.codes.purge(now, SPENT_CODE_MEMORY);
     m.pending.retain(|_, x| x.expires_at > now);
+    m.sessions.retain(|_, s| s.expires_at > now);
     // Kept past the expiry by the tolerated skew, while the assertion could still pass.
     m.assertions
         .retain(|_, exp| *exp + tokens::ASSERTION_SKEW > now);

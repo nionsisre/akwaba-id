@@ -89,6 +89,7 @@ fn config() -> Config {
                 secret_sha256: None,
                 keys: vec![],
                 exchange_to: vec![],
+                post_logout_redirect_uris: vec!["https://app.example/bye".into()],
             },
             Client {
                 client_id: "backend".into(),
@@ -97,6 +98,7 @@ fn config() -> Config {
                 secret_sha256: Some(secret),
                 keys: vec![],
                 exchange_to: vec!["web".into()],
+                post_logout_redirect_uris: vec![],
             },
             Client {
                 client_id: "console".into(),
@@ -105,6 +107,7 @@ fn config() -> Config {
                 secret_sha256: None,
                 keys: vec![],
                 exchange_to: vec![],
+                post_logout_redirect_uris: vec![],
             },
             Client {
                 client_id: "agent".into(),
@@ -113,6 +116,7 @@ fn config() -> Config {
                 secret_sha256: None,
                 keys: vec![tokens::ClientKey::from_jwk(&agent_key().jwk()).unwrap()],
                 exchange_to: vec![],
+                post_logout_redirect_uris: vec![],
             },
         ],
         accounts: vec![
@@ -144,12 +148,14 @@ fn config() -> Config {
         access_ttl: 300,
         id_ttl: 300,
         refresh_ttl: 86400,
+        session_ttl: 28800,
         admin: Some(AdminConfig {
             client_id: "console".into(),
             policy: LevelPolicy {
                 manage_users: 10,
                 manage_org_apps: 10,
                 manage_app_roles: 10,
+                manage_apps: 10,
             },
         }),
     }
@@ -174,6 +180,7 @@ fn model() -> authz::State {
         org_apps: vec![(7, 1), (7, 2), (7, 3), (7, 4)],
         app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3), (5, 1, 5)],
         tokens: vec![],
+        apps: vec![],
     }
 }
 
@@ -2036,4 +2043,397 @@ async fn token_exchange_delegates_through_the_model() {
     assert_eq!(r.status, StatusCode::OK);
     let r = exchange("web", subject, Some(basic)).await;
     assert_eq!(r.json()["error"], "invalid_grant");
+}
+
+fn session_cookie(r: &Resp) -> Option<String> {
+    r.headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("__Host-akwaba-session="))
+        .map(str::to_owned)
+}
+
+async fn get_with_cookie(t: &T, uri: &str, cookie: &str) -> Resp {
+    let r = Request::get(uri).header(header::COOKIE, format!("theme=dark; {cookie}; x=y"));
+    send(t, r.body(Body::empty()).unwrap()).await
+}
+
+/// Sign in through the form; returns the code parameters and the session cookie (`name=value`).
+async fn sign_in_session(t: &T, client: &str, login: &str) -> (HashMap<String, String>, String) {
+    let id = request_id(&get(t, &authorize_uri(client, &[])).await.body);
+    let r = post(
+        t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", login),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let set = session_cookie(&r).expect("a session cookie");
+    let pair = set.split(';').next().unwrap().to_owned();
+    (query(&r.location().unwrap()), pair)
+}
+
+fn id_claims(t: &T, r: &Resp) -> IdClaims {
+    t.verify_keys
+        .verify(r.json()["id_token"].as_str().unwrap(), ISS, "web")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn single_sign_on_session() {
+    let mut t = setup();
+    let t0 = t.clock.load(Ordering::SeqCst);
+    let d = get(&t, "/.well-known/openid-configuration").await.json();
+    assert_eq!(d["end_session_endpoint"], format!("{ISS}/logout"));
+    let (q, cookie) = sign_in_session(&t, "web", "alice").await;
+    // The cookie: host-only, secure, out of reach of scripts, not sent cross-site.
+    let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    let set = session_cookie(&r).unwrap();
+    for attr in [
+        "Path=/",
+        "Secure",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Max-Age=28800",
+    ] {
+        assert!(set.contains(attr), "{set}");
+    }
+    let first = id_claims(&t, &exchange(&t, &q["code"]).await);
+    assert_eq!(first.auth_time, Some(t0));
+    let sid = first.sid.clone().unwrap();
+
+    // A second sign-in with the session: no form, same session, same auth_time.
+    t.clock.store(t0 + 100, Ordering::SeqCst);
+    let r = get_with_cookie(&t, &authorize_uri("web", &[]), &cookie).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let q2 = query(&r.location().unwrap());
+    assert_eq!(q2["state"], "st-123");
+    let second = id_claims(&t, &exchange(&t, &q2["code"]).await);
+    assert_eq!(
+        (second.sid.as_deref(), second.auth_time),
+        (Some(sid.as_str()), Some(t0))
+    );
+
+    // prompt=login asks again; max_age older than the sign-in asks again.
+    let r = get_with_cookie(&t, &authorize_uri("web", &[("prompt", "login")]), &cookie).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = get_with_cookie(&t, &authorize_uri("web", &[("max_age", "50")]), &cookie).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = get_with_cookie(&t, &authorize_uri("web", &[("max_age", "500")]), &cookie).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    // prompt=none: a code with the session, login_required without, never a form.
+    let r = get_with_cookie(&t, &authorize_uri("web", &[("prompt", "none")]), &cookie).await;
+    assert!(query(&r.location().unwrap()).contains_key("code"));
+    let r = get(&t, &authorize_uri("web", &[("prompt", "none")])).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "login_required");
+    let r = get_with_cookie(
+        &t,
+        &authorize_uri("web", &[("prompt", "none"), ("max_age", "50")]),
+        &cookie,
+    )
+    .await;
+    assert_eq!(query(&r.location().unwrap())["error"], "login_required");
+    let r = get(&t, &authorize_uri("web", &[("prompt", "none login")])).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "invalid_request");
+    // The model still decides: an application not enabled for the organization.
+    let r = get_with_cookie(
+        &t,
+        &authorize_uri("web", &[]).replace("client_id=web", "client_id=backend"),
+        &cookie,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+
+    // The session survives a restart, and ends at its lifetime.
+    restart(&mut t);
+    assert_eq!(
+        get_with_cookie(&t, &authorize_uri("web", &[]), &cookie)
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    t.clock.store(t0 + 28800, Ordering::SeqCst);
+    assert_eq!(
+        get_with_cookie(&t, &authorize_uri("web", &[]), &cookie)
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn revoking_an_account_ends_its_sessions() {
+    let t = setup();
+    let (_, cookie) = sign_in_session(&t, "web", "alice").await;
+    let admin = access_for(&t, "console", "operator").await;
+    let st = admin_get(&t, Some(&admin)).await.json();
+    let alice = st["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == 4)
+        .unwrap()
+        .clone();
+    assert_eq!(alice["sessions"].as_array().unwrap().len(), 1);
+    assert!(
+        !alice
+            .to_string()
+            .contains(cookie.split('=').nth(1).unwrap())
+    );
+    let r = admin_post(&t, &admin, r#"{"RevokeTokens":{"target":4}}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        get_with_cookie(&t, &authorize_uri("web", &[]), &cookie)
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn rp_initiated_logout() {
+    let t = setup();
+    let (q, cookie) = sign_in_session(&t, "web", "alice").await;
+    let id_token = exchange(&t, &q["code"]).await.json()["id_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // An address that is not registered is refused, the session kept.
+    let bad = format!(
+        "/logout?id_token_hint={id_token}&post_logout_redirect_uri=https%3A%2F%2Fevil.example%2F"
+    );
+    assert_eq!(
+        get_with_cookie(&t, &bad, &cookie).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let forged = "/logout?id_token_hint=e30.e30.AAAA";
+    assert_eq!(
+        get_with_cookie(&t, forged, &cookie).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    // Without a hint, the person is asked; nothing ends yet.
+    let r = get_with_cookie(
+        &t,
+        "/logout?client_id=web&post_logout_redirect_uri=https%3A%2F%2Fapp.example%2Fbye",
+        &cookie,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("name=\"confirm\"") && session_cookie(&r).is_none());
+    assert_eq!(
+        get_with_cookie(&t, &authorize_uri("web", &[]), &cookie)
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    // With the hint, even expired: the session ends, back to the registered address with state.
+    t.clock.fetch_add(3600, Ordering::SeqCst);
+    let ok = format!(
+        "/logout?id_token_hint={id_token}&post_logout_redirect_uri=https%3A%2F%2Fapp.example%2Fbye&state=s1"
+    );
+    let r = get_with_cookie(&t, &ok, &cookie).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location().unwrap(), "https://app.example/bye?state=s1");
+    assert!(session_cookie(&r).unwrap().contains("Max-Age=0"));
+    assert_eq!(
+        get_with_cookie(&t, &authorize_uri("web", &[]), &cookie)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // The confirmation form, posted: signed out page.
+    let (_, cookie2) = sign_in_session(&t, "web", "alice").await;
+    let r = {
+        let req = Request::post("/logout")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, &cookie2)
+            .body(Body::from("confirm=1&lang=fr"))
+            .unwrap();
+        send(&t, req).await
+    };
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Vous êtes déconnecté"));
+    assert_eq!(
+        get_with_cookie(&t, &authorize_uri("web", &[]), &cookie2)
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+const RU_ENC: &str = "https%3A%2F%2Fapp.example%2Fcb";
+
+async fn admin_req(t: &T, method: &str, uri: &str, token: &str, body: &str) -> Resp {
+    let b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    send(t, b.body(Body::from(body.to_owned())).unwrap()).await
+}
+
+#[tokio::test]
+async fn applications_are_managed_through_the_model() {
+    let mut t = setup();
+    let op = access_for(&t, "console", "operator").await;
+    let carol = access_for(&t, "console", "carol").await;
+    let mobile = r#"{"client_id":"mobile","kind":"public","redirect_uris":["https://app.example/cb","com.example.app:/cb"]}"#;
+
+    // An organization administrator registers an application: the model refuses.
+    let r = admin_json(&t, "/admin/apps", &carol, mobile).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    // Raw registry actions are not accepted on /admin/actions.
+    let r = admin_post(&t, &op, r#"{"RegisterApp":{"client":9}}"#).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Unacceptable addresses, unknown kind, taken identifier.
+    for bad in [
+        r#"{"client_id":"m","kind":"public","redirect_uris":["http://app.example/cb"]}"#,
+        r#"{"client_id":"m","kind":"public","redirect_uris":["https://app.example/cb#x"]}"#,
+        r#"{"client_id":"m","kind":"public","redirect_uris":["https://user@app.example/cb"]}"#,
+        r#"{"client_id":"m","kind":"public","redirect_uris":[]}"#,
+        r#"{"client_id":"m","kind":"magic","redirect_uris":["https://app.example/cb"]}"#,
+        r#"{"client_id":"m","kind":"keys","redirect_uris":["https://app.example/cb"]}"#,
+        r#"{"client_id":"m","kind":"public","redirect_uris":["https://app.example/cb"],"exchange_to":["nowhere"]}"#,
+    ] {
+        let r = admin_json(&t, "/admin/apps", &op, bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+    }
+    let r = admin_json(&t, "/admin/apps", &op, &mobile.replace("mobile", "web")).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+
+    // The operator registers it; the next free number is taken.
+    let r = admin_json(&t, "/admin/apps", &op, mobile).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let num = r.json()["num"].as_u64().unwrap();
+    assert_eq!(num, 5);
+    assert!(r.json().get("client_secret").is_none());
+    // Not yet enabled for organization 7: alice is refused.
+    let id = request_id(&get(&t, &authorize_uri("mobile", &[])).await.body);
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
+    let r = admin_post(
+        &t,
+        &op,
+        &format!(r#"{{"EnableApp":{{"org":7,"client":{num}}}}}"#),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let q = sign_in(&t, "mobile", "alice").await;
+    assert_eq!(
+        exchange_for(&t, "mobile", &q["code"]).await.status,
+        StatusCode::OK
+    );
+
+    // A confidential application: its secret is shown once, never stored nor listed.
+    let r = admin_json(
+        &t,
+        "/admin/apps",
+        &op,
+        r#"{"client_id":"svc","kind":"secret","redirect_uris":["https://svc.example/cb"]}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let secret = r.json()["client_secret"].as_str().unwrap().to_owned();
+    let st = admin_get(&t, Some(&op)).await;
+    assert!(!st.body.contains(&secret));
+    let svc = st.json()["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["client_id"] == "svc")
+        .unwrap()
+        .clone();
+    assert_eq!(svc["kind"], "secret");
+    // Rotation: a new secret, the settings changed.
+    let upd =
+        r#"{"kind":"secret","redirect_uris":["https://svc.example/back"],"rotate_secret":true}"#;
+    let r = admin_req(&t, "PUT", "/admin/apps/svc", &carol, upd).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = admin_req(&t, "PUT", "/admin/apps/svc", &op, upd).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let secret2 = r.json()["client_secret"].as_str().unwrap().to_owned();
+    assert_ne!(secret, secret2);
+    let r = admin_req(
+        &t,
+        "PUT",
+        "/admin/apps/svc",
+        &op,
+        r#"{"kind":"secret","redirect_uris":["https://svc.example/b2"]}"#,
+    )
+    .await;
+    assert!(
+        r.json().get("client_secret").is_none(),
+        "no rotation asked, none given"
+    );
+    assert_eq!(
+        admin_req(&t, "PUT", "/admin/apps/nope", &op, upd)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Retiring: the console cannot be; mobile can, and leaves nothing behind.
+    assert_eq!(
+        admin_req(&t, "DELETE", "/admin/apps/console", &op, "")
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        admin_req(&t, "DELETE", "/admin/apps/mobile", &carol, "")
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let r = admin_req(&t, "DELETE", "/admin/apps/mobile", &op, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let m = t.app.model();
+    assert!(!m.apps.contains(&num));
+    assert!(m.org_apps.iter().all(|p| p.1 != num) && m.tokens.iter().all(|k| k.client != num));
+    assert_eq!(
+        get(&t, &authorize_uri("mobile", &[])).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    // A restart keeps the registry as it is: the retired application does not come back.
+    restart(&mut t);
+    assert_eq!(
+        get(&t, &authorize_uri("mobile", &[])).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get(
+            &t,
+            &authorize_uri("svc", &[]).replace(RU_ENC, "https%3A%2F%2Fsvc.example%2Fb2")
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
 }

@@ -13,7 +13,7 @@ specified and proved in Lean 4, then checked against the running code.
 [![License](https://img.shields.io/badge/license-Apache--2.0-C2512E?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024-1E1A17?style=flat-square&logo=rust)](Cargo.toml)
 [![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](proofs/)
-[![Theorems](https://img.shields.io/badge/theorems-24%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
+[![Theorems](https://img.shields.io/badge/theorems-29%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
 [![Version](https://img.shields.io/badge/version-0.x%2C%20pre--1.0-E0714C?style=flat-square)](#roadmap-to-10)
 
@@ -40,7 +40,7 @@ above the granter's own, a deleted account whose tokens still work. Identity pro
 test these rules; Akwaba ID **proves** them.
 
 - **The rules are theorems.** Who may invite, grant, revoke, delete or sign in is a
-  model written in Lean 4, with 24 theorems: no escalation, confinement of every
+  model written in Lean 4, with 29 theorems: no escalation, confinement of every
   organization, complete deletion and revocation, tokens that carry only what the model
   grants. No `sorry`, no axiom beyond Lean's standard ones.
 - **The code is the model.** The Rust authorization crate is a line by line port, compared
@@ -57,13 +57,14 @@ test these rules; Akwaba ID **proves** them.
 | Area | What you get |
 |---|---|
 | **Protocols** | OpenID Connect authorization code flow with PKCE `S256`, discovery, JWKS, userinfo, refresh token rotation with reuse detection, revocation (RFC 7009), `iss` in responses (RFC 9207), RFC 9700 hardening |
+| **Single sign-on** | Browser sessions (`__Host-` cookie, only its SHA-256 stored), `prompt=none` and `prompt=login`, `max_age`, `auth_time` and `sid` in ID tokens, RP-Initiated Logout with confirmation when the request does not prove the session, sessions ended with the account's tokens |
 | **Client authentication** | Public clients, `client_secret_basic`, `private_key_jwt` (RFC 7523, with the 7523bis audience rule) |
 | **Sender-constrained tokens** | DPoP (RFC 9449) for access and public clients' refresh tokens |
 | **Delegation** | Token exchange (RFC 8693) with the `act` chain, through the model |
 | **Multi-tenancy** | Organizations, account levels, per-application role ranks, applications enabled per organization |
 | **Signing** | EdDSA (Ed25519) or ES256, RFC 7638 key ids, rotation across algorithms |
 | **Secrets at rest** | Built-in vault: XChaCha20-Poly1305 envelope, Argon2id passphrase slots, keys bound to their purpose |
-| **Administration** | Web console (Vue), command line client, JSON API, all decided by the model |
+| **Administration** | Web console (Vue), command line client, JSON API, all decided by the model, applications included: registration, settings, secret rotation, retirement |
 | **Sign-in page** | Twelve languages including Arabic (right to left), dark mode, WCAG 2.2 AA contrast, server-rendered, works without JavaScript |
 | **Storage** | SQLite journal (WAL, `synchronous=FULL`), state rebuilt by replay, nothing secret stored |
 
@@ -100,7 +101,7 @@ $B gen-key signing.key --vault vault.json < passphrase.txt
 ## Architecture
 
 ```
-proofs/            Lean 4 model and its 24 theorems, plus the differential test driver
+proofs/            Lean 4 model and its 29 theorems, plus the differential test driver
 crates/authz       the model in Rust, line by line, compared with Lean on random cases
 crates/oidc-core   authorization codes, PKCE, redirect URI rules
 crates/tokens      signed tokens, keys, client assertions and DPoP proofs
@@ -134,7 +135,9 @@ For every role policy:
 | `default_deny` | No administrative action without the permission it requires |
 | `invite_no_escalation` | Nobody invites above their own level |
 | `role_confined`, `admin_confined` | An organization account acts only inside its organization, never on a more powerful account, never grants a rank above its own |
-| `confinement` | Over any sequence of requests by accounts of one organization, nothing outside that organization changes: no outside account, role or token appears, moves or disappears |
+| `confinement` | Over any sequence of requests by accounts of one organization, nothing outside that organization changes: no outside account, role or token appears, moves or disappears, and the application registry stays as it was |
+| `apps_central`, `retire_complete` | Only operator accounts register, change or retire applications; a retired application leaves no enablement, role or token behind |
+| `login_registered`, `enable_registered` | Nobody signs in to, and no organization enables, an application that is not registered |
 | `delete_complete`, `revoke_complete` | A deleted account leaves no account, role or token behind |
 | `login_sound`, `claims_sound`, `claims_gated` | A token belongs to the account that signed in and carries only ranks it holds on the requested application, none if the organization has not enabled it |
 
@@ -214,6 +217,19 @@ clients that passed it on in `act`, expires no later than the token presented, c
 without a refresh token, and is refused for a revoked token or for a DPoP-bound one
 without a proof of its key.
 
+A successful sign-in opens a browser session: a random cookie named
+`__Host-akwaba-session` (`Secure`, `HttpOnly`, `SameSite=Lax`, whole site, no domain),
+of which only the SHA-256 is stored. While it lives (`session_ttl`, 8 hours by default,
+never extended) `/authorize` signs the person in to any application the model allows
+without the form; `prompt=login` and `max_age` ask again, `prompt=none` never shows a
+page and answers `login_required` instead. A new sign-in replaces the previous session,
+so a cookie planted before it is worth nothing. ID tokens carry `auth_time` and `sid`.
+Revoking an account's tokens, deleting it, signing out or changing the password ends its
+sessions too. `/logout` implements RP-Initiated Logout 1.0: with a valid `id_token_hint`
+(expired or not) for the person signed in, the session ends at once; otherwise the person
+confirms on a page, so a third-party site cannot sign anyone out. The person is sent
+back only to an address listed in the client's `post_logout_redirect_uris`.
+
 State is a journal of events applied by a single function, live and on replay, so
 the state rebuilt after a restart is the state before it; for the authorization model
 the journal is a trace of `(actor, action)` steps, the object the confinement theorem
@@ -232,6 +248,16 @@ applied only if `authorize` accepts it for that account, and stored before the a
 An organization administrator sees and changes only its organization and cannot grant
 above its own rank, as the theorems state. Actions are JSON only, which a cross-site
 form cannot send.
+
+Applications live in the journal too. Those of the configuration are stored on first
+start; afterwards `POST /admin/apps` registers one (`public`, `secret` or `keys`; for
+`secret` the server generates the secret, shows it once and stores only its SHA-256),
+`PUT /admin/apps/{client_id}` changes its settings or rotates its secret, and
+`DELETE /admin/apps/{client_id}` retires it with its enablements, roles, tokens and
+refresh tokens. Each is a step of the model (`RegisterApp`, `UpdateApp`, `RetireApp`),
+open to operator accounts holding `manage_apps` only. Redirect addresses must be
+`https`, `http` on a loopback address, or a native application's private-use scheme,
+without fragment or user information. The console's own application cannot be retired.
 
 Credentials live in the same journal. The accounts of the configuration are stored
 on first start; afterwards `POST /admin/credentials` creates or resets an account's

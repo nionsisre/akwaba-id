@@ -56,6 +56,9 @@ struct FileConfig {
     id_ttl: u64,
     #[serde(default = "d_refresh")]
     refresh_ttl: u64,
+    /// Lifetime of a browser session (single sign-on), in seconds; 8 hours by default.
+    #[serde(default = "d_session")]
+    session_ttl: u64,
     clients: Vec<FileClient>,
     accounts: Vec<FileAccount>,
     #[serde(default)]
@@ -85,10 +88,16 @@ struct FileAdmin {
     manage_users: u64,
     manage_org_apps: u64,
     manage_app_roles: u64,
+    /// Registering and retiring applications; level 0 (the top operator) by default.
+    #[serde(default)]
+    manage_apps: u64,
 }
 
 fn d_access() -> u64 {
     300
+}
+fn d_session() -> u64 {
+    8 * 3600
 }
 fn d_refresh() -> u64 {
     30 * 24 * 3600
@@ -109,6 +118,9 @@ struct FileClient {
     /// Clients this one may exchange its users' access tokens for (RFC 8693).
     #[serde(default)]
     exchange_to: Vec<String>,
+    /// Where people may be sent back after logout.
+    #[serde(default)]
+    post_logout_redirect_uris: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -278,6 +290,7 @@ fn load(path: &str) -> Result<(App, String), String> {
             secret_sha256,
             keys,
             exchange_to: c.exchange_to,
+            post_logout_redirect_uris: c.post_logout_redirect_uris,
         });
     }
     for c in &clients {
@@ -311,6 +324,7 @@ fn load(path: &str) -> Result<(App, String), String> {
         org_apps: f.org_apps,
         app_roles: f.app_roles,
         tokens: Vec::new(),
+        apps: Vec::new(),
     };
     let admin = match f.admin {
         Some(a) => {
@@ -324,6 +338,7 @@ fn load(path: &str) -> Result<(App, String), String> {
                 manage_users: a.manage_users,
                 manage_org_apps: a.manage_org_apps,
                 manage_app_roles: a.manage_app_roles,
+                manage_apps: a.manage_apps,
             };
             Some(AdminConfig {
                 client_id: a.client_id,
@@ -340,6 +355,7 @@ fn load(path: &str) -> Result<(App, String), String> {
         access_ttl: f.access_ttl,
         id_ttl: f.id_ttl,
         refresh_ttl: f.refresh_ttl,
+        session_ttl: f.session_ttl,
     };
     let app = match &f.database {
         Some(db) => App::open(cfg, keys, model, server::system_clock(), db)?,

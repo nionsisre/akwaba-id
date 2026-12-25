@@ -107,9 +107,9 @@ fn config() -> Config {
     Config {
         issuer: ISS.into(),
         clients: vec![
-            Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None, keys: vec![], exchange_to: vec![] },
-            Client { client_id: "backend".into(), num: 2, redirect_uris: vec![RU.into()], secret_sha256: Some(digest), keys: vec![], exchange_to: vec![] },
-            Client { client_id: "console".into(), num: 3, redirect_uris: vec![RU.into()], secret_sha256: None, keys: vec![], exchange_to: vec![] },
+            Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None, keys: vec![], exchange_to: vec![], post_logout_redirect_uris: vec![] },
+            Client { client_id: "backend".into(), num: 2, redirect_uris: vec![RU.into()], secret_sha256: Some(digest), keys: vec![], exchange_to: vec![], post_logout_redirect_uris: vec![] },
+            Client { client_id: "console".into(), num: 3, redirect_uris: vec![RU.into()], secret_sha256: None, keys: vec![], exchange_to: vec![], post_logout_redirect_uris: vec![] },
         ],
         accounts: vec![
             Account { login: "operator".into(), password_hash: pw.clone(), user: user(1, Scope::Central, 1), email: None },
@@ -120,9 +120,10 @@ fn config() -> Config {
         access_ttl: 300,
         id_ttl: 300,
         refresh_ttl: 86400,
+        session_ttl: 28800,
         admin: Some(AdminConfig {
             client_id: "console".into(),
-            policy: LevelPolicy { manage_users: 10, manage_org_apps: 10, manage_app_roles: 10 },
+            policy: LevelPolicy { manage_users: 10, manage_org_apps: 10, manage_app_roles: 10, manage_apps: 10 },
         }),
     }
 }
@@ -133,6 +134,7 @@ fn model(cfg: &Config) -> authz::State {
         org_apps: vec![(7, 1), (7, 2), (7, 3), (8, 1)],
         app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3), (5, 1, 5), (5, 3, 1), (1, 3, 1)],
         tokens: vec![],
+        apps: vec![],
     }
 }
 

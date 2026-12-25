@@ -29,6 +29,7 @@ pub enum Perm {
     ManageUsers,
     ManageOrgApps,
     ManageAppRoles,
+    ManageApps,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,9 @@ pub struct State {
     /// `(u, c, r)`: account `u` holds rank `r` on application `c`.
     pub app_roles: Vec<(UserId, ClientId, u64)>,
     pub tokens: Vec<Token>,
+    /// Registered applications.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub apps: Vec<ClientId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +99,16 @@ pub enum Action {
         client: ClientId,
         token_id: u64,
     },
+    RegisterApp {
+        client: ClientId,
+    },
+    RetireApp {
+        client: ClientId,
+    },
+    /// Change a registered application's settings, which live outside the model.
+    UpdateApp {
+        client: ClientId,
+    },
 }
 
 /// Which account levels hold which permission. Every proved property holds for every policy.
@@ -116,6 +130,9 @@ pub fn required(act: &Action) -> Option<Perm> {
         Action::EnableApp { .. } | Action::DisableApp { .. } => Some(Perm::ManageOrgApps),
         Action::GrantRole { .. } | Action::RevokeRole { .. } => Some(Perm::ManageAppRoles),
         Action::Login { .. } => None,
+        Action::RegisterApp { .. } | Action::RetireApp { .. } | Action::UpdateApp { .. } => {
+            Some(Perm::ManageApps)
+        }
     }
 }
 
@@ -129,6 +146,10 @@ fn covers(a: &User, sc: Scope) -> bool {
         Scope::Central => true,
         Scope::Org(o) => sc == Scope::Org(o),
     }
+}
+
+fn registered(s: &State, c: ClientId) -> bool {
+    s.apps.contains(&c)
 }
 
 fn enabled(s: &State, o: OrgId, c: ClientId) -> bool {
@@ -184,7 +205,12 @@ pub fn authorize(p: &impl Policy, s: &State, a: &User, act: &Action) -> bool {
                 && a.level <= level
                 && s.users.iter().all(|v| v.id != id)
         }
-        Action::EnableApp { org, .. } | Action::DisableApp { org, .. } => {
+        Action::EnableApp { org, client } => {
+            p.allows(a.level, Perm::ManageOrgApps)
+                && covers(a, Scope::Org(org))
+                && registered(s, client)
+        }
+        Action::DisableApp { org, .. } => {
             p.allows(a.level, Perm::ManageOrgApps) && covers(a, Scope::Org(org))
         }
         Action::GrantRole {
@@ -224,6 +250,13 @@ pub fn authorize(p: &impl Policy, s: &State, a: &User, act: &Action) -> bool {
                 && s.users.iter().all(|v| v.id != a.id || v == a)
                 && client_ok(s, a, client)
                 && s.tokens.iter().all(|k| k.id != token_id)
+                && registered(s, client)
+        }
+        Action::RegisterApp { client } => {
+            p.allows(a.level, Perm::ManageApps) && is_central(a) && !registered(s, client)
+        }
+        Action::RetireApp { client } | Action::UpdateApp { client } => {
+            p.allows(a.level, Perm::ManageApps) && is_central(a) && registered(s, client)
         }
     }
 }
@@ -260,6 +293,14 @@ pub fn step(s: &State, a: &User, act: &Action) -> State {
                 ranks: claims(s, a, client),
             },
         ),
+        Action::RegisterApp { client } => n.apps.insert(0, client),
+        Action::RetireApp { client } => {
+            n.apps.retain(|x| *x != client);
+            n.org_apps.retain(|p| p.1 != client);
+            n.app_roles.retain(|x| x.1 != client);
+            n.tokens.retain(|k| k.client != client);
+        }
+        Action::UpdateApp { .. } => {}
     }
     n
 }
@@ -285,7 +326,7 @@ mod tests {
     fn policy(lvl: u64, p: Perm) -> bool {
         match p {
             Perm::ManageUsers | Perm::ManageAppRoles => lvl <= 10,
-            Perm::ManageOrgApps => lvl <= 1,
+            Perm::ManageOrgApps | Perm::ManageApps => lvl <= 1,
         }
     }
 
@@ -316,7 +357,49 @@ mod tests {
             org_apps: vec![(7, 100), (8, 100)],
             app_roles: vec![(2, 100, 3), (4, 100, 1), (3, 100, 2)],
             tokens: vec![],
+            apps: vec![100, 101],
         }
+    }
+
+    #[test]
+    fn application_registry() {
+        // An organization administrator registers or retires an application: refused.
+        assert!(!ok(&ORG_ADMIN, RegisterApp { client: 102 }));
+        assert!(!ok(&ORG_ADMIN, RetireApp { client: 100 }));
+        assert!(!ok(&ORG_ADMIN, UpdateApp { client: 100 }));
+        assert!(ok(&OPERATOR, UpdateApp { client: 100 }));
+        assert!(!ok(&OPERATOR, UpdateApp { client: 102 }));
+        // Enabling an unregistered application, registering twice: refused.
+        assert!(!ok(
+            &OPERATOR,
+            EnableApp {
+                org: 7,
+                client: 102
+            }
+        ));
+        assert!(!ok(&OPERATOR, RegisterApp { client: 100 }));
+        assert!(ok(&OPERATOR, RegisterApp { client: 102 }));
+        // Retiring after a sign-in leaves nothing of the application.
+        let s1 = step(
+            &s0(),
+            &EMPLOYEE,
+            &Login {
+                client: 100,
+                token_id: 1,
+            },
+        );
+        let s2 = step(&s1, &OPERATOR, &RetireApp { client: 100 });
+        assert!(s2.tokens.is_empty() && s2.org_apps.is_empty() && s2.app_roles.is_empty());
+        assert_eq!(s2.apps, vec![101]);
+        assert!(!authorize(
+            &policy,
+            &s2,
+            &EMPLOYEE,
+            &Login {
+                client: 100,
+                token_id: 2
+            }
+        ));
     }
 
     fn ok(a: &User, act: Action) -> bool {

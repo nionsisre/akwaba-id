@@ -155,6 +155,43 @@ autocomplete=\"current-password\" required{invalid}{focus_pw}></div>\
     page(lang, t.title, &main, &footer)
 }
 
+/// Logout confirmation, shown when the request does not prove which session it ends
+/// (no valid `id_token_hint`): a cross-site page cannot sign someone out unasked.
+pub fn signout_confirm(lang: Lang, hidden: &[(&str, &str)]) -> String {
+    let t = lang.txt();
+    let fields: String = hidden
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                html_escape(k),
+                html_escape(v)
+            )
+        })
+        .collect();
+    let main = format!(
+        "<h1>{title}</h1><p class=\"sub\">{q}</p><form method=\"post\" action=\"logout\">{fields}\
+<input type=\"hidden\" name=\"confirm\" value=\"1\"><input type=\"hidden\" name=\"lang\" value=\"{code}\">\
+<button class=\"primary\" type=\"submit\" autofocus>{button}</button></form>",
+        title = html_escape(t.signout_title),
+        q = html_escape(t.signout_question),
+        code = lang.code(),
+        button = html_escape(t.signout_button),
+    );
+    page(lang, t.signout_title, &main, "")
+}
+
+/// After logout, when the application gave no address to return to.
+pub fn signed_out(lang: Lang) -> String {
+    let t = lang.txt();
+    let main = format!(
+        "<h1>{}</h1><p class=\"sub\">{}</p>",
+        html_escape(t.signed_out_title),
+        html_escape(t.signed_out_text)
+    );
+    page(lang, t.signed_out_title, &main, "")
+}
+
 /// An error page: the request cannot go on, the person is told what to do.
 pub fn error(lang: Lang, m: Msg) -> String {
     let t = lang.txt();

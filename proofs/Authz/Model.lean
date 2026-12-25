@@ -12,6 +12,8 @@ Conventions
 * Application role ranks: a larger rank is more powerful.
 * Which levels hold which permission is a parameter (`Policy`): every theorem
   holds for every policy.
+* Applications are registered by the operator (`apps`); an organization enables
+  registered ones, and accounts sign in only to registered ones.
 -/
 namespace Authz
 
@@ -28,6 +30,7 @@ inductive Perm where
   | manageUsers
   | manageOrgApps
   | manageAppRoles
+  | manageApps
   deriving DecidableEq, Repr
 
 structure User where
@@ -54,6 +57,8 @@ structure State where
   appRoles : List (UserId × ClientId × Nat)
   /-- Live access tokens. -/
   tokens   : List Token := []
+  /-- Registered applications. -/
+  apps     : List ClientId := []
 
 inductive Action where
   | invite     (id : UserId) (scope : Scope) (level : Nat)
@@ -67,6 +72,13 @@ inductive Action where
   | revokeTokens (target : UserId)
   /-- The acting account signs in to application `c` and receives token `tid`. -/
   | login (c : ClientId) (tid : Nat)
+  /-- Register an application. -/
+  | registerApp (c : ClientId)
+  /-- Retire an application: its enablements, roles and tokens go with it. -/
+  | retireApp (c : ClientId)
+  /-- Change a registered application's settings (addresses, credentials), which live
+  outside the model: the model only decides who may. -/
+  | updateApp (c : ClientId)
 
 /-- The administrative permission an action requires (`none`: signing in, which needs
 no administrative permission but has its own conditions). -/
@@ -79,6 +91,9 @@ def required : Action → Option Perm
   | .deleteUser ..   => some .manageUsers
   | .revokeTokens .. => some .manageUsers
   | .login ..        => none
+  | .registerApp ..  => some .manageApps
+  | .retireApp ..    => some .manageApps
+  | .updateApp ..    => some .manageApps
 
 def isCentral (a : User) : Bool :=
   match a.scope with
@@ -93,6 +108,9 @@ def covers (a : User) (sc : Scope) : Bool :=
 
 def enabled (s : State) (o : OrgId) (c : ClientId) : Bool :=
   decide ((o, c) ∈ s.orgApps)
+
+def registered (s : State) (c : ClientId) : Bool :=
+  decide (c ∈ s.apps)
 
 /-- An account may hold roles on `c` only if its organization has enabled `c`. -/
 def clientOk (s : State) (v : User) (c : ClientId) : Bool :=
@@ -119,8 +137,8 @@ def authorize (P : Policy) (s : State) (a : User) : Action → Bool
   | .invite id sc lvl =>
       P a.level .manageUsers && covers a sc && decide (a.level ≤ lvl)
         && s.users.all (fun v => v.id != id)
-  | .enableApp o _ =>
-      P a.level .manageOrgApps && covers a (.org o)
+  | .enableApp o c =>
+      P a.level .manageOrgApps && covers a (.org o) && registered s c
   | .disableApp o _ =>
       P a.level .manageOrgApps && covers a (.org o)
   | .grantRole t c r =>
@@ -137,7 +155,13 @@ def authorize (P : Policy) (s : State) (a : User) : Action → Bool
       P a.level .manageUsers && s.users.any (fun v => v.id == t) && managesAll s a t
   | .login c tid =>
       decide (a ∈ s.users) && s.users.all (fun v => v.id != a.id || decide (v = a))
-        && clientOk s a c && s.tokens.all (fun k => k.id != tid)
+        && clientOk s a c && s.tokens.all (fun k => k.id != tid) && registered s c
+  | .registerApp c =>
+      P a.level .manageApps && isCentral a && !registered s c
+  | .retireApp c =>
+      P a.level .manageApps && isCentral a && registered s c
+  | .updateApp c =>
+      P a.level .manageApps && isCentral a && registered s c
 
 def step (s : State) (a : User) : Action → State
   | .invite id sc lvl => { s with users := ⟨id, sc, lvl⟩ :: s.users }
@@ -150,6 +174,12 @@ def step (s : State) (a : User) : Action → State
                                   tokens   := s.tokens.filter (fun k => k.user != t) }
   | .revokeTokens t   => { s with tokens := s.tokens.filter (fun k => k.user != t) }
   | .login c tid      => { s with tokens := ⟨tid, a.id, c, claims s a c⟩ :: s.tokens }
+  | .registerApp c    => { s with apps := c :: s.apps }
+  | .retireApp c      => { s with apps     := s.apps.filter (fun x => x != c),
+                                  orgApps  := s.orgApps.filter (fun p => p.2 != c),
+                                  appRoles := s.appRoles.filter (fun x => x.2.1 != c),
+                                  tokens   := s.tokens.filter (fun k => k.client != c) }
+  | .updateApp _      => s
 
 /-- Run a trace of requests; stop at the first refusal. -/
 def run (P : Policy) : State → List (User × Action) → Option State

@@ -44,6 +44,13 @@ pub struct Txt {
     pub expired: &'static str,
     pub too_many: &'static str,
     pub secured_by: &'static str,
+    /// Logout confirmation: title, question, button.
+    pub signout_title: &'static str,
+    pub signout_question: &'static str,
+    pub signout_button: &'static str,
+    /// After logout.
+    pub signed_out_title: &'static str,
+    pub signed_out_text: &'static str,
 }
 
 /// An error shown on a page.
@@ -211,6 +218,11 @@ static EN: Txt = Txt {
     expired: "This sign-in page has expired. Go back to the application and try again.",
     too_many: "Too many attempts. Go back to the application and try again.",
     secured_by: "Secured by Akwaba ID",
+    signout_title: "Sign out",
+    signout_question: "Sign out of Akwaba ID on this device?",
+    signout_button: "Sign out",
+    signed_out_title: "Signed out",
+    signed_out_text: "You are signed out. You can close this page.",
 };
 
 // French typography: a no-break space before the colon.
@@ -232,6 +244,11 @@ static FR: Txt = Txt {
     expired: "Cette page de connexion a expiré. Revenez à l'application et réessayez.",
     too_many: "Trop de tentatives. Revenez à l'application et réessayez.",
     secured_by: "Connexion sécurisée par Akwaba ID",
+    signout_title: "Se déconnecter",
+    signout_question: "Se déconnecter d'Akwaba ID sur cet appareil\u{a0}?",
+    signout_button: "Se déconnecter",
+    signed_out_title: "Déconnecté",
+    signed_out_text: "Vous êtes déconnecté. Vous pouvez fermer cette page.",
 };
 
 static ES: Txt = Txt {
@@ -252,6 +269,11 @@ static ES: Txt = Txt {
     expired: "Esta página de inicio de sesión ha caducado. Vuelve a la aplicación e inténtalo de nuevo.",
     too_many: "Demasiados intentos. Vuelve a la aplicación e inténtalo de nuevo.",
     secured_by: "Protegido por Akwaba ID",
+    signout_title: "Cerrar sesión",
+    signout_question: "¿Cerrar la sesión de Akwaba ID en este dispositivo?",
+    signout_button: "Cerrar sesión",
+    signed_out_title: "Sesión cerrada",
+    signed_out_text: "Has cerrado la sesión. Puedes cerrar esta página.",
 };
 
 static PT: Txt = Txt {
@@ -272,6 +294,11 @@ static PT: Txt = Txt {
     expired: "Esta página de login expirou. Volte ao aplicativo e tente novamente.",
     too_many: "Muitas tentativas. Volte ao aplicativo e tente novamente.",
     secured_by: "Protegido por Akwaba ID",
+    signout_title: "Sair",
+    signout_question: "Sair do Akwaba ID neste dispositivo?",
+    signout_button: "Sair",
+    signed_out_title: "Você saiu",
+    signed_out_text: "Você saiu da sua conta. Pode fechar esta página.",
 };
 
 static DE: Txt = Txt {
@@ -292,6 +319,11 @@ static DE: Txt = Txt {
     expired: "Diese Anmeldeseite ist abgelaufen. Kehren Sie zur Anwendung zurück und versuchen Sie es erneut.",
     too_many: "Zu viele Versuche. Kehren Sie zur Anwendung zurück und versuchen Sie es erneut.",
     secured_by: "Geschützt durch Akwaba ID",
+    signout_title: "Abmelden",
+    signout_question: "Bei Akwaba ID auf diesem Gerät abmelden?",
+    signout_button: "Abmelden",
+    signed_out_title: "Abgemeldet",
+    signed_out_text: "Sie sind abgemeldet. Sie können diese Seite schließen.",
 };
 
 static AR: Txt = Txt {
@@ -312,6 +344,11 @@ static AR: Txt = Txt {
     expired: "انتهت صلاحية صفحة تسجيل الدخول هذه. ارجع إلى التطبيق وحاول مرة أخرى.",
     too_many: "محاولات كثيرة جدًا. ارجع إلى التطبيق وحاول مرة أخرى.",
     secured_by: "محمي بواسطة Akwaba ID",
+    signout_title: "تسجيل الخروج",
+    signout_question: "هل تريد تسجيل الخروج من Akwaba ID على هذا الجهاز؟",
+    signout_button: "تسجيل الخروج",
+    signed_out_title: "تم تسجيل الخروج",
+    signed_out_text: "لقد سجّلت الخروج. يمكنك إغلاق هذه الصفحة.",
 };
 
 static ZH: Txt = Txt {
@@ -332,6 +369,11 @@ static ZH: Txt = Txt {
     expired: "此登录页面已过期。请返回应用后重试。",
     too_many: "尝试次数过多。请返回应用后重试。",
     secured_by: "由 Akwaba ID 提供安全保护",
+    signout_title: "退出登录",
+    signout_question: "要在此设备上退出 Akwaba ID 吗？",
+    signout_button: "退出登录",
+    signed_out_title: "已退出登录",
+    signed_out_text: "您已退出登录，可以关闭此页面。",
 };
 
 static HI: Txt = Txt {
@@ -352,6 +394,11 @@ static HI: Txt = Txt {
     expired: "यह साइन-इन पेज समाप्त हो गया है। ऐप्लिकेशन पर वापस जाएँ और फिर से प्रयास करें।",
     too_many: "बहुत अधिक प्रयास। ऐप्लिकेशन पर वापस जाएँ और फिर से प्रयास करें।",
     secured_by: "Akwaba ID द्वारा सुरक्षित",
+    signout_title: "साइन आउट करें",
+    signout_question: "क्या इस डिवाइस पर Akwaba ID से साइन आउट करना है?",
+    signout_button: "साइन आउट करें",
+    signed_out_title: "साइन आउट हो गया",
+    signed_out_text: "आप साइन आउट हो गए हैं। आप यह पेज बंद कर सकते हैं।",
 };
 
 static BN: Txt = Txt {
@@ -372,6 +419,11 @@ static BN: Txt = Txt {
     expired: "এই সাইন-ইন পৃষ্ঠার মেয়াদ শেষ হয়ে গেছে। অ্যাপ্লিকেশনে ফিরে গিয়ে আবার চেষ্টা করুন।",
     too_many: "অনেক বেশি চেষ্টা করা হয়েছে। অ্যাপ্লিকেশনে ফিরে গিয়ে আবার চেষ্টা করুন।",
     secured_by: "Akwaba ID দ্বারা সুরক্ষিত",
+    signout_title: "সাইন আউট করুন",
+    signout_question: "এই ডিভাইসে Akwaba ID থেকে সাইন আউট করবেন?",
+    signout_button: "সাইন আউট করুন",
+    signed_out_title: "সাইন আউট হয়েছে",
+    signed_out_text: "আপনি সাইন আউট হয়েছেন। আপনি এই পাতাটি বন্ধ করতে পারেন।",
 };
 
 static RU: Txt = Txt {
@@ -392,6 +444,11 @@ static RU: Txt = Txt {
     expired: "Срок действия этой страницы входа истёк. Вернитесь в приложение и повторите попытку.",
     too_many: "Слишком много попыток. Вернитесь в приложение и повторите попытку.",
     secured_by: "Защищено Akwaba ID",
+    signout_title: "Выйти",
+    signout_question: "Выйти из Akwaba ID на этом устройстве?",
+    signout_button: "Выйти",
+    signed_out_title: "Вы вышли",
+    signed_out_text: "Вы вышли из системы. Эту страницу можно закрыть.",
 };
 
 static JA: Txt = Txt {
@@ -412,6 +469,11 @@ static JA: Txt = Txt {
     expired: "このサインインページの有効期限が切れました。アプリケーションに戻って、もう一度お試しください。",
     too_many: "試行回数が多すぎます。アプリケーションに戻って、もう一度お試しください。",
     secured_by: "Akwaba ID で保護されています",
+    signout_title: "サインアウト",
+    signout_question: "このデバイスで Akwaba ID からサインアウトしますか？",
+    signout_button: "サインアウト",
+    signed_out_title: "サインアウトしました",
+    signed_out_text: "サインアウトしました。このページは閉じてかまいません。",
 };
 
 static SW: Txt = Txt {
@@ -432,6 +494,11 @@ static SW: Txt = Txt {
     expired: "Ukurasa huu wa kuingia umepitwa na wakati. Rudi kwenye programu kisha ujaribu tena.",
     too_many: "Majaribio mengi mno. Rudi kwenye programu kisha ujaribu tena.",
     secured_by: "Inalindwa na Akwaba ID",
+    signout_title: "Toka",
+    signout_question: "Toka kwenye Akwaba ID kwenye kifaa hiki?",
+    signout_button: "Toka",
+    signed_out_title: "Umetoka",
+    signed_out_text: "Umetoka. Unaweza kufunga ukurasa huu.",
 };
 
 #[cfg(test)]
@@ -481,6 +548,11 @@ mod tests {
                 t.expired,
                 t.too_many,
                 t.secured_by,
+                t.signout_title,
+                t.signout_question,
+                t.signout_button,
+                t.signed_out_title,
+                t.signed_out_text,
             ] {
                 assert!(!s.trim().is_empty(), "{l:?}");
                 assert!(!s.contains(['<', '>', '&', '"']), "{l:?}: {s}");

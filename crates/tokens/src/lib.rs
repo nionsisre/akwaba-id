@@ -308,6 +308,28 @@ impl KeySet {
         self.verify_for(token, issuer, &[audience])
     }
 
+    /// Signature and issuer only, expired or not: an `id_token_hint` names a past sign-in.
+    pub fn verify_hint<C: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        issuer: &str,
+    ) -> Result<C, String> {
+        let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
+        let kid = header.kid.ok_or("missing kid")?;
+        let key = self.all().find(|k| k.kid == kid).ok_or("unknown kid")?;
+        if header.alg != key.alg.jwt() {
+            return Err("unexpected algorithm".into());
+        }
+        let mut v = Validation::new(key.alg.jwt());
+        v.set_issuer(&[issuer]);
+        v.validate_exp = false;
+        v.validate_aud = false;
+        v.set_required_spec_claims(&["iss", "aud", "sub"]);
+        jsonwebtoken::decode::<C>(token, &key.decoding()?, &v)
+            .map(|d| d.claims)
+            .map_err(|e| e.to_string())
+    }
+
     /// As `verify`, accepting any of the given audiences (a resource shared by several clients).
     pub fn verify_for<C: for<'de> Deserialize<'de>>(
         &self,
@@ -402,6 +424,18 @@ impl ClientKey {
     /// RFC 7638 thumbprint, whatever `kid` the JWK itself carried.
     pub fn kid(&self) -> &str {
         &self.kid
+    }
+
+    /// The public JWK, in canonical form (`from_jwk` of it gives the same key).
+    pub fn jwk(&self) -> Value {
+        match &self.public {
+            Public::Okp { x } => {
+                json!({"kty": "OKP", "crv": "Ed25519", "x": x, "kid": self.kid, "use": "sig", "alg": "EdDSA"})
+            }
+            Public::Ec { x, y } => {
+                json!({"kty": "EC", "crv": "P-256", "x": x, "y": y, "kid": self.kid, "use": "sig", "alg": "ES256"})
+            }
+        }
     }
 
     fn decoding(&self) -> Result<DecodingKey, String> {
@@ -591,6 +625,12 @@ pub struct IdClaims {
     pub iat: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+    /// When the person authenticated (OpenID Connect Core 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_time: Option<u64>,
+    /// Session identifier (OpenID Connect Front-Channel and Back-Channel Logout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 /// Claims of an access token: the application ranks come from the authorization
@@ -637,6 +677,7 @@ pub fn discovery(issuer: &str, alg: Alg) -> Value {
         "userinfo_endpoint": format!("{i}/userinfo"),
         "jwks_uri": format!("{i}/jwks"),
         "revocation_endpoint": format!("{i}/revoke"),
+        "end_session_endpoint": format!("{i}/logout"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange"],
@@ -649,7 +690,7 @@ pub fn discovery(issuer: &str, alg: Alg) -> Value {
         "revocation_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256"],
         "dpop_signing_alg_values_supported": ["EdDSA", "ES256"],
         "scopes_supported": ["openid", "profile", "email"],
-        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "email"],
+        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "auth_time", "sid", "email"],
         "authorization_response_iss_parameter_supported": true
     })
 }
@@ -778,6 +819,8 @@ mod tests {
             exp: now() + 300,
             iat: now(),
             nonce: Some("n-0S6_WzA2Mj".into()),
+            auth_time: None,
+            sid: None,
         };
         let t = ks.sign(&c).unwrap();
         let back: IdClaims = ks.verify(&t, ISS, "app-100").unwrap();

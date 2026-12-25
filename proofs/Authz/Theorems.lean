@@ -15,6 +15,10 @@ import Authz.Model
 * `login_sound`, `claims_sound`, `claims_gated`: a token belongs to the account that
   signed in and only carries ranks really held on the requested application, none if
   the organization has not enabled it.
+* `apps_central`, `retire_complete`, `login_registered`, `enable_registered`: only the
+  operator registers, changes or retires applications; a retired application leaves no
+  enablement, role or token behind; nobody signs in to, or enables, an application
+  that is not registered. `confinement` also keeps the registry unchanged.
 
 All statements hold for every role policy.
 -/
@@ -43,11 +47,14 @@ theorem default_deny (P : Policy) (s : State) (a : User) (act : Action) (p : Per
   cases act <;> simp only [required, Option.some.injEq, reduceCtorEq] at hp <;> subst hp <;>
     simp only [authorize, Bool.and_eq_true] at h
   · exact h.1.1.1
-  · exact h.1
+  · exact h.1.1
   · exact h.1
   · exact h.1.1.1.1
   · exact h.1.1.1
   · exact h.1.1.1
+  · exact h.1.1
+  · exact h.1.1
+  · exact h.1.1
   · exact h.1.1
 
 theorem invite_confined {P : Policy} {s : State} {a : User} {o : OrgId}
@@ -67,10 +74,9 @@ theorem app_confined {P : Policy} {s : State} {a : User} {o o' : OrgId} {c : Cli
     (h : a.scope = .org o)
     (hA : authorize P s a (.enableApp o' c) = true ∨ authorize P s a (.disableApp o' c) = true) :
     o' = o := by
-  rcases hA with hA | hA <;>
-  · simp only [authorize, Bool.and_eq_true] at hA
-    have := covers_org h hA.2
-    simpa using this
+  rcases hA with hA | hA <;> simp only [authorize, Bool.and_eq_true] at hA
+  · simpa using covers_org h hA.1.2
+  · simpa using covers_org h hA.2
 
 theorem managesAll_spec {s : State} {a : User} {o : OrgId} {t : UserId}
     (h : a.scope = .org o) (hm : managesAll s a t = true) :
@@ -132,13 +138,43 @@ theorem login_spec {P : Policy} {s : State} {a : User} {c : ClientId} {tid : Nat
     (hA : authorize P s a (.login c tid) = true) :
     a ∈ s.users ∧ (∀ v ∈ s.users, v.id = a.id → v = a) ∧ clientOk s a c = true := by
   simp only [authorize, Bool.and_eq_true] at hA
-  refine ⟨of_decide_eq_true hA.1.1.1, ?_, hA.1.2⟩
+  refine ⟨of_decide_eq_true hA.1.1.1.1, ?_, hA.1.1.2⟩
   intro v hv hvid
-  have hx := (List.all_eq_true.mp hA.1.1.2) v hv
+  have hx := (List.all_eq_true.mp hA.1.1.1.2) v hv
   rw [Bool.or_eq_true] at hx
   rcases hx with hx | hx
   · simp [hvid] at hx
   · exact of_decide_eq_true hx
+
+/-! ## Applications -/
+
+/-- Only operator accounts register or retire applications. -/
+theorem apps_central {P : Policy} {s : State} {a : User} {o : OrgId} {c : ClientId}
+    (h : a.scope = .org o) :
+    authorize P s a (.registerApp c) = false ∧ authorize P s a (.retireApp c) = false ∧
+      authorize P s a (.updateApp c) = false := by
+  simp [authorize, isCentral_org h]
+
+/-- Nobody signs in to an application that is not registered. -/
+theorem login_registered {P : Policy} {s : State} {a : User} {c : ClientId} {tid : Nat}
+    (hA : authorize P s a (.login c tid) = true) : c ∈ s.apps := by
+  simp only [authorize, Bool.and_eq_true] at hA
+  exact of_decide_eq_true hA.2
+
+/-- An organization enables only registered applications. -/
+theorem enable_registered {P : Policy} {s : State} {a : User} {o : OrgId} {c : ClientId}
+    (hA : authorize P s a (.enableApp o c) = true) : c ∈ s.apps := by
+  simp only [authorize, Bool.and_eq_true] at hA
+  exact of_decide_eq_true hA.2
+
+/-- A retired application leaves no registration, enablement, role or token behind. -/
+theorem retire_complete (s : State) (a : User) (c : ClientId) :
+    c ∉ (step s a (.retireApp c)).apps ∧
+    (∀ p ∈ (step s a (.retireApp c)).orgApps, p.2 ≠ c) ∧
+    (∀ x ∈ (step s a (.retireApp c)).appRoles, x.2.1 ≠ c) ∧
+    (∀ k ∈ (step s a (.retireApp c)).tokens, k.client ≠ c) := by
+  refine ⟨by simp [step], ?_, ?_, ?_⟩ <;>
+    simp only [step, List.mem_filter, bne_iff_ne, ne_eq] <;> exact fun _ h => h.2
 
 /-! ## Deletion and revocation are complete -/
 
@@ -223,6 +259,8 @@ theorem orgApps_step {P : Policy} {s : State} {a : User} {o : OrgId} {act : Acti
       · exact absurd rfl hne
       · exact hm
     · exact Or.inr
+  | registerApp c => simp [authorize, isCentral_org h] at hA
+  | retireApp c => simp [authorize, isCentral_org h] at hA
   | disableApp o'' c'' =>
     have : o'' = o := app_confined h (Or.inr hA)
     subst this
@@ -259,6 +297,8 @@ theorem roles_step {P : Policy} {s : State} {a : User} {o : OrgId} {act : Action
     simp only [decide_eq_true_eq] at hx
     simp only [bne_iff_ne, ne_eq]
     intro e; rw [e] at hx; exact ht hx
+  | registerApp c => simp [authorize, isCentral_org h] at hA
+  | retireApp c => simp [authorize, isCentral_org h] at hA
   | _ => simp [step]
 
 theorem tokens_step {P : Policy} {s : State} {a : User} {o : OrgId} {act : Action}
@@ -288,7 +328,17 @@ theorem tokens_step {P : Policy} {s : State} {a : User} {o : OrgId} {act : Actio
       have := (login_spec hA).2.1 u hu e.symm
       exact hne (this ▸ h)
     simp [step, ha]
+  | registerApp c => simp [authorize, isCentral_org h] at hA
+  | retireApp c => simp [authorize, isCentral_org h] at hA
   | _ => simp [step]
+
+theorem apps_step {P : Policy} {s : State} {a : User} {o : OrgId} {act : Action}
+    (h : a.scope = .org o) (hA : authorize P s a act = true) :
+    (step s a act).apps = s.apps := by
+  cases act with
+  | registerApp c => simp [authorize, isCentral_org h] at hA
+  | retireApp c => simp [authorize, isCentral_org h] at hA
+  | _ => rfl
 
 /-! ## Confinement over any sequence of requests -/
 
@@ -303,7 +353,8 @@ theorem confinement (P : Policy) (o : OrgId) :
           = s.appRoles.filter (fun x => decide (x.1 = u.id))) ∧
       (∀ u ∈ s.users, u.scope ≠ .org o →
         s'.tokens.filter (fun k => decide (k.user = u.id))
-          = s.tokens.filter (fun k => decide (k.user = u.id))) := by
+          = s.tokens.filter (fun k => decide (k.user = u.id))) ∧
+      s'.apps = s.apps := by
   intro tr
   induction tr with
   | nil =>
@@ -311,7 +362,7 @@ theorem confinement (P : Policy) (o : OrgId) :
     simp only [run, Option.some.injEq] at hr
     subst hr
     exact ⟨fun u hu _ => hu, fun u hu _ => hu, fun _ _ _ => Iff.rfl, fun _ _ _ => rfl,
-      fun _ _ _ => rfl⟩
+      fun _ _ _ => rfl, rfl⟩
   | cons p tr ih =>
     intro s s' hsc hr
     obtain ⟨a, act⟩ := p
@@ -320,8 +371,8 @@ theorem confinement (P : Policy) (o : OrgId) :
     split at hr
     · rename_i hA
       have hrest : ∀ q ∈ tr, q.1.scope = .org o := fun q hq => hsc q (List.mem_cons_of_mem _ hq)
-      obtain ⟨h1, h2, h3, h4, h5⟩ := ih (step s a act) s' hrest hr
-      refine ⟨?_, ?_, ?_, ?_, ?_⟩
+      obtain ⟨h1, h2, h3, h4, h5, h6⟩ := ih (step s a act) s' hrest hr
+      refine ⟨?_, ?_, ?_, ?_, ?_, h6.trans (apps_step ha hA)⟩
       · intro u hu hne
         exact users_new ha hA u (h1 u hu hne) hne
       · intro u hu hne

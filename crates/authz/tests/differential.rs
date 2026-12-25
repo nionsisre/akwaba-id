@@ -49,8 +49,13 @@ fn user(r: &mut Rng) -> User {
     }
 }
 
-fn gen_case(r: &mut Rng) -> ([u64; 3], State, User, Action) {
-    let thr = [r.pick(&LEVELS), r.pick(&LEVELS), r.pick(&LEVELS)];
+fn gen_case(r: &mut Rng) -> ([u64; 4], State, User, Action) {
+    let thr = [
+        r.pick(&LEVELS),
+        r.pick(&LEVELS),
+        r.pick(&LEVELS),
+        r.pick(&LEVELS),
+    ];
     let users: Vec<User> = (0..r.below(6)).map(|_| user(r)).collect();
     let org_apps = (0..r.below(5)).map(|_| (r.below(3), r.below(3))).collect();
     let app_roles = (0..r.below(7))
@@ -64,12 +69,19 @@ fn gen_case(r: &mut Rng) -> ([u64; 3], State, User, Action) {
             ranks: (0..r.below(3)).map(|_| r.below(5)).collect(),
         })
         .collect();
+    // Most cases have the three applications registered, so that the other conditions
+    // are exercised too.
+    let apps = if r.below(10) < 7 {
+        vec![0, 1, 2]
+    } else {
+        (0..r.below(3)).map(|_| r.below(3)).collect()
+    };
     let actor = if !users.is_empty() && r.below(10) < 7 {
         users[r.below(users.len() as u64) as usize]
     } else {
         user(r)
     };
-    let act = match r.below(8) {
+    let act = match r.below(11) {
         0 => Action::Invite {
             id: r.below(7),
             scope: scope(r),
@@ -95,10 +107,13 @@ fn gen_case(r: &mut Rng) -> ([u64; 3], State, User, Action) {
         },
         5 => Action::DeleteUser { target: r.below(6) },
         6 => Action::RevokeTokens { target: r.below(6) },
-        _ => Action::Login {
+        7 => Action::Login {
             client: r.below(3),
             token_id: r.below(5),
         },
+        8 => Action::RegisterApp { client: r.below(4) },
+        9 => Action::RetireApp { client: r.below(4) },
+        _ => Action::UpdateApp { client: r.below(4) },
     };
     (
         thr,
@@ -107,6 +122,7 @@ fn gen_case(r: &mut Rng) -> ([u64; 3], State, User, Action) {
             org_apps,
             app_roles,
             tokens,
+            apps,
         },
         actor,
         act,
@@ -138,6 +154,8 @@ fn ser_state(s: &State, o: &mut Vec<u64>) {
         o.extend([k.id, k.user, k.client, k.ranks.len() as u64]);
         o.extend(&k.ranks);
     }
+    o.push(s.apps.len() as u64);
+    o.extend(&s.apps);
 }
 
 fn ser_action(a: &Action, o: &mut Vec<u64>) {
@@ -162,6 +180,9 @@ fn ser_action(a: &Action, o: &mut Vec<u64>) {
         Action::DeleteUser { target } => o.extend([5, target]),
         Action::RevokeTokens { target } => o.extend([6, target]),
         Action::Login { client, token_id } => o.extend([7, client, token_id]),
+        Action::RegisterApp { client } => o.extend([8, client]),
+        Action::RetireApp { client } => o.extend([9, client]),
+        Action::UpdateApp { client } => o.extend([10, client]),
     }
 }
 
@@ -169,11 +190,12 @@ fn line(v: &[u64]) -> String {
     v.iter().map(u64::to_string).collect::<Vec<_>>().join(" ")
 }
 
-fn rust_answer(thr: [u64; 3], s: &State, a: &User, act: &Action) -> String {
+fn rust_answer(thr: [u64; 4], s: &State, a: &User, act: &Action) -> String {
     let policy = move |lvl: u64, p: Perm| match p {
         Perm::ManageUsers => lvl <= thr[0],
         Perm::ManageOrgApps => lvl <= thr[1],
         Perm::ManageAppRoles => lvl <= thr[2],
+        Perm::ManageApps => lvl <= thr[3],
     };
     let mut o = vec![u64::from(authorize(&policy, s, a, act))];
     ser_state(&step(s, a, act), &mut o);

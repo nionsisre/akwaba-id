@@ -43,7 +43,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use i18n::{Lang, Msg};
-use journal::{CodeMeta, Cred, Event, Issued, Mem, Pending, Refresh};
+use journal::{AppRec, CodeMeta, Cred, Event, Issued, Mem, Pending, Refresh, Session};
 use oidc_core::RedeemError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -54,7 +54,7 @@ use subtle::ConstantTimeEq;
 use tokens::{AccessClaims, IdClaims, KeySet};
 
 /// A registered application.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Client {
     pub client_id: String,
     /// Identifier of the application in the authorization model.
@@ -69,6 +69,8 @@ pub struct Client {
     /// Clients this one may exchange its users' access tokens for (RFC 8693), to call
     /// them on the user's behalf. Empty: no exchange.
     pub exchange_to: Vec<String>,
+    /// Where the person may be sent back after logout (RP-Initiated Logout), exact match.
+    pub post_logout_redirect_uris: Vec<String>,
 }
 
 /// A sign-in identity tied to an account of the authorization model. Accounts of the
@@ -83,6 +85,7 @@ pub struct Account {
     pub email: Option<String>,
 }
 
+#[derive(Default)]
 pub struct Config {
     pub issuer: String,
     pub clients: Vec<Client>,
@@ -90,6 +93,8 @@ pub struct Config {
     pub access_ttl: u64,
     pub id_ttl: u64,
     pub refresh_ttl: u64,
+    /// Lifetime of a browser session (single sign-on), from the sign-in, never extended.
+    pub session_ttl: u64,
     /// Administration API; `None` leaves `/admin` unrouted.
     pub admin: Option<AdminConfig>,
 }
@@ -112,6 +117,8 @@ pub struct LevelPolicy {
     pub manage_users: u64,
     pub manage_org_apps: u64,
     pub manage_app_roles: u64,
+    /// Registering and retiring applications (operator accounts only, whatever the level).
+    pub manage_apps: u64,
 }
 
 impl authz::Policy for LevelPolicy {
@@ -121,6 +128,7 @@ impl authz::Policy for LevelPolicy {
                 authz::Perm::ManageUsers => self.manage_users,
                 authz::Perm::ManageOrgApps => self.manage_org_apps,
                 authz::Perm::ManageAppRoles => self.manage_app_roles,
+                authz::Perm::ManageApps => self.manage_apps,
             }
     }
 }
@@ -316,6 +324,11 @@ impl App {
 
     #[doc(hidden)]
     /// Test hook: the two servers hold the same state.
+    /// The authorization model as it is now.
+    pub fn model(&self) -> authz::State {
+        self.lock().mem.model.clone()
+    }
+
     pub fn same_state(&self, other: &App) -> bool {
         let a = self.lock().mem.clone();
         a == other.lock().mem
@@ -341,8 +354,9 @@ impl App {
         self.0.cfg.issuer.trim_end_matches('/')
     }
 
-    fn client(&self, id: &str) -> Option<&Client> {
-        self.0.cfg.clients.iter().find(|c| c.client_id == id)
+    /// A registered application. Takes the lock: inside a transaction use `client_in`.
+    fn client(&self, id: &str) -> Option<Client> {
+        client_in(&self.lock().mem, id)
     }
 }
 
@@ -354,12 +368,125 @@ fn cred_of(a: &Account) -> Cred {
     }
 }
 
+/// A registered application of the stored state.
+fn client_in(m: &Mem, id: &str) -> Option<Client> {
+    m.apps.get(id).and_then(|r| client_of(id, r).ok())
+}
+
+/// The application `rec` describes, checked: a secret or keys, not both; keys public
+/// signature keys; redirect addresses acceptable.
+pub fn client_of(id: &str, rec: &AppRec) -> Result<Client, String> {
+    if rec.secret_sha256.is_some() && !rec.jwks.is_empty() {
+        return Err(format!("{id}: a client has a secret or keys, not both"));
+    }
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("a client identifier is 1 to 128 visible ASCII characters".into());
+    }
+    for u in rec
+        .redirect_uris
+        .iter()
+        .chain(&rec.post_logout_redirect_uris)
+    {
+        if !redirect_uri_acceptable(u) {
+            return Err(format!("{id}: unacceptable address {u}"));
+        }
+    }
+    let keys = rec
+        .jwks
+        .iter()
+        .map(tokens::ClientKey::from_jwk)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{id}: {e}"))?;
+    Ok(Client {
+        client_id: id.to_owned(),
+        num: rec.num,
+        redirect_uris: rec.redirect_uris.clone(),
+        secret_sha256: rec.secret_sha256,
+        keys,
+        exchange_to: rec.exchange_to.clone(),
+        post_logout_redirect_uris: rec.post_logout_redirect_uris.clone(),
+    })
+}
+
+/// The record of an application, as stored.
+pub fn rec_of(c: &Client) -> AppRec {
+    AppRec {
+        num: c.num,
+        redirect_uris: c.redirect_uris.clone(),
+        secret_sha256: c.secret_sha256,
+        jwks: c.keys.iter().map(tokens::ClientKey::jwk).collect(),
+        exchange_to: c.exchange_to.clone(),
+        post_logout_redirect_uris: c.post_logout_redirect_uris.clone(),
+    }
+}
+
+/// A redirect address may be registered (RFC 9700, RFC 8252): absolute, without
+/// fragment or user information, `https`, `http` on a loopback address only, or a
+/// private-use scheme of a native application (`com.example.app:/callback`).
+pub fn redirect_uri_acceptable(u: &str) -> bool {
+    if u.len() > 2000 || u.contains('#') || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = u.split_once(':') else {
+        return false;
+    };
+    let authority = |r: &str| -> Option<String> {
+        let r = r.strip_prefix("//")?;
+        let end = r.find(['/', '?']).unwrap_or(r.len());
+        Some(r[..end].to_owned())
+    };
+    match scheme {
+        "https" => authority(rest).is_some_and(|a| !a.is_empty() && !a.contains('@')),
+        "http" => authority(rest).is_some_and(|a| {
+            let host = a.rsplit_once(':').map_or(a.as_str(), |(h, p)| {
+                if p.bytes().all(|b| b.is_ascii_digit()) {
+                    h
+                } else {
+                    ""
+                }
+            });
+            matches!(host, "127.0.0.1" | "[::1]" | "localhost")
+        }),
+        s => {
+            // A private-use scheme: reverse domain name, at least one dot.
+            s.contains('.')
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b))
+                && s.as_bytes()[0].is_ascii_lowercase()
+                && !rest.is_empty()
+        }
+    }
+}
+
 fn seed_events(cfg: &Config, model: authz::State) -> Vec<Event> {
     let mut v = vec![Event::Seed(model)];
+    v.extend(configured_apps(cfg, &Mem::default()));
     v.extend(cfg.accounts.iter().map(|a| Event::AccountSet {
         login: a.login.clone(),
         cred: cred_of(a),
     }));
+    v
+}
+
+/// The applications of the configuration, stored on first start. Afterwards they are
+/// managed through the administration API and the stored state wins, like for accounts:
+/// a retired application does not come back with the next start.
+fn configured_apps(cfg: &Config, m: &Mem) -> Vec<Event> {
+    let new: Vec<&Client> = cfg
+        .clients
+        .iter()
+        .filter(|c| !m.apps.contains_key(&c.client_id))
+        .collect();
+    let mut v: Vec<Event> = new
+        .iter()
+        .map(|c| Event::AppSet {
+            client_id: c.client_id.clone(),
+            rec: rec_of(c),
+        })
+        .collect();
+    if !new.is_empty() {
+        v.push(Event::AppsConfigured(new.iter().map(|c| c.num).collect()));
+    }
     v
 }
 
@@ -461,6 +588,11 @@ pub fn router(app: App) -> Router {
             .route("/admin/state", get(admin_state))
             .route("/admin/actions", axum::routing::post(admin_action))
             .route("/admin/credentials", axum::routing::post(admin_credentials))
+            .route("/admin/apps", axum::routing::post(admin_app_register))
+            .route(
+                "/admin/apps/{client_id}",
+                axum::routing::put(admin_app_update).delete(admin_app_retire),
+            )
             .route(
                 "/console",
                 get(|| async { Redirect::permanent("console/") }),
@@ -486,6 +618,7 @@ pub fn router(app: App) -> Router {
         .route("/token", axum::routing::post(token))
         .route("/userinfo", get(userinfo).post(userinfo))
         .route("/revoke", axum::routing::post(revoke))
+        .route("/logout", get(logout_get).post(logout_post))
         .route(
             "/favicon.ico",
             get(|| async { asset("image/x-icon", ui::FAVICON_ICO) }),
@@ -643,11 +776,19 @@ async fn authorize_get(
     if p.contains_key("request") || p.contains_key("request_uri") {
         return redirect_error(&app, ru, state, "request_not_supported");
     }
-    if p.get("prompt")
-        .is_some_and(|v| v.split(' ').any(|x| x == "none"))
-    {
-        return redirect_error(&app, ru, state, "login_required");
+    let prompt: Vec<&str> = p
+        .get("prompt")
+        .map(|v| v.split(' ').filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let (none, force) = (prompt.contains(&"none"), prompt.contains(&"login"));
+    if none && prompt.len() > 1 {
+        return redirect_error(&app, ru, state, "invalid_request");
     }
+    let max_age = match p.get("max_age").map(|m| m.parse::<u64>()) {
+        None => None,
+        Some(Ok(m)) => Some(m),
+        Some(Err(_)) => return redirect_error(&app, ru, state, "invalid_request"),
+    };
     let challenge = match (
         p.get("code_challenge"),
         p.get("code_challenge_method").map(String::as_str),
@@ -661,18 +802,31 @@ async fn authorize_get(
     let now = app.now();
     let mut tx = app.tx();
     tx.apply(Event::Purge { now });
+    let pend = Pending {
+        client_id: client.client_id.clone(),
+        redirect_uri: ru.clone(),
+        state: p.get("state").cloned(),
+        nonce: p.get("nonce").cloned(),
+        challenge,
+        scope,
+        expires_at: now + PENDING_TTL,
+        attempts: 0,
+    };
+    // Single sign-on: a live session of an account the model still holds, recent
+    // enough for `max_age`, signs in without the form unless `prompt=login`.
+    let live = session_of(tx.mem(), &headers)
+        .filter(|(_, s)| max_age.is_none_or(|m| now.saturating_sub(s.auth_time) <= m))
+        .and_then(|(_, s)| model_user(tx.mem(), s.user_id).map(|u| (u, s)));
+    if let Some((user, s)) = live.filter(|_| !force) {
+        let r = code_response(&app, &mut tx, lang, &pend, user, &s, now);
+        return tx.finish(r);
+    }
+    if none {
+        return tx.finish(redirect_error(&app, ru, state, "login_required"));
+    }
     tx.apply(Event::PendingNew {
         key: key_of(&id),
-        p: Pending {
-            client_id: client.client_id.clone(),
-            redirect_uri: ru.clone(),
-            state: p.get("state").cloned(),
-            nonce: p.get("nonce").cloned(),
-            challenge,
-            scope,
-            expires_at: now + PENDING_TTL,
-            attempts: 0,
-        },
+        p: pend,
     });
     tx.finish(login_form(lang, &id, &client.client_id, None).into_response())
 }
@@ -722,6 +876,7 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
     let user = found
         .filter(|c| ok && tx.mem().accounts.get(login.as_str()) == Some(c))
         .and_then(|c| model_user(tx.mem(), c.user_id));
+    let previous = session_of(tx.mem(), &headers).map(|(k, _)| k);
     let r = authorize_decide(
         &app,
         &mut tx,
@@ -731,6 +886,7 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
             key: &key,
             client_id: &client_id,
             login,
+            previous,
         },
         user,
         now,
@@ -744,6 +900,8 @@ struct Form<'a> {
     key: &'a str,
     client_id: &'a str,
     login: &'a str,
+    /// The browser's current session, replaced by the new one (no session fixation).
+    previous: Option<String>,
 }
 
 fn authorize_decide(
@@ -759,6 +917,7 @@ fn authorize_decide(
         key,
         client_id,
         login,
+        previous,
     } = f;
     let Some(pend) = tx
         .mem()
@@ -788,10 +947,53 @@ fn authorize_decide(
     tx.apply(Event::PendingDrop {
         key: key.to_owned(),
     });
-    let Some(client) = app.client(&pend.client_id) else {
+    let Some(client) = client_in(tx.mem(), &pend.client_id) else {
         return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
     // The model decides: deleted account, application not enabled for the organization.
+    if !login_allowed(&tx.mem().model, &user, client.num) {
+        return redirect_error(
+            app,
+            &pend.redirect_uri,
+            pend.state.as_deref(),
+            "access_denied",
+        );
+    }
+    // A new session for this browser.
+    let (Ok(cookie), Ok(sid)) = (random_token(), random_token()) else {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+    };
+    if let Some(old) = previous {
+        tx.apply(Event::SessionEnd { key: old });
+    }
+    let s = Session {
+        user_id: user.id,
+        sid,
+        auth_time: now,
+        expires_at: now + app.0.cfg.session_ttl,
+    };
+    tx.apply(Event::SessionNew {
+        key: key_of(&cookie),
+        s: s.clone(),
+    });
+    let mut r = code_response(app, tx, lang, &pend, user, &s, now);
+    set_session_cookie(&mut r, &cookie, app.0.cfg.session_ttl);
+    r
+}
+
+/// Redirect to the application with a new code for `user`, whose session is `s`.
+fn code_response(
+    app: &App,
+    tx: &mut Tx,
+    lang: Lang,
+    pend: &Pending,
+    user: User,
+    s: &Session,
+    now: u64,
+) -> Response {
+    let Some(client) = client_in(tx.mem(), &pend.client_id) else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
+    };
     if !login_allowed(&tx.mem().model, &user, client.num) {
         return redirect_error(
             app,
@@ -816,6 +1018,8 @@ fn authorize_decide(
         meta: CodeMeta {
             nonce: pend.nonce.clone(),
             scope: pend.scope.clone(),
+            auth_time: Some(s.auth_time),
+            sid: Some(s.sid.clone()),
         },
     });
     let mut q = vec![("code", code.as_str()), ("iss", app.issuer())];
@@ -823,6 +1027,130 @@ fn authorize_decide(
         q.push(("state", s));
     }
     Redirect::to(&with_query(&pend.redirect_uri, &q)).into_response()
+}
+
+// ---------------------------------------------------------------- sessions, /logout
+
+/// The session cookie: `__Host-` (secure, whole site, no domain), out of reach of
+/// scripts, not sent on cross-site requests other than top-level navigation.
+const SESSION_COOKIE: &str = "__Host-akwaba-session";
+
+/// The live session named by the request's cookie, with its key.
+fn session_of(m: &Mem, headers: &HeaderMap) -> Option<(String, Session)> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .filter(|(n, _)| *n == SESSION_COOKIE)
+        .find_map(|(_, v)| {
+            let k = key_of(v);
+            m.sessions.get(&k).map(|s| (k, s.clone()))
+        })
+}
+
+fn set_session_cookie(r: &mut Response, value: &str, max_age: u64) {
+    let v = format!(
+        "{SESSION_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+    );
+    if let Ok(v) = HeaderValue::from_str(&v) {
+        r.headers_mut().append(header::SET_COOKIE, v);
+    }
+}
+
+fn clear_session_cookie(r: &mut Response) {
+    set_session_cookie(r, "", 0);
+}
+
+/// RP-Initiated Logout 1.0. With a valid `id_token_hint` (expired or not), the session
+/// it names is ended at once; without one, the person confirms on a page (a cross-site
+/// request cannot end a session unasked). `post_logout_redirect_uri` must be registered
+/// for the client named by the hint or by `client_id`.
+async fn logout_get(State(app): State<App>, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
+    let p = params(q.unwrap_or_default().as_bytes()).unwrap_or_default();
+    logout(&app, &headers, &p, false)
+}
+
+async fn logout_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let p = params(&body).unwrap_or_default();
+    let confirmed = p.get("confirm").map(String::as_str) == Some("1");
+    logout(&app, &headers, &p, confirmed)
+}
+
+fn logout(
+    app: &App,
+    headers: &HeaderMap,
+    p: &HashMap<String, String>,
+    confirmed: bool,
+) -> Response {
+    let lang = p
+        .get("lang")
+        .and_then(|l| Lang::from_code(l))
+        .unwrap_or_else(|| {
+            Lang::negotiate(
+                p.get("ui_locales").map(String::as_str),
+                accept_language(headers),
+            )
+        });
+    let bad = |m| error_page(StatusCode::BAD_REQUEST, lang, m);
+    let hint = match p.get("id_token_hint") {
+        None => None,
+        Some(t) => match app.0.keys.verify_hint::<IdClaims>(t, app.issuer()) {
+            Ok(c) if app.client(&c.aud).is_some() => Some(c),
+            _ => return bad(Msg::InvalidRequest),
+        },
+    };
+    let client_id = match (hint.as_ref().map(|h| h.aud.as_str()), p.get("client_id")) {
+        (Some(a), Some(c)) if a != c => return bad(Msg::InvalidRequest),
+        (Some(a), _) => Some(a.to_owned()),
+        (None, c) => c.cloned(),
+    };
+    let back = match p.get("post_logout_redirect_uri") {
+        None => None,
+        Some(u) => match client_id.as_deref().and_then(|c| app.client(c)) {
+            Some(c) if c.post_logout_redirect_uris.iter().any(|r| r == u) => Some(u.clone()),
+            _ => return bad(Msg::BadRedirect),
+        },
+    };
+    let mut tx = app.tx();
+    let current = session_of(tx.mem(), headers);
+    // A hint for another account than the session's does not end it without asking.
+    let proven = hint.as_ref().is_some_and(|h| {
+        current
+            .as_ref()
+            .is_none_or(|(_, s)| h.sub == s.user_id.to_string())
+    });
+    if !proven && !confirmed {
+        let mut hidden: Vec<(&str, &str)> = Vec::new();
+        for k in ["client_id", "post_logout_redirect_uri", "state"] {
+            if let Some(v) = p.get(k) {
+                hidden.push((k, v.as_str()));
+            }
+        }
+        if let Some(c) = client_id
+            .as_deref()
+            .filter(|_| !p.contains_key("client_id"))
+        {
+            hidden.push(("client_id", c));
+        }
+        return tx.finish(Html(ui::signout_confirm(lang, &hidden)).into_response());
+    }
+    if let Some((key, _)) = current {
+        tx.apply(Event::SessionEnd { key });
+    }
+    let mut r = match back {
+        Some(u) => {
+            let mut q = Vec::new();
+            if let Some(s) = p.get("state") {
+                q.push(("state", s.as_str()));
+            }
+            Redirect::to(&with_query(&u, &q)).into_response()
+        }
+        None => Html(ui::signed_out(lang)).into_response(),
+    };
+    clear_session_cookie(&mut r);
+    tx.finish(r)
 }
 
 fn login_allowed(model: &authz::State, u: &User, c: ClientId) -> bool {
@@ -862,12 +1190,12 @@ const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer
 /// (RFC 7523) for clients registered with keys, `client_secret_basic` for clients with
 /// a secret, `client_id` alone for public clients. A used assertion is recorded in `tx`
 /// and refused afterwards.
-fn authenticate_client<'a>(
-    app: &'a App,
+fn authenticate_client(
+    app: &App,
     tx: &mut Tx,
     headers: &HeaderMap,
     p: &HashMap<String, String>,
-) -> Result<&'a Client, Response> {
+) -> Result<Client, Response> {
     let bad = || oauth_error(StatusCode::UNAUTHORIZED, "invalid_client");
     if p.contains_key("client_secret") {
         return Err(bad()); // client_secret_post is not offered
@@ -884,7 +1212,7 @@ fn authenticate_client<'a>(
         if p.get("client_id").is_some_and(|c| *c != iss) {
             return Err(bad());
         }
-        let c = app.client(&iss).ok_or_else(bad)?;
+        let c = client_in(tx.mem(), &iss).ok_or_else(bad)?;
         if c.keys.is_empty() {
             return Err(bad());
         }
@@ -913,7 +1241,7 @@ fn authenticate_client<'a>(
         if p.get("client_id").is_some_and(|c| *c != id) {
             return Err(bad());
         }
-        let c = app.client(&id).ok_or_else(bad)?;
+        let c = client_in(tx.mem(), &id).ok_or_else(bad)?;
         let expected = c.secret_sha256.ok_or_else(bad)?;
         if bool::from(sha256(&secret).ct_eq(&expected)) {
             Ok(c)
@@ -923,7 +1251,7 @@ fn authenticate_client<'a>(
     } else {
         let c = p
             .get("client_id")
-            .and_then(|id| app.client(id))
+            .and_then(|id| client_in(tx.mem(), id))
             .ok_or_else(bad)?;
         if c.secret_sha256.is_some() || !c.keys.is_empty() {
             Err(bad())
@@ -1018,8 +1346,8 @@ fn issue(
     user: &User,
     client: &Client,
     scope: &str,
-    // `Some(nonce)`: also issue an ID token (code exchange), `None`: refresh.
-    id_token: Option<Option<String>>,
+    // `Some(meta)`: also issue an ID token (code exchange), `None`: refresh.
+    id_token: Option<&CodeMeta>,
     family: Option<String>,
     jkt: Option<String>,
 ) -> Result<Signed, Response> {
@@ -1062,14 +1390,16 @@ fn issue(
     };
     let access = app.0.keys.sign(&access).map_err(|_| server())?;
     let id_token = match id_token {
-        Some(nonce) => {
+        Some(meta) => {
             let c = IdClaims {
                 iss,
                 sub,
                 aud: client.client_id.clone(),
                 exp: now + cfg.id_ttl,
                 iat: now,
-                nonce,
+                nonce: meta.nonce.clone(),
+                auth_time: meta.auth_time,
+                sid: meta.sid.clone(),
             };
             Some(app.0.keys.sign(&c).map_err(|_| server())?)
         }
@@ -1155,21 +1485,14 @@ fn token_code(
     let meta = tx.mem().code_meta.get(&key).cloned().unwrap_or(CodeMeta {
         nonce: None,
         scope: "openid".into(),
+        auth_time: None,
+        sid: None,
     });
     tx.apply(Event::CodeSpent { key: key.clone() });
     let Some(user) = model_user(tx.mem(), grant.user_id) else {
         return invalid();
     };
-    match issue(
-        app,
-        tx,
-        &user,
-        client,
-        &meta.scope,
-        Some(meta.nonce),
-        None,
-        jkt,
-    ) {
+    match issue(app, tx, &user, client, &meta.scope, Some(&meta), None, jkt) {
         Ok(i) => {
             tx.apply(Event::CodeTokens {
                 key,
@@ -1272,7 +1595,7 @@ fn token_exchange(
     let Some(target) = p
         .get("audience")
         .filter(|a| client.exchange_to.contains(a))
-        .and_then(|a| app.client(a))
+        .and_then(|a| client_in(tx.mem(), a))
     else {
         return err("invalid_target");
     };
@@ -1556,7 +1879,17 @@ async fn admin_state(State(app): State<App>, method: Method, headers: HeaderMap)
         .map(|v| {
             let login = g.mem.accounts.iter().find(|(_, c)| c.user_id == v.id).map(|(l, _)| l.clone());
             let live = m.tokens.iter().filter(|t| t.user == v.id).count();
-            json!({ "id": v.id, "scope": v.scope, "level": v.level, "login": login, "live_tokens": live })
+            // Sessions by their public identifier only; the cookie secret never leaves.
+            let mut sessions: Vec<Value> = g
+                .mem
+                .sessions
+                .values()
+                .filter(|s| s.user_id == v.id)
+                .map(|s| json!({ "sid": s.sid, "auth_time": s.auth_time, "expires_at": s.expires_at }))
+                .collect();
+            sessions.sort_by_key(|s| s["auth_time"].as_u64());
+            json!({ "id": v.id, "scope": v.scope, "level": v.level, "login": login,
+                    "live_tokens": live, "sessions": sessions })
         })
         .collect();
     let org_apps: Vec<_> = m
@@ -1569,8 +1902,29 @@ async fn admin_state(State(app): State<App>, method: Method, headers: HeaderMap)
         .iter()
         .filter(|(u, _, _)| ids.contains(u))
         .collect();
+    // Registered applications: public settings only, never a secret or its digest.
+    let mut apps: Vec<Value> = g
+        .mem
+        .apps
+        .iter()
+        .map(|(id, a)| {
+            let kind = if a.secret_sha256.is_some() {
+                "secret"
+            } else if a.jwks.is_empty() {
+                "public"
+            } else {
+                "keys"
+            };
+            json!({ "client_id": id, "num": a.num, "kind": kind,
+                    "redirect_uris": a.redirect_uris,
+                    "post_logout_redirect_uris": a.post_logout_redirect_uris,
+                    "exchange_to": a.exchange_to, "jwks": a.jwks })
+        })
+        .collect();
+    apps.sort_by_key(|a| a["num"].as_u64());
     Json(json!({
         "actor": { "id": actor.id, "scope": actor.scope, "level": actor.level },
+        "apps": apps,
         "users": users,
         "org_apps": org_apps,
         "app_roles": app_roles,
@@ -1601,7 +1955,14 @@ async fn admin_action(
     let Ok(act) = serde_json::from_slice::<Action>(&body) else {
         return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    if matches!(act, Action::Login { .. }) {
+    // Sign-in is not administration; applications carry settings, see `/admin/apps`.
+    if matches!(
+        act,
+        Action::Login { .. }
+            | Action::RegisterApp { .. }
+            | Action::RetireApp { .. }
+            | Action::UpdateApp { .. }
+    ) {
         return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let mut tx = app.tx();
@@ -1615,6 +1976,226 @@ async fn admin_action(
     } else {
         tx.finish(ok)
     }
+}
+
+/// Settings of an application, as given to `/admin/apps`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppSettings {
+    /// `public` (PKCE alone), `secret` (`client_secret_basic`, the server generates the
+    /// secret and shows it once) or `keys` (`private_key_jwt`, with `jwks`).
+    kind: String,
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    post_logout_redirect_uris: Vec<String>,
+    #[serde(default)]
+    jwks: Vec<Value>,
+    #[serde(default)]
+    exchange_to: Vec<String>,
+    /// On change of a `secret` application: issue a new secret (the old one stops).
+    #[serde(default)]
+    rotate_secret: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppRegistration {
+    client_id: String,
+    #[serde(flatten)]
+    settings: AppSettings,
+}
+
+/// The record for `s`, checked; `keep` is the current secret digest, kept unless a new
+/// secret is asked for. Returns the record and the new secret if one was generated.
+fn app_rec(
+    m: &Mem,
+    id: &str,
+    num: u64,
+    s: AppSettings,
+    keep: Option<[u8; 32]>,
+) -> Result<(AppRec, Option<String>), Response> {
+    let bad = |e: &str| admin_error(StatusCode::BAD_REQUEST, e);
+    if s.redirect_uris.is_empty() {
+        return Err(bad("invalid_redirect_uri"));
+    }
+    if s.exchange_to
+        .iter()
+        .any(|t| t == id || !m.apps.contains_key(t))
+    {
+        return Err(bad("invalid_exchange_to"));
+    }
+    let (secret_sha256, secret) = match s.kind.as_str() {
+        "public" | "keys" if s.rotate_secret => return Err(bad("invalid_request")),
+        "public" => (None, None),
+        "keys" if s.jwks.is_empty() => return Err(bad("invalid_jwks")),
+        "keys" => (None, None),
+        "secret" if keep.is_some() && !s.rotate_secret => (keep, None),
+        "secret" => {
+            let secret = random_token()
+                .map_err(|_| admin_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"))?;
+            (Some(sha256(&secret)), Some(secret))
+        }
+        _ => return Err(bad("invalid_kind")),
+    };
+    if s.kind != "keys" && !s.jwks.is_empty() {
+        return Err(bad("invalid_jwks"));
+    }
+    let mut rec = AppRec {
+        num,
+        redirect_uris: s.redirect_uris,
+        secret_sha256,
+        jwks: Vec::new(),
+        exchange_to: s.exchange_to,
+        post_logout_redirect_uris: s.post_logout_redirect_uris,
+    };
+    // Keys are stored in canonical form, so the record reads back the same.
+    for j in &s.jwks {
+        let k = tokens::ClientKey::from_jwk(j).map_err(|_| bad("invalid_jwks"))?;
+        rec.jwks.push(k.jwk());
+    }
+    client_of(id, &rec).map_err(|e| {
+        bad(if e.contains("address") {
+            "invalid_redirect_uri"
+        } else {
+            "invalid_client_metadata"
+        })
+    })?;
+    Ok((rec, secret))
+}
+
+fn app_answer(id: &str, num: u64, secret: Option<String>) -> Response {
+    let mut v = json!({ "applied": true, "client_id": id, "num": num });
+    if let Some(s) = secret {
+        v["client_secret"] = json!(s);
+    }
+    Json(v).into_response()
+}
+
+/// `POST /admin/apps`: register an application. Its number in the model is the next
+/// free one; the model decides (`RegisterApp`: operator accounts holding the permission).
+async fn admin_app_register(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match admin_actor(&app, &headers, &method, "/admin/apps") {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(admin) = app.0.cfg.admin.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<AppRegistration>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let mut tx = app.tx();
+    let m = tx.mem();
+    let num = m
+        .model
+        .apps
+        .iter()
+        .chain(m.apps.values().map(|a| &a.num))
+        .chain(m.model.org_apps.iter().map(|p| &p.1))
+        .chain(m.model.app_roles.iter().map(|x| &x.1))
+        .max()
+        .map_or(1, |n| n + 1);
+    let act = Action::RegisterApp { client: num };
+    if !authz::authorize(&admin.policy, &m.model, &actor, &act) {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if m.apps.contains_key(&r.client_id) {
+        return admin_error(StatusCode::CONFLICT, "client_id_taken");
+    }
+    let (rec, secret) = match app_rec(m, &r.client_id, num, r.settings, None) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    tx.apply(Event::Model { actor, act });
+    tx.apply(Event::AppSet {
+        client_id: r.client_id.clone(),
+        rec,
+    });
+    tx.finish(app_answer(&r.client_id, num, secret))
+}
+
+/// `PUT /admin/apps/{client_id}`: change an application's settings (`UpdateApp`).
+async fn admin_app_update(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Bytes,
+) -> Response {
+    let path = format!("/admin/apps/{id}");
+    let actor = match admin_actor(&app, &headers, &method, &path) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(admin) = app.0.cfg.admin.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(s) = serde_json::from_slice::<AppSettings>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let mut tx = app.tx();
+    let m = tx.mem();
+    let Some(cur) = m.apps.get(&id).cloned() else {
+        return admin_error(StatusCode::NOT_FOUND, "unknown_client");
+    };
+    let act = Action::UpdateApp { client: cur.num };
+    if !authz::authorize(&admin.policy, &m.model, &actor, &act) {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let (rec, secret) = match app_rec(m, &id, cur.num, s, cur.secret_sha256) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    tx.apply(Event::Model { actor, act });
+    tx.apply(Event::AppSet {
+        client_id: id.clone(),
+        rec,
+    });
+    tx.finish(app_answer(&id, cur.num, secret))
+}
+
+/// `DELETE /admin/apps/{client_id}`: retire an application (`RetireApp`): its
+/// enablements, roles, tokens and refresh tokens go with it. The console's own
+/// application cannot be retired, which would lock administration out.
+async fn admin_app_retire(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let path = format!("/admin/apps/{id}");
+    let actor = match admin_actor(&app, &headers, &method, &path) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(admin) = app.0.cfg.admin.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut tx = app.tx();
+    let Some(num) = tx.mem().apps.get(&id).map(|a| a.num) else {
+        return admin_error(StatusCode::NOT_FOUND, "unknown_client");
+    };
+    let act = Action::RetireApp { client: num };
+    if !authz::authorize(&admin.policy, &tx.mem().model, &actor, &act) {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if id == admin.client_id {
+        return admin_error(StatusCode::CONFLICT, "console_app");
+    }
+    tx.apply(Event::Model { actor, act });
+    tx.apply(Event::AppDrop { client_id: id });
+    tx.finish(Json(json!({ "applied": true })).into_response())
 }
 
 /// Shortest accepted password, in characters, and longest, in bytes (bounds the

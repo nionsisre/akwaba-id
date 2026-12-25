@@ -14,7 +14,8 @@ Setup (levels: smaller is more powerful; ranks: larger is more powerful)
 * account 2: administrator of organization 7, level 10
 * account 3: employee of organization 8 (another tenant), level 20
 * account 4: employee of organization 7, level 20
-* application 100 enabled for organizations 7 and 8; application 101 enabled for nobody
+* applications 100 and 101 registered; 100 enabled for organizations 7 and 8, 101 for
+  nobody; application 102 not registered
 * ranks on application 100: account 2 holds 3 (admin), account 4 holds 1 (viewer),
   account 3 holds 2
 -/
@@ -26,6 +27,7 @@ def policy : Policy
   | lvl, .manageUsers    => decide (lvl ≤ 10)
   | lvl, .manageAppRoles => decide (lvl ≤ 10)
   | lvl, .manageOrgApps  => decide (lvl ≤ 1)
+  | lvl, .manageApps     => decide (lvl ≤ 1)
 
 def operator  : User := ⟨1, .central, 1⟩
 def orgAdmin  : User := ⟨2, .org 7, 10⟩
@@ -36,6 +38,7 @@ def s0 : State where
   users    := [operator, orgAdmin, otherEmp, employee]
   orgApps  := [(7, 100), (8, 100)]
   appRoles := [(2, 100, 3), (4, 100, 1), (3, 100, 2)]
+  apps     := [100, 101]
 
 /-! ## Attacks, all refused -/
 
@@ -78,6 +81,18 @@ example : authorize policy s0 employee (.grantRole 4 100 3) = false := by decide
 /-- A role on an account that does not exist. -/
 example : authorize policy s0 operator (.grantRole 42 100 1) = false := by decide
 
+/-- An organization administrator registers an application, or retires one used by
+every tenant. -/
+example : authorize policy s0 orgAdmin (.registerApp 102) = false := by decide
+example : authorize policy s0 orgAdmin (.retireApp 100) = false := by decide
+example : authorize policy s0 orgAdmin (.updateApp 100) = false := by decide
+
+/-- The operator enables an application that is not registered. -/
+example : authorize policy s0 operator (.enableApp 7 102) = false := by decide
+
+/-- The operator registers the same application twice. -/
+example : authorize policy s0 operator (.registerApp 100) = false := by decide
+
 /-! ## Legitimate requests, all accepted -/
 
 example : authorize policy s0 orgAdmin (.invite 9 (.org 7) 20) = true := by decide
@@ -85,6 +100,7 @@ example : authorize policy s0 orgAdmin (.grantRole 4 100 2) = true := by decide
 example : authorize policy s0 orgAdmin (.revokeRole 4 100 1) = true := by decide
 example : authorize policy s0 operator (.enableApp 8 101) = true := by decide
 example : authorize policy s0 operator (.grantRole 3 100 3) = true := by decide
+example : authorize policy s0 operator (.registerApp 102) = true := by decide
 
 /-! ## Sequences of requests -/
 
@@ -149,6 +165,17 @@ example :
 example :
     (step (step s0 employee (.login 100 1)) orgAdmin (.revokeTokens 4)).tokens = [] ∧
     employee ∈ (step (step s0 employee (.login 100 1)) orgAdmin (.revokeTokens 4)).users := by
+  decide
+
+/-- Retiring application 100 after a sign-in: no enablement, role or token of it is left,
+other applications untouched. -/
+example :
+    let s := step (step s0 employee (.login 100 1)) operator (.retireApp 100)
+    s.tokens = [] ∧ s.orgApps = [] ∧ s.appRoles = [] ∧ s.apps = [101] := by decide
+
+/-- Then signing in to it is refused. -/
+example :
+    authorize policy (step s0 operator (.retireApp 100)) employee (.login 100 2) = false := by
   decide
 
 end Authz.Examples
