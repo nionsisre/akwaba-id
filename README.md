@@ -1,14 +1,128 @@
-# Akwaba ID
+<div align="center">
 
-A self-hosted OpenID Connect provider with a proved authorization model. *Akwaba* means
-*welcome* in Baoulé, the greeting heard all over Côte d'Ivoire.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="design/out/svg/akwaba-id-logo-dark.svg">
+  <img alt="Akwaba ID" src="design/out/svg/akwaba-id-logo.svg" height="96">
+</picture>
 
-Work in progress, not ready for use.
+### The identity provider whose authorization is proved.
 
-A multi-tenant identity provider written in Rust whose authorization decisions are
+Self-hosted OpenID Connect, written in Rust, with a multi-tenant authorization model<br>
 specified and proved in Lean 4, then checked against the running code.
 
-## What is proved (`proofs/`)
+[![License](https://img.shields.io/badge/license-Apache--2.0-C2512E?style=flat-square)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024-1E1A17?style=flat-square&logo=rust)](Cargo.toml)
+[![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](proofs/)
+[![Theorems](https://img.shields.io/badge/theorems-24%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
+[![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
+[![Version](https://img.shields.io/badge/version-0.x%2C%20pre--1.0-E0714C?style=flat-square)](#roadmap-to-10)
+
+[Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Roadmap](#roadmap-to-10) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/console-accounts-dark.png">
+  <img alt="The administration console" src="docs/images/console-accounts-light.png" width="860">
+</picture>
+
+</div>
+
+<br>
+
+*Akwaba* means *welcome* in Baoulé, the greeting heard all over Côte d'Ivoire.
+
+## Why Akwaba ID
+
+The worst flaws of multi-tenant systems are rarely broken cryptography. They are broken
+authorization: an administrator of one customer who can reach another, a role granted
+above the granter's own, a deleted account whose tokens still work. Identity providers
+test these rules; Akwaba ID **proves** them.
+
+- **The rules are theorems.** Who may invite, grant, revoke, delete or sign in is a
+  model written in Lean 4, with 24 theorems: no escalation, confinement of every
+  organization, complete deletion and revocation, tokens that carry only what the model
+  grants. No `sorry`, no axiom beyond Lean's standard ones.
+- **The code is the model.** The Rust authorization crate is a line by line port, compared
+  with the compiled Lean model on a million random cases. Every request the server
+  accepts goes through it, and the server's state is a journal of the model's steps.
+- **No shared secrets.** Applications can authenticate with their own keys
+  (`private_key_jwt`), bind their tokens to a key (DPoP) so a stolen token is useless, and
+  call each other on a user's behalf (token exchange), each step decided by the model.
+- **Small and auditable.** One binary, one SQLite file, about 6,400 lines of Rust, no
+  JavaScript on the sign-in page, cryptography from vetted RustCrypto crates.
+
+## Features
+
+| Area | What you get |
+|---|---|
+| **Protocols** | OpenID Connect authorization code flow with PKCE `S256`, discovery, JWKS, userinfo, refresh token rotation with reuse detection, revocation (RFC 7009), `iss` in responses (RFC 9207), RFC 9700 hardening |
+| **Client authentication** | Public clients, `client_secret_basic`, `private_key_jwt` (RFC 7523, with the 7523bis audience rule) |
+| **Sender-constrained tokens** | DPoP (RFC 9449) for access and public clients' refresh tokens |
+| **Delegation** | Token exchange (RFC 8693) with the `act` chain, through the model |
+| **Multi-tenancy** | Organizations, account levels, per-application role ranks, applications enabled per organization |
+| **Signing** | EdDSA (Ed25519) or ES256, RFC 7638 key ids, rotation across algorithms |
+| **Secrets at rest** | Built-in vault: XChaCha20-Poly1305 envelope, Argon2id passphrase slots, keys bound to their purpose |
+| **Administration** | Web console (Vue), command line client, JSON API, all decided by the model |
+| **Sign-in page** | Twelve languages including Arabic (right to left), dark mode, WCAG 2.2 AA contrast, server-rendered, works without JavaScript |
+| **Storage** | SQLite journal (WAL, `synchronous=FULL`), state rebuilt by replay, nothing secret stored |
+
+<table>
+  <tr>
+    <td><img alt="Sign-in page in English" src="docs/images/signin-en-light.png" width="260"></td>
+    <td><img alt="Sign-in page in Arabic" src="docs/images/signin-ar-light.png" width="260"></td>
+    <td><img alt="Sign-in page in Japanese, dark mode" src="docs/images/signin-ja-dark.png" width="260"></td>
+  </tr>
+</table>
+
+## Quick start
+
+```sh
+cargo build --release
+B=target/release/akwaba-id
+
+$B gen-key signing.key                          # Ed25519 signing key, mode 0600
+printf %s 'choose a long password' | $B hash-password
+cp examples/config.json config.json             # paste the hash into "password_hash"
+$B run config.json
+```
+
+Then open <http://127.0.0.1:8484/console/> and sign in as `admin`. The discovery
+document is at `/.well-known/openid-configuration`.
+
+To keep the signing key encrypted, create a vault first and seal the key in it:
+
+```sh
+$B vault init vault.json < passphrase.txt
+$B gen-key signing.key --vault vault.json < passphrase.txt
+```
+
+## Architecture
+
+```
+proofs/            Lean 4 model and its 24 theorems, plus the differential test driver
+crates/authz       the model in Rust, line by line, compared with Lean on random cases
+crates/oidc-core   authorization codes, PKCE, redirect URI rules
+crates/tokens      signed tokens, keys, client assertions and DPoP proofs
+crates/server      HTTP server, journal, vault, sign-in pages, console, command line
+console/           source of the administration console (Vue, TypeScript)
+fuzz/              fuzz targets for the whole server and for token verification
+```
+
+## Roadmap to 1.0
+
+The protocol core, the proofs, client authentication without shared secrets, the vault
+and the administration are in place, covered by 87 tests, fuzzing and differential
+testing against the Lean model. On the way to 1.0:
+
+- [ ] OpenID Foundation conformance suite (Basic and Config OP profiles)
+- [ ] review of the ten translations by native speakers
+- [ ] independent security review
+- [ ] stable configuration format and administration API (until 1.0, they may change)
+
+## Technical design
+
+### What is proved (`proofs/`)
 
 The model covers accounts scoped to the operator or to one organization, account
 levels, application role ranks, invitations, role grants and revocations, enabling
@@ -29,7 +143,7 @@ the standard axioms `propext` and `Quot.sound`. `proofs/Authz/Examples.lean` rep
 a classic multi-tenant flaw (administration routes guarded only by authentication):
 every attack is refused, checked by the Lean kernel.
 
-## How the code is tied to the proofs
+### How the code is tied to the proofs
 
 `crates/authz` is a line by line port of the Lean model. `crates/authz/tests/differential.rs`
 draws random states, accounts, policies and requests, and compares every Rust answer
@@ -38,13 +152,13 @@ draws random states, accounts, policies and requests, and compares every Rust an
 deliberately injected faults. This follows the verification-guided approach used
 for the Cedar policy language.
 
-## Protocol core (`crates/oidc-core`)
+### Protocol core (`crates/oidc-core`)
 
 PKCE with `S256` only (constant-time check, RFC 7636 test vector), single-use
 authorization codes bound to client, account, redirect URI and challenge, replay
 reported for revocation, exact redirect URI matching (RFC 9700).
 
-## Signed tokens (`crates/tokens`)
+### Signed tokens (`crates/tokens`)
 
 EdDSA over Ed25519 (RFC 8037) or ES256, ECDSA over P-256 (RFC 7518), through
 `ed25519-dalek`, `p256` and `jsonwebtoken` with its pure-Rust backend. Key identifiers
@@ -56,7 +170,7 @@ algorithm. Verification pins the algorithm to the key named by `kid`, checks iss
 and audience and requires `exp`; forged payloads, `alg: none`, relabelled algorithms
 and foreign keys are refused.
 
-## HTTP server (`crates/server`)
+### HTTP server (`crates/server`)
 
 axum server wiring the three crates above: `/authorize` (sign-in form, code bound to
 PKCE `S256`), `/token` (code exchange, refresh), `/userinfo`, `/revoke` (RFC 7009),
@@ -177,7 +291,7 @@ in PKCS#8 DER; the server recognises either. To change key or algorithm, generat
 key, make it `signing_key` and list the previous one in `retired_signing_keys` until the
 tokens it signed have expired.
 
-### Secrets at rest
+#### Secrets at rest
 
 Signing keys can be sealed by a vault, so that a copy of the disk or of a backup does not
 give them away:
@@ -202,7 +316,7 @@ points to the vault and, optionally, to a file holding the passphrase, such as a
 credential; without `passphrase_file`, the server reads it from standard input at
 startup. The master key is wiped from memory once the signing keys are loaded.
 
-## Build and test
+### Build and test
 
 ```
 cd proofs && lake build && lake build difftest && cd ..
@@ -218,7 +332,7 @@ writes in `crates/server/assets/console/`.
 permissive licenses compatible with Apache-2.0 are accepted, and dependencies come from
 crates.io only.
 
-## Fuzzing
+### Fuzzing
 
 ```
 cargo +nightly fuzz run --fuzz-dir fuzz http -- -max_total_time=2400

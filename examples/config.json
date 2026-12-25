@@ -1,0 +1,13 @@
+{
+  "issuer": "http://127.0.0.1:8484",
+  "bind": "127.0.0.1:8484",
+  "signing_key": "signing.key",
+  "database": "akwaba-id.sqlite",
+  "clients": [
+    { "client_id": "console", "num": 1, "redirect_uris": ["http://127.0.0.1:8484/console/"] }
+  ],
+  "accounts": [
+    { "login": "admin", "password_hash": "PASTE THE OUTPUT OF hash-password HERE", "id": 1, "level": 0 }
+  ],
+  "admin": { "client_id": "console", "manage_users": 0, "manage_org_apps": 0, "manage_app_roles": 0 }
+}
