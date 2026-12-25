@@ -34,7 +34,7 @@ export default {
     delete: 'Supprimer',
     confirmDelete: 'Confirmer la suppression',
     revoke: 'Déconnecter partout',
-    credentials: 'Définir identifiant et mot de passe',
+    credentials: 'Identifiants',
     loginLabel: 'Identifiant',
     emailLabel: 'Adresse e-mail (facultative)',
     passwordLabel: 'Nouveau mot de passe',

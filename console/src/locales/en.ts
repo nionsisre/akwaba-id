@@ -33,7 +33,7 @@ export default {
     delete: 'Delete',
     confirmDelete: 'Confirm deletion',
     revoke: 'Sign out everywhere',
-    credentials: 'Set login and password',
+    credentials: 'Credentials',
     loginLabel: 'Login',
     emailLabel: 'Email (optional)',
     passwordLabel: 'New password',

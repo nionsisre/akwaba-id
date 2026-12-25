@@ -63,7 +63,7 @@ table { width: 100%; border-collapse: collapse; }
 th, td { text-align: start; padding: 10px 8px; border-block-end: 1px solid var(--rule); vertical-align: middle; }
 th { font-size: .8125rem; font-weight: 600; color: var(--muted); }
 .num { text-align: end; font-variant-numeric: tabular-nums; }
-.row-actions { display: flex; gap: 5px; }
+.row-actions { display: flex; gap: 5px; flex-wrap: wrap; }
 .row-actions button { white-space: nowrap; }
 th { white-space: nowrap; }
 tr.editor td { background: var(--bg); }
