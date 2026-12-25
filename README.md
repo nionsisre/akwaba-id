@@ -91,6 +91,15 @@ the same way and is refused, untouched, without a proof. Proofs are accepted onc
 used ones going through the journal like client assertions. `tokens::SignKey` has the
 client side: `dpop_proof` and `client_assertion`.
 
+A service can call another on a user's behalf with token exchange (RFC 8693). A client
+that authenticates (not a public one) and lists the target in its `exchange_to` presents
+a user's access token it received and obtains an access token of the same user for the
+target. The new token goes through the model like a sign-in (`Login` for the target
+application: the user must be allowed there and gets the model's ranks), names the
+clients that passed it on in `act`, expires no later than the token presented, comes
+without a refresh token, and is refused for a revoked token or for a DPoP-bound one
+without a proof of its key.
+
 State is a journal of events applied by a single function, live and on replay, so
 the state rebuilt after a restart is the state before it; for the authorization model
 the journal is a trace of `(actor, action)` steps, the object the confinement theorem

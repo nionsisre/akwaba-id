@@ -88,6 +88,7 @@ fn config() -> Config {
                 redirect_uris: vec![RU.into()],
                 secret_sha256: None,
                 keys: vec![],
+                exchange_to: vec![],
             },
             Client {
                 client_id: "backend".into(),
@@ -95,6 +96,7 @@ fn config() -> Config {
                 redirect_uris: vec![RU.into()],
                 secret_sha256: Some(secret),
                 keys: vec![],
+                exchange_to: vec!["web".into()],
             },
             Client {
                 client_id: "console".into(),
@@ -102,6 +104,7 @@ fn config() -> Config {
                 redirect_uris: vec![RU.into()],
                 secret_sha256: None,
                 keys: vec![],
+                exchange_to: vec![],
             },
             Client {
                 client_id: "agent".into(),
@@ -109,6 +112,7 @@ fn config() -> Config {
                 redirect_uris: vec![RU.into()],
                 secret_sha256: None,
                 keys: vec![tokens::ClientKey::from_jwk(&agent_key().jwk()).unwrap()],
+                exchange_to: vec![],
             },
         ],
         accounts: vec![
@@ -1948,4 +1952,88 @@ async fn dpop_binds_tokens_to_the_client_key() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn token_exchange_delegates_through_the_model() {
+    let t = setup();
+    let basic = format!("Basic {}", STANDARD.encode(format!("backend:{SECRET}")));
+    let q = sign_in(&t, "backend", "alice").await;
+    let r = post(
+        &t,
+        "/token",
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", q["code"].as_str()),
+            ("redirect_uri", RU),
+            ("code_verifier", VERIFIER),
+        ],
+        Some(basic.clone()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let subject = r.json()["access_token"].as_str().unwrap().to_owned();
+    let te = "urn:ietf:params:oauth:grant-type:token-exchange";
+    let at = "urn:ietf:params:oauth:token-type:access_token";
+    let exchange = |audience: &'static str, token: String, auth: Option<String>| {
+        let t = &t;
+        async move {
+            let f = [
+                ("grant_type", te),
+                ("subject_token", token.as_str()),
+                ("subject_token_type", at),
+                ("audience", audience),
+            ];
+            post(t, "/token", &f, auth).await
+        }
+    };
+    let r = exchange("web", subject.clone(), Some(basic.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["issued_token_type"], at);
+    assert!(r.json().get("refresh_token").is_none());
+    let new = r.json()["access_token"].as_str().unwrap().to_owned();
+    let c: AccessClaims = t.verify_keys.verify(&new, ISS, "web").unwrap();
+    let s: AccessClaims = t.verify_keys.verify(&subject, ISS, "backend").unwrap();
+    assert_eq!(
+        (c.sub.as_str(), c.ranks.clone()),
+        ("4", vec![2]),
+        "the model's ranks of alice in application 1"
+    );
+    assert_eq!(c.act.unwrap().sub, "backend");
+    assert!(c.exp <= s.exp);
+    assert_eq!(userinfo(&t, &new).await.status, StatusCode::OK);
+
+    // Only to the listed clients, only by a client that authenticates, only its own tokens.
+    let r = exchange("console", subject.clone(), Some(basic.clone())).await;
+    assert_eq!(r.json()["error"], "invalid_target");
+    let r = exchange("web", subject.clone(), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let web_token = access_for(&t, "web", "alice").await;
+    let r = exchange("web", web_token, Some(basic.clone())).await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    let r = post(
+        &t,
+        "/token",
+        &[
+            ("grant_type", te),
+            ("client_id", "web"),
+            ("subject_token", subject.as_str()),
+            ("subject_token_type", at),
+            ("audience", "backend"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["error"], "unauthorized_client");
+    // A revoked token is not exchanged.
+    let r = post(
+        &t,
+        "/revoke",
+        &[("token", subject.as_str())],
+        Some(basic.clone()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = exchange("web", subject, Some(basic)).await;
+    assert_eq!(r.json()["error"], "invalid_grant");
 }

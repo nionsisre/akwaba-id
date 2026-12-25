@@ -106,6 +106,9 @@ struct FileClient {
     /// `private_key_jwt`, instead of a secret.
     #[serde(default)]
     jwks: Vec<serde_json::Value>,
+    /// Clients this one may exchange its users' access tokens for (RFC 8693).
+    #[serde(default)]
+    exchange_to: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -274,7 +277,20 @@ fn load(path: &str) -> Result<(App, String), String> {
             redirect_uris: c.redirect_uris,
             secret_sha256,
             keys,
+            exchange_to: c.exchange_to,
         });
+    }
+    for c in &clients {
+        if let Some(t) = c
+            .exchange_to
+            .iter()
+            .find(|t| !clients.iter().any(|k| k.client_id == **t))
+        {
+            return Err(format!(
+                "{}: exchange_to names an unknown client {t}",
+                c.client_id
+            ));
+        }
     }
     let accounts: Vec<Account> = f
         .accounts

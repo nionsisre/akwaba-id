@@ -66,6 +66,9 @@ pub struct Client {
     /// Public keys of a client that authenticates with `private_key_jwt`: it holds its
     /// private key and the server stores no secret for it. Exclusive with a secret.
     pub keys: Vec<tokens::ClientKey>,
+    /// Clients this one may exchange its users' access tokens for (RFC 8693), to call
+    /// them on the user's behalf. Empty: no exchange.
+    pub exchange_to: Vec<String>,
 }
 
 /// A sign-in identity tied to an account of the authorization model. Accounts of the
@@ -954,6 +957,7 @@ async fn token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respo
     let r = match p.get("grant_type").map(String::as_str) {
         Some("authorization_code") => token_code(&app, &mut tx, &client, &p, jkt),
         Some("refresh_token") => token_refresh(&app, &mut tx, &client, &p, jkt),
+        Some(TOKEN_EXCHANGE) => token_exchange(&app, &mut tx, &client, &p, jkt),
         _ => oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
     };
     tx.finish(r)
@@ -1054,6 +1058,7 @@ fn issue(
         jti: tid.to_string(),
         ranks,
         cnf: jkt.clone().map(|jkt| tokens::Cnf { jkt }),
+        act: None,
     };
     let access = app.0.keys.sign(&access).map_err(|_| server())?;
     let id_token = match id_token {
@@ -1228,6 +1233,130 @@ fn token_refresh(
             resp
         }
     }
+}
+
+const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+/// Token exchange (RFC 8693) for delegation: a client that authenticates (not a public
+/// one) presents a live access token a user gave it and obtains, for one of the clients
+/// listed in its `exchange_to`, an access token of the same user. The new token is
+/// issued through the model (`Login` for the target application, so the user must be
+/// allowed there and the ranks are the model's), names the chain of clients in `act`,
+/// expires no later than the token presented, and has no refresh token. A token bound
+/// by DPoP is only exchanged with a proof of its key.
+fn token_exchange(
+    app: &App,
+    tx: &mut Tx,
+    client: &Client,
+    p: &HashMap<String, String>,
+    jkt: Option<String>,
+) -> Response {
+    let err = |e: &str| oauth_error(StatusCode::BAD_REQUEST, e);
+    if is_public(client) {
+        return err("unauthorized_client");
+    }
+    if p.get("subject_token_type").map(String::as_str) != Some(ACCESS_TOKEN_TYPE)
+        || p.get("requested_token_type")
+            .is_some_and(|t| t != ACCESS_TOKEN_TYPE)
+        || p.contains_key("actor_token")
+    {
+        return err("invalid_request");
+    }
+    let Some(subject) = p.get("subject_token") else {
+        return err("invalid_request");
+    };
+    if p.contains_key("resource") {
+        return err("invalid_target");
+    }
+    let Some(target) = p
+        .get("audience")
+        .filter(|a| client.exchange_to.contains(a))
+        .and_then(|a| app.client(a))
+    else {
+        return err("invalid_target");
+    };
+    // The token presented: signed by this server for this client, still held by the
+    // model, and presented by the holder of its key if it is bound.
+    let Ok(c) = app
+        .0
+        .keys
+        .verify::<AccessClaims>(subject, app.issuer(), &client.client_id)
+    else {
+        return err("invalid_grant");
+    };
+    let (Ok(stid), Ok(uid)) = (c.jti.parse::<u64>(), c.sub.parse::<u64>()) else {
+        return err("invalid_grant");
+    };
+    let live = tx
+        .mem()
+        .model
+        .tokens
+        .iter()
+        .any(|t| t.id == stid && t.user == uid);
+    if !live
+        || c.cnf
+            .as_ref()
+            .is_some_and(|cnf| jkt.as_ref() != Some(&cnf.jkt))
+    {
+        return err("invalid_grant");
+    }
+    let Some(user) = model_user(tx.mem(), uid) else {
+        return err("invalid_grant");
+    };
+    let server = || oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    let Ok(mut tid) = random_u64() else {
+        return server();
+    };
+    while tx.mem().model.tokens.iter().any(|t| t.id == tid) {
+        let Ok(t) = random_u64() else { return server() };
+        tid = t;
+    }
+    let act = Action::Login {
+        client: target.num,
+        token_id: tid,
+    };
+    if !authz::authorize(&deny_all, &tx.mem().model, &user, &act) {
+        return err("invalid_grant");
+    }
+    tx.apply(Event::Model { actor: user, act });
+    let Some(ranks) = tx
+        .mem()
+        .model
+        .tokens
+        .first()
+        .filter(|t| t.id == tid)
+        .map(|t| t.ranks.clone())
+    else {
+        return server();
+    };
+    let now = app.now();
+    let exp = (now + app.0.cfg.access_ttl).min(c.exp);
+    let claims = AccessClaims {
+        iss: app.issuer().to_owned(),
+        sub: c.sub,
+        aud: target.client_id.clone(),
+        exp,
+        iat: now,
+        jti: tid.to_string(),
+        ranks,
+        cnf: jkt.clone().map(|jkt| tokens::Cnf { jkt }),
+        act: Some(tokens::Act {
+            sub: client.client_id.clone(),
+            act: c.act.map(Box::new),
+        }),
+    };
+    let Ok(access) = app.0.keys.sign(&claims) else {
+        return server();
+    };
+    tx.apply(Event::TokenExp { id: tid, exp });
+    Json(json!({
+        "access_token": access,
+        "issued_token_type": ACCESS_TOKEN_TYPE,
+        "token_type": if jkt.is_some() { "DPoP" } else { "Bearer" },
+        "expires_in": exp - now,
+    }))
+    .into_response()
 }
 
 // ---------------------------------------------------------------- /userinfo, /revoke

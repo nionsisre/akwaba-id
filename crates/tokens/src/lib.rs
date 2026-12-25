@@ -607,6 +607,17 @@ pub struct AccessClaims {
     /// Key the token is bound to (RFC 9449, 6): only its holder can present it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cnf: Option<Cnf>,
+    /// Delegation chain of an exchanged token (RFC 8693, 4.1): the client that obtained
+    /// it, then, nested, the clients before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<Act>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Act {
+    pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<Box<Act>>,
 }
 
 /// Confirmation claim: the RFC 7638 thumbprint of the DPoP key.
@@ -628,7 +639,7 @@ pub fn discovery(issuer: &str, alg: Alg) -> Value {
         "revocation_endpoint": format!("{i}/revoke"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": [alg.name()],
         "code_challenge_methods_supported": ["S256"],
@@ -676,6 +687,7 @@ mod tests {
             jti: "t1".into(),
             ranks: vec![1],
             cnf: None,
+            act: None,
         }
     }
 
