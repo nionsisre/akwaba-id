@@ -121,6 +121,11 @@ fn config() -> Config {
         id_ttl: 300,
         refresh_ttl: 86400,
         session_ttl: 28800,
+        trusted_proxies: vec![],
+        access_log: false,
+        outbox: None,
+        totp_key: None,
+        metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),
         admin: Some(AdminConfig {
             client_id: "console".into(),
             policy: LevelPolicy { manage_users: 10, manage_org_apps: 10, manage_app_roles: 10, manage_apps: 10 },

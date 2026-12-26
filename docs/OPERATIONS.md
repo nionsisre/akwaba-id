@@ -1,0 +1,168 @@
+# Operating Akwaba ID
+
+This guide covers running Akwaba ID in production: the deployment, the reverse proxy,
+monitoring, backups, key rotation and upgrades.
+
+## Deployment
+
+Akwaba ID is a single binary with no runtime dependencies. The web console is built into
+it. Two ready setups are in `deploy/`:
+
+| File | Use |
+|---|---|
+| `deploy/akwaba-id.service` | systemd unit: dynamic user, private state directory, strict sandbox, vault passphrase as an encrypted credential |
+| `deploy/Dockerfile` | distroless image, unprivileged user, state in `/var/lib/akwaba-id` |
+| `deploy/backup.sh` | daily online backup with rotation |
+
+A production configuration differs from `examples/config.json` in a few places:
+
+```json
+{
+  "issuer": "https://id.example.com",
+  "bind": "127.0.0.1:8484",
+  "signing_key": "signing.key.sealed",
+  "retired_signing_keys": [],
+  "vault": { "file": "vault.json", "passphrase_file": "/run/credentials/akwaba-id.service/vault-passphrase" },
+  "database": "akwaba-id.sqlite",
+  "trusted_proxies": ["127.0.0.1"],
+  "metrics_token": "a random string of at least 32 characters",
+  "clients": [ { "client_id": "console", "num": 1, "redirect_uris": ["https://id.example.com/console/"] } ],
+  "accounts": [ { "login": "admin", "password_hash": "...", "id": 1, "level": 0 } ],
+  "admin": { "client_id": "console", "manage_users": 0, "manage_org_apps": 0, "manage_app_roles": 0, "manage_apps": 0 }
+}
+```
+
+- The issuer must be an `https` URL with a host name: passkeys are bound to it.
+- Authenticator apps (TOTP) need a key sealed in the vault:
+  `akwaba-id gen-totp-key totp.key.sealed --vault vault.json`, then
+  `"totp_key": "totp.key.sealed"`. Back it up with the vault: without it, the accounts'
+  apps no longer verify (each person can still sign in with a recovery code, then
+  remove and add the app again).
+- With an `smtp` section, people can confirm their address and reset a forgotten
+  password by mail; without it, neither is offered and an administrator sets passwords:
+
+  ```json
+  "smtp": { "host": "smtp.example.com", "security": "starttls", "username": "id@example.com",
+            "password_file": "/run/credentials/akwaba-id.service/smtp-password",
+            "from": "Akwaba ID <id@example.com>" }
+  ```
+
+  `security` is `starttls` (port 587) or `tls` (port 465); there is no unencrypted mode.
+  Messages are sent in the background: a page never waits for the mail server, so its
+  timing does not reveal whether an account exists. A failed delivery is logged without
+  the address.
+- Clients and accounts in the file seed an empty database. Afterwards the database is the
+  authority: applications and accounts are managed from the console, the command line or
+  the API, and a client removed there does not come back on restart.
+
+## Reverse proxy and TLS
+
+Akwaba ID listens in plain HTTP on a local address; a reverse proxy terminates TLS.
+Choose one that offers the hybrid post-quantum key exchange `X25519MLKEM768` (recent
+Caddy, nginx with OpenSSL 3.5 or later, HAProxy with AWS-LC), so that what a browser sends
+cannot be recorded today and decrypted later.
+
+- Forward the `Host` unchanged and set `X-Forwarded-For`.
+- List the proxy's address in `trusted_proxies`. The server then believes the last
+  address of `X-Forwarded-For` that is not itself a trusted proxy, for rate limiting and
+  for the access log. Without the list, the header is ignored.
+- Do not cache responses, and do not strip the security headers the server sets.
+
+## Monitoring
+
+| Endpoint | What it says |
+|---|---|
+| `GET /health` | `200 {"status":"ok"}` when the state is reachable and the database answers, `503` otherwise. Unauthenticated, tells nothing about accounts. |
+| `GET /metrics` | Prometheus text format, served only when `metrics_token` is set, with `Authorization: Bearer <metrics_token>`. Gauges: users, live sessions, applications, passkeys, refresh tokens. Counters: password and passkey sign-ins (succeeded, failed, throttled), requests refused by the rate limit, server errors. |
+
+Suggested alerts: `akwaba_responses_5xx_total` increasing; `akwaba_sign_in_throttled_total`
+or `akwaba_rate_limited_total` rising fast (password guessing); `/health` failing.
+
+### Access log
+
+Each request writes one JSON line on standard error (the journal, under systemd):
+
+```json
+{"t":1798185600,"ip":"198.51.100.7","method":"POST","path":"/token","status":200,"ms":3}
+```
+
+The query string is never logged (it carries authorization codes and states), nor any
+header, body, login or account number. Set `"access_log": false` to turn it off.
+
+### Audit trail
+
+Every change of state is an event in the journal, in order: accounts, sign-ins, sessions,
+applications, passkeys, token revocations. The administration API's `GET /admin/state`
+gives the current state; the recent events are the `journal` table of the database, one
+JSON event per row, readable with any SQLite client on a backup copy:
+
+```sh
+sqlite3 copy.sqlite "SELECT seq, event FROM journal ORDER BY seq" > events.jsonl
+```
+
+Every 10,000 events the journal is folded into a snapshot and the events before it are
+dropped, and deleting an account folds it at once, so that what the account was is not
+kept anywhere. The daily backups are therefore the history; the access log gives the
+time of each request.
+
+## Rate limits
+
+| Limit | Rule |
+|---|---|
+| Per login | after 5 failed passwords for the same login, each new attempt waits twice as long as the previous one, up to 15 minutes. Applies to any login string, existing or not, so it reveals nothing about which accounts exist. A passkey still signs in meanwhile; a success clears the count. |
+| Per address | requests that change state (`POST`, `PUT`, `DELETE`): 60 at once, refilled by one per second; beyond, `429` with `Retry-After`. |
+
+Both are in memory: a restart clears them. Add limits at the proxy for anything else.
+
+## Backups
+
+```sh
+akwaba-id backup /var/lib/akwaba-id/akwaba-id.sqlite /var/backups/akwaba-id/copy.sqlite
+```
+
+The copy is taken while the server runs (it does not block it), is private to its owner,
+never overwrites a file, and is opened and replayed before the command succeeds, so a
+copy that exists is a copy that loads. `deploy/backup.sh` does this daily and keeps 14
+copies.
+
+The database holds no secret: passwords are Argon2id hashes, client secrets and session
+cookies are stored as digests, passkeys as public keys. Back up the vault and the sealed
+signing keys too, once and separately: without them, the tokens already issued cannot be
+verified, and new ones would be signed by a new key.
+
+### Restore
+
+1. Stop the server.
+2. Replace the database file with the copy (and remove any `-wal` and `-shm` files next
+   to the old one).
+3. Start the server. It replays the journal; sessions and tokens issued after the copy
+   are gone, so those people sign in again.
+
+## Signing key rotation
+
+1. Create the new key: `akwaba-id gen-key signing-2.key.sealed --vault vault.json`
+   (`ES256` after the file name for a P-256 key).
+2. In the configuration, move the current `signing_key` into `retired_signing_keys` and
+   set `signing_key` to the new file. Restart.
+3. New tokens are signed with the new key; the JWKS publishes both, so tokens signed
+   before keep verifying.
+4. After the longest token lifetime (the refresh token's), remove the retired key from
+   the list and restart.
+
+Changing algorithm (EdDSA and ES256) is a rotation like any other.
+
+## Vault passphrase rotation
+
+```sh
+akwaba-id vault add-passphrase vault.json      # current, then new passphrase on stdin
+akwaba-id vault slots vault.json
+akwaba-id vault remove-passphrase vault.json <old slot>
+```
+
+The sealed keys do not change; only the slot holding the data key does.
+
+## Upgrades
+
+Before 1.0 the configuration format and the administration API may change between
+versions; read the changelog. The database schema is versioned and the server refuses a
+database it does not know rather than guess. Back up before upgrading.

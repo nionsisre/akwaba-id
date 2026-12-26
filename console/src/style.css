@@ -73,13 +73,22 @@ tr.editor td { background: var(--bg); }
 fieldset.field { border: 0; padding: 0; }
 label, legend { display: block; font-weight: 600; font-size: .9375rem; margin: 0 0 5px; padding: 0; }
 label.choice { display: flex; align-items: center; gap: 8px; font-weight: 400; min-height: 32px; }
-input:not([type=radio]), select {
+input:not([type=radio]):not([type=checkbox]), select, textarea {
   width: 100%; min-height: 48px; padding: 0 13px; font: inherit; color: var(--ink);
   background: var(--card); border: 1px solid var(--line); border-radius: 8px;
 }
-input[type=radio] { width: 20px; height: 20px; accent-color: var(--accent); }
+input[type=radio], input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
+textarea { padding: 10px 13px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .875rem; }
+.grid .wide { grid-column: 1 / -1; }
+.check { display: flex; align-items: center; gap: 8px; }
+.check label { margin: 0; font-weight: 400; }
+.uri { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .8125rem; overflow-wrap: anywhere; }
+.secret { margin: 0 0 21px; padding: 13px; border-radius: 8px; border-inline-start: 4px solid var(--ok); background: var(--ok-bg); color: var(--ok); }
+.secret p { display: flex; gap: 8px; margin: 0 0 8px; }
+.secret code { display: block; margin: 0 0 13px; padding: 8px 13px; border-radius: 6px; background: var(--card); color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; user-select: all; }
 .lang select { width: auto; min-height: 40px; }
-input:focus-visible, select:focus-visible { outline-offset: 0; border-color: var(--accent); }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 0; border-color: var(--accent); }
 .help { margin: 5px 0 0; font-size: .875rem; color: var(--muted); }
 .buttons { display: flex; gap: 8px; flex-wrap: wrap; align-self: end; }
 
@@ -104,3 +113,7 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 }
 @media (forced-colors: active) { .primary, .ghost, .danger, .tabs button { border: 1px solid ButtonText; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+code.scope{display:inline-block;margin-block:0 4px;margin-inline:0 6px;padding:1px 6px;border:1px solid var(--rule);border-radius:4px;font-size:.85em}
+.qr{display:block;width:min(240px,100%);height:auto;margin:8px 0 16px;border:1px solid var(--rule)}
+.codes{columns:2;padding:0;list-style:none;margin:12px 0}.codes li{margin-block:0 6px}

@@ -57,6 +57,10 @@ test these rules; Akwaba ID **proves** them.
 | Area | What you get |
 |---|---|
 | **Protocols** | OpenID Connect authorization code flow with PKCE `S256`, discovery, JWKS, userinfo, refresh token rotation with reuse detection, revocation (RFC 7009), `iss` in responses (RFC 9207), RFC 9700 hardening |
+| **Passkeys** | WebAuthn sign-in with fingerprint, face or device PIN, user verification required, only public keys stored, counters checked against cloned authenticators, `amr` in ID tokens; added from the console with the current password |
+| **Two-step sign-in** | Authenticator apps (TOTP, RFC 6238) after the password, secrets encrypted under a vault-sealed key, each code once, ten single-use recovery codes, per-account attempt limit, `amr` `otp` and `mfa` |
+| **Consent** | Third-party applications ask the person before their first sign-in, scope by scope; remembered, listed and withdrawn from the console; `prompt=consent`, `consent_required`; `userinfo` releases claims by the token's scopes |
+| **Account recovery** | Address confirmation and password reset by mail (SMTP over TLS), single-use links bound to the address, same answer whether or not an account exists, signed out everywhere after a reset |
 | **Single sign-on** | Browser sessions (`__Host-` cookie, only its SHA-256 stored), `prompt=none` and `prompt=login`, `max_age`, `auth_time` and `sid` in ID tokens, RP-Initiated Logout with confirmation when the request does not prove the session, sessions ended with the account's tokens |
 | **Client authentication** | Public clients, `client_secret_basic`, `private_key_jwt` (RFC 7523, with the 7523bis audience rule) |
 | **Sender-constrained tokens** | DPoP (RFC 9449) for access and public clients' refresh tokens |
@@ -66,6 +70,7 @@ test these rules; Akwaba ID **proves** them.
 | **Secrets at rest** | Built-in vault: XChaCha20-Poly1305 envelope, Argon2id passphrase slots, keys bound to their purpose |
 | **Administration** | Web console (Vue), command line client, JSON API, all decided by the model, applications included: registration, settings, secret rotation, retirement |
 | **Sign-in page** | Twelve languages including Arabic (right to left), dark mode, WCAG 2.2 AA contrast, server-rendered, works without JavaScript |
+| **Operations** | `/health`, Prometheus `/metrics`, JSON access log without queries or identifiers, per-login backoff and per-address rate limits, online verified backups, hardened systemd unit and distroless image |
 | **Storage** | SQLite journal (WAL, `synchronous=FULL`), state rebuilt by replay, nothing secret stored |
 
 <table>
@@ -89,7 +94,8 @@ $B run config.json
 ```
 
 Then open <http://127.0.0.1:8484/console/> and sign in as `admin`. The discovery
-document is at `/.well-known/openid-configuration`.
+document is at `/.well-known/openid-configuration`. For production (TLS proxy,
+monitoring, backups, key rotation), see [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 To keep the signing key encrypted, create a vault first and seal the key in it:
 
@@ -108,6 +114,8 @@ crates/tokens      signed tokens, keys, client assertions and DPoP proofs
 crates/server      HTTP server, journal, vault, sign-in pages, console, command line
 console/           source of the administration console (Vue, TypeScript)
 fuzz/              fuzz targets for the whole server and for token verification
+deploy/            systemd unit, container image, backup script
+docs/              operations guide
 ```
 
 ## Roadmap to 1.0
@@ -248,6 +256,51 @@ applied only if `authorize` accepts it for that account, and stored before the a
 An organization administrator sees and changes only its organization and cannot grant
 above its own rank, as the theorems state. Actions are JSON only, which a cross-site
 form cannot send.
+
+Passkeys (WebAuthn Level 3) need no secret on the server either: an account adds one
+from the console, after giving its current password (a stolen access token alone cannot
+plant one; a wrong password burns the token), and the server keeps the credential's
+public key, checked like a client key (Ed25519 or P-256, valid point). The sign-in page
+offers the passkey button when the browser supports it; the page stays a plain form
+without its small script (`passkey.js`, served by the server, no inline code). Each
+page carries its own challenge, used once; user verification is required; a signature
+counter that does not grow is refused as a possible clone; the user handle is an opaque
+digest, not the account number. The relying party is the issuer's host name, so
+passkeys need a domain name (or `localhost`), not an IP address. ID tokens say how the
+person signed in: `amr` is `pwd`, or `hwk` (a security key) or `swk` (a synced passkey)
+with `mfa`. The CBOR the browser sends is read by a strict decoder of about a hundred
+lines (definite lengths, bounded depth, no duplicate keys, no tags), not a general
+library; attestation is `none`, so no vendor certificate is trusted or needed.
+
+An application registered as third party (`consent`) shows a consent page after the
+sign-in: its name, and what it asks in words (who you are, your email, staying signed
+in) or by the scope's name for its own scopes. Only the browser session that signed in
+can answer, once. The answer is remembered per account and application; a request for
+a new scope, or `prompt=consent`, asks again, and `prompt=none` gets
+`consent_required` instead of a page. The person lists and withdraws consents in the
+console; withdrawing ends the application's refresh tokens. Access tokens carry their
+scopes (RFC 9068) and `userinfo` releases the email only for the `email` scope. Pages
+with a form tell the browser, in their CSP, that the form may lead to this server and
+to the application's registered address only.
+
+An account may add an authenticator app from the console (current password, then a QR
+code, then a first code that proves the app). Afterwards the password leads to a second
+page asking for the app's code. Unlike a passkey, a TOTP secret has to be kept by the
+server: it is encrypted with XChaCha20-Poly1305 under a key sealed in the vault
+(`akwaba-id gen-totp-key`) and bound to the account, so the database alone yields no
+secret. A code is accepted once (its time step must be later than the last one used),
+one step of clock drift either way. Ten recovery codes are shown once and stored as
+digests. Wrong codes count against the request (five, then it ends) and against the
+account across requests. Without a TOTP key in the configuration, apps are not offered.
+
+With mail configured, a new address receives a confirmation link, and the sign-in page
+offers "Forgot your password?". A reset link goes only to a confirmed address, works
+once and for 30 minutes, stops working if the address changes or a newer link is sent,
+and at most one is sent per minute. The reset page answers the same whether or not the
+login exists, before any mail is sent. Following a link changes nothing by itself: the
+page asks for a click (or the new password), so a mail scanner opening links does not
+spend them. After a reset the account is signed out everywhere. `userinfo` gives
+`email_verified` with the address.
 
 Applications live in the journal too. Those of the configuration are stored on first
 start; afterwards `POST /admin/apps` registers one (`public`, `secret` or `keys`; for

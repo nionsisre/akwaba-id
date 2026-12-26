@@ -140,6 +140,45 @@ impl Store {
         Ok(())
     }
 
+    /// A consistent copy of a database, taken while the server runs (SQLite `VACUUM
+    /// INTO`, a read transaction: writers are not blocked under WAL). The copy is a new
+    /// file, private to its owner; an existing file is refused.
+    pub fn backup(db: &str, out: &str) -> Result<(), String> {
+        if std::path::Path::new(out).exists() {
+            return Err(format!("{out}: already exists"));
+        }
+        create_private(out)?;
+        // `VACUUM INTO` wants a file that does not exist or is empty: the private one is.
+        let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("{db}: {e}"))?;
+        let v: Option<String> = conn
+            .query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("{db}: {e}"))?;
+        if v.as_deref() != Some(SCHEMA_VERSION) {
+            let _ = std::fs::remove_file(out);
+            return Err(format!("{db}: not an Akwaba ID database"));
+        }
+        let r = conn.execute("VACUUM INTO ?1", [out]).map(|_| ());
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(out);
+            return Err(format!("{out}: {e}"));
+        }
+        // The copy must load: same schema, every event readable.
+        Store::open(out).map(|_| ()).map_err(|e| {
+            let _ = std::fs::remove_file(out);
+            format!("{out}: the copy does not load: {e}")
+        })
+    }
+
+    /// The database answers (for the health check).
+    pub fn ping(&self) -> Result<(), String> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM meta", [], |r| r.get::<_, i64>(0))
+            .map(|_| ())
+            .map_err(err)
+    }
+
     pub fn needs_compaction(&self) -> bool {
         self.since_snapshot >= COMPACT_EVERY
     }
@@ -212,6 +251,10 @@ mod tests {
                 scope: "openid".into(),
                 expires_at: 1000 + i,
                 attempts: 0,
+                passkey_challenge: None,
+                force_consent: false,
+                consent_sid: None,
+                second_factor_for: None,
             },
         }
     }
@@ -256,5 +299,31 @@ mod tests {
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{ext}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn backup_is_a_loadable_private_copy() {
+        let dir = std::env::temp_dir().join(format!("akwaba-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, out) = (dir.join("a.sqlite"), dir.join("b.sqlite"));
+        let (db, out) = (db.to_str().unwrap(), out.to_str().unwrap());
+        let (mut s, _, _) = Store::open(db).unwrap();
+        s.append(&[Event::Purge { now: 7 }]).unwrap();
+        Store::backup(db, out).unwrap();
+        let (_, _, empty) = Store::open(out).unwrap();
+        assert!(!empty, "the events are in the copy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(out).unwrap().permissions().mode();
+            assert_eq!(m & 0o077, 0, "private to its owner");
+        }
+        assert!(Store::backup(db, out).is_err(), "never overwrites");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

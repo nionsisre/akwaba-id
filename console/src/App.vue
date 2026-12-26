@@ -10,6 +10,10 @@ import Accounts from './views/Accounts.vue'
 import Apps from './views/Apps.vue'
 import Roles from './views/Roles.vue'
 import Password from './views/Password.vue'
+import Passkeys from './views/Passkeys.vue'
+import Consents from './views/Consents.vue'
+import Email from './views/Email.vue'
+import Totp from './views/Totp.vue'
 
 const { t, locale } = useI18n()
 const phase = ref<'loading' | 'out' | 'in'>('loading')
@@ -113,7 +117,7 @@ function ended() {
         <Accounts v-if="tab === 'accounts'" :state="state" :reload="reload" @ended="ended" />
         <Apps v-else-if="tab === 'apps'" :state="state" :reload="reload" @ended="ended" />
         <Roles v-else-if="tab === 'roles'" :state="state" :reload="reload" @ended="ended" />
-        <Password v-else @ended="ended" />
+        <template v-else><Password @ended="ended" /><Email @ended="ended" /><Passkeys @ended="ended" /><Totp @ended="ended" /><Consents @ended="ended" /></template>
       </template>
       <p class="proof">{{ t('app.proof') }}</p>
     </template>

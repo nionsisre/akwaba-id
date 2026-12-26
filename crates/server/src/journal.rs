@@ -25,6 +25,18 @@ pub struct Pending {
     pub scope: String,
     pub expires_at: u64,
     pub attempts: u32,
+    /// WebAuthn challenge of the page (base64url), for signing in with a passkey.
+    #[serde(default)]
+    pub passkey_challenge: Option<String>,
+    /// The password was right; the account's authenticator app code is awaited.
+    #[serde(default)]
+    pub second_factor_for: Option<u64>,
+    /// `prompt=consent`: ask even if the scopes were allowed before.
+    #[serde(default)]
+    pub force_consent: bool,
+    /// Awaiting consent: the session (`sid`) that signed in, which alone may answer.
+    #[serde(default)]
+    pub consent_sid: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +48,8 @@ pub struct CodeMeta {
     pub auth_time: Option<u64>,
     #[serde(default)]
     pub sid: Option<String>,
+    #[serde(default)]
+    pub amr: Vec<String>,
 }
 
 /// A registered application, as stored: its public settings and, for a confidential
@@ -54,6 +68,45 @@ pub struct AppRec {
     pub exchange_to: Vec<String>,
     #[serde(default)]
     pub post_logout_redirect_uris: Vec<String>,
+    /// Ask the person's consent before the first sign-in (a third-party application).
+    #[serde(default)]
+    pub consent: bool,
+}
+
+/// Scopes an account allowed an application, and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Consent {
+    pub scopes: Vec<String>,
+    pub at: u64,
+}
+
+/// Key of a grant in `Mem::grants`.
+pub fn grant_key(user_id: u64, client_id: &str) -> String {
+    format!("{user_id} {client_id}")
+}
+
+/// A passkey (WebAuthn credential) of an account: its public key only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passkey {
+    pub user_id: u64,
+    /// Public key, canonical JWK.
+    pub jwk: serde_json::Value,
+    pub sign_count: u32,
+    /// Name given by the person, to tell their passkeys apart.
+    pub name: String,
+    pub created: u64,
+    #[serde(default)]
+    pub last_used: Option<u64>,
+    /// May be synchronized across devices (a synced passkey rather than a security key).
+    pub backup_eligible: bool,
+}
+
+/// A WebAuthn challenge issued by the server, used once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Challenge {
+    /// Registration: the account enrolling; sign-in: none (any passkey may answer).
+    pub user_id: Option<u64>,
+    pub expires_at: u64,
 }
 
 /// A browser session (single sign-on), keyed by the SHA-256 of its cookie.
@@ -64,6 +117,10 @@ pub struct Session {
     pub sid: String,
     pub auth_time: u64,
     pub expires_at: u64,
+    /// How the person authenticated (RFC 8176): `pwd`, or `user` and `hwk`/`swk` for a
+    /// passkey with user verification.
+    #[serde(default)]
+    pub amr: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +150,44 @@ pub struct Cred {
     /// Argon2id hash in PHC format.
     pub password_hash: String,
     pub email: Option<String>,
+    /// The person proved they receive mail at `email`.
+    #[serde(default)]
+    pub email_verified: bool,
+}
+
+/// An authenticator app of an account (TOTP): its secret, encrypted (see `totp`), the
+/// last time step used, and the digests of its unused recovery codes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totp {
+    pub sealed: String,
+    pub last_step: u64,
+    pub created: u64,
+    pub recovery: Vec<String>,
+}
+
+/// An authenticator app being added: its secret until the first code proves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpEnroll {
+    pub sealed: String,
+    pub expires_at: u64,
+}
+
+/// What a mailed link is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Purpose {
+    VerifyEmail,
+    ResetPassword,
+}
+
+/// A link sent by mail, by SHA-256 of its token: single use, short-lived, bound to the
+/// account and to the address it was sent to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailToken {
+    pub user_id: u64,
+    pub purpose: Purpose,
+    pub email: String,
+    pub created: u64,
+    pub expires_at: u64,
 }
 
 /// The whole mutable state of the server.
@@ -120,6 +215,23 @@ pub struct Mem {
     /// Registered applications by `client_id`.
     #[serde(default)]
     pub apps: HashMap<String, AppRec>,
+    /// Passkeys by credential identifier (base64url).
+    #[serde(default)]
+    pub passkeys: HashMap<String, Passkey>,
+    /// Outstanding WebAuthn challenges by SHA-256.
+    #[serde(default)]
+    pub challenges: HashMap<String, Challenge>,
+    /// Consents, by `grant_key`.
+    #[serde(default)]
+    pub grants: HashMap<String, Consent>,
+    /// Outstanding mailed links.
+    #[serde(default)]
+    pub mail_tokens: HashMap<String, MailToken>,
+    /// Authenticator apps, by account.
+    #[serde(default)]
+    pub totp: HashMap<u64, Totp>,
+    #[serde(default)]
+    pub totp_enroll: HashMap<u64, TotpEnroll>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +327,78 @@ pub enum Event {
     AppDrop {
         client_id: String,
     },
+    PasskeyAdd {
+        id: String,
+        p: Passkey,
+    },
+    /// A sign-in with the passkey: its new counter.
+    PasskeyUsed {
+        id: String,
+        sign_count: u32,
+        at: u64,
+    },
+    PasskeyDrop {
+        id: String,
+    },
+    ChallengeNew {
+        key: String,
+        c: Challenge,
+    },
+    ChallengeDrop {
+        key: String,
+    },
+    /// The account allowed these scopes to the application (added to earlier ones).
+    GrantSet {
+        user_id: u64,
+        client_id: String,
+        scopes: Vec<String>,
+        at: u64,
+    },
+    /// A link was mailed; an earlier one of the same account and purpose stops working.
+    MailTokenNew {
+        key: String,
+        t: MailToken,
+    },
+    MailTokenDrop {
+        key: String,
+    },
+    /// The password was right for this request; its second factor is awaited.
+    PendingSecondFactor {
+        key: String,
+        user_id: u64,
+    },
+    TotpEnrollNew {
+        user_id: u64,
+        e: TotpEnroll,
+    },
+    /// The app is added (the enrollment ends).
+    TotpSet {
+        user_id: u64,
+        t: Totp,
+    },
+    /// A code of this step signed in: no code of this step or before is accepted again.
+    TotpUsed {
+        user_id: u64,
+        step: u64,
+    },
+    /// A recovery code was used up.
+    TotpRecoveryUsed {
+        user_id: u64,
+        digest: String,
+    },
+    TotpDrop {
+        user_id: u64,
+    },
+    /// The account proved it receives mail at `email` (ignored if the address changed).
+    EmailVerified {
+        user_id: u64,
+        email: String,
+    },
+    /// The account withdrew its consent: the application's refresh tokens go too.
+    GrantDrop {
+        user_id: u64,
+        client_id: String,
+    },
 }
 
 /// How long a spent code is remembered after its expiry, to detect late replays.
@@ -237,9 +421,15 @@ pub fn apply(m: &mut Mem, ev: &Event) {
                 m.refresh.retain(|_, r| r.user_id != *target);
                 m.sessions.retain(|_, s| s.user_id != *target);
             }
-            // A deleted account keeps no way to sign in.
+            // A deleted account keeps no way to sign in: no password, no passkey.
             if let Action::DeleteUser { target } = act {
                 m.accounts.retain(|_, c| c.user_id != *target);
+                m.passkeys.retain(|_, p| p.user_id != *target);
+                let prefix = format!("{target} ");
+                m.grants.retain(|k, _| !k.starts_with(&prefix));
+                m.mail_tokens.retain(|_, t| t.user_id != *target);
+                m.totp.remove(target);
+                m.totp_enroll.remove(target);
             }
         }
         Event::PendingNew { key, p } => {
@@ -292,6 +482,10 @@ pub fn apply(m: &mut Mem, ev: &Event) {
         Event::AccountSet { login, cred } => {
             m.accounts
                 .retain(|l, c| c.user_id != cred.user_id || l == login);
+            // Links mailed to another address than the account's now stop working.
+            m.mail_tokens.retain(|_, t| {
+                t.user_id != cred.user_id || cred.email.as_deref() == Some(t.email.as_str())
+            });
             m.accounts.insert(login.clone(), cred.clone());
         }
         Event::AssertionUsed { key, exp } => {
@@ -306,10 +500,97 @@ pub fn apply(m: &mut Mem, ev: &Event) {
         Event::AppSet { client_id, rec } => {
             m.apps.insert(client_id.clone(), rec.clone());
         }
+        Event::PasskeyAdd { id, p } => {
+            m.passkeys.insert(id.clone(), p.clone());
+        }
+        Event::PasskeyUsed { id, sign_count, at } => {
+            if let Some(p) = m.passkeys.get_mut(id) {
+                p.sign_count = *sign_count;
+                p.last_used = Some(*at);
+            }
+        }
+        Event::PasskeyDrop { id } => {
+            m.passkeys.remove(id);
+        }
+        Event::ChallengeNew { key, c } => {
+            m.challenges.insert(key.clone(), c.clone());
+        }
+        Event::ChallengeDrop { key } => {
+            m.challenges.remove(key);
+        }
+        Event::GrantSet {
+            user_id,
+            client_id,
+            scopes,
+            at,
+        } => {
+            let g = m
+                .grants
+                .entry(grant_key(*user_id, client_id))
+                .or_insert(Consent {
+                    scopes: Vec::new(),
+                    at: *at,
+                });
+            for s in scopes {
+                if !g.scopes.contains(s) {
+                    g.scopes.push(s.clone());
+                }
+            }
+            g.scopes.sort();
+            g.at = *at;
+        }
+        Event::MailTokenNew { key, t } => {
+            m.mail_tokens
+                .retain(|_, o| o.user_id != t.user_id || o.purpose != t.purpose);
+            m.mail_tokens.insert(key.clone(), t.clone());
+        }
+        Event::MailTokenDrop { key } => {
+            m.mail_tokens.remove(key);
+        }
+        Event::PendingSecondFactor { key, user_id } => {
+            if let Some(p) = m.pending.get_mut(key) {
+                p.second_factor_for = Some(*user_id);
+            }
+        }
+        Event::TotpEnrollNew { user_id, e } => {
+            m.totp_enroll.insert(*user_id, e.clone());
+        }
+        Event::TotpSet { user_id, t } => {
+            m.totp_enroll.remove(user_id);
+            m.totp.insert(*user_id, t.clone());
+        }
+        Event::TotpUsed { user_id, step } => {
+            if let Some(t) = m.totp.get_mut(user_id) {
+                t.last_step = t.last_step.max(*step);
+            }
+        }
+        Event::TotpRecoveryUsed { user_id, digest } => {
+            if let Some(t) = m.totp.get_mut(user_id) {
+                t.recovery.retain(|d| d != digest);
+            }
+        }
+        Event::TotpDrop { user_id } => {
+            m.totp.remove(user_id);
+            m.totp_enroll.remove(user_id);
+        }
+        Event::EmailVerified { user_id, email } => {
+            for c in m.accounts.values_mut() {
+                if c.user_id == *user_id && c.email.as_deref() == Some(email.as_str()) {
+                    c.email_verified = true;
+                }
+            }
+        }
+        Event::GrantDrop { user_id, client_id } => {
+            m.grants.remove(&grant_key(*user_id, client_id));
+            m.refresh
+                .retain(|_, r| r.user_id != *user_id || r.client_id != *client_id);
+        }
         Event::AppDrop { client_id } => {
             m.apps.remove(client_id);
             m.refresh.retain(|_, r| r.client_id != *client_id);
             m.pending.retain(|_, p| p.client_id != *client_id);
+            let suffix = format!(" {client_id}");
+            m.grants.retain(|k, _| !k.ends_with(&suffix));
             for a in m.apps.values_mut() {
                 a.exchange_to.retain(|t| t != client_id);
             }
@@ -352,6 +633,9 @@ fn purge(m: &mut Mem, now: u64) {
     m.codes.purge(now, SPENT_CODE_MEMORY);
     m.pending.retain(|_, x| x.expires_at > now);
     m.sessions.retain(|_, s| s.expires_at > now);
+    m.challenges.retain(|_, c| c.expires_at > now);
+    m.mail_tokens.retain(|_, t| t.expires_at > now);
+    m.totp_enroll.retain(|_, e| e.expires_at > now);
     // Kept past the expiry by the tolerated skew, while the assertion could still pass.
     m.assertions
         .retain(|_, exp| *exp + tokens::ASSERTION_SKEW > now);

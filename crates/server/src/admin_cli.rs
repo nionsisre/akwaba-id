@@ -18,10 +18,17 @@ usage: akwaba-id admin [--issuer URL] [--token-file FILE] [--json] COMMAND
   invite --id N (--org O | --central) --level L  add an account to the model
   delete-user --user N
   revoke-tokens --user N                         sign an account out everywhere
+  reset-factors --user N                         remove its authenticator app and passkeys
   enable-app --org O --client C | disable-app --org O --client C
   grant --user N --client C --rank R | revoke-role --user N --client C --rank R
   set-credentials --user N --login L [--email E] password on standard input
   passwd                                         your own password: current then new on stdin
+  register-app --client-id ID --kind public|secret|keys --redirect-uris U1,U2
+               [--post-logout-uris U1,U2] [--exchange-to ID1,ID2] [--jwks-file FILE]
+               [--consent]                       a secret is generated and printed once;
+                                                 --consent: a third-party application
+  update-app --client-id ID (same settings) [--rotate-secret]
+  retire-app --client-id ID                      with its enablements, roles and tokens
 environment: AKWABA_ID_ISSUER, AKWABA_ID_TOKEN_FILE";
 
 struct Opts {
@@ -43,7 +50,7 @@ fn flags(args: &[String]) -> Result<Vec<(String, String)>, String> {
         let name = a
             .strip_prefix("--")
             .ok_or_else(|| format!("unexpected argument {a}"))?;
-        if name == "central" {
+        if name == "central" || name == "rotate-secret" || name == "consent" {
             out.push((name.into(), String::new()));
             continue;
         }
@@ -78,11 +85,91 @@ impl Flags {
     }
 }
 
-/// The request for a command: path and JSON body (`None` for `GET /admin/state`).
-fn request(cmd: &str, args: &[String]) -> Result<(&'static str, Option<Value>), String> {
+/// A request of the administration API.
+#[derive(Debug, PartialEq)]
+struct Req {
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+}
+
+fn post(path: &str, body: Value) -> Req {
+    Req {
+        method: "POST",
+        path: path.into(),
+        body: Some(body),
+    }
+}
+
+fn list(v: Option<String>) -> Vec<String> {
+    v.map(|x| {
+        x.split(',')
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Settings of `register-app` and `update-app`.
+fn app_settings(f: &mut Flags) -> Result<Value, String> {
+    let kind = f.take("kind").ok_or("--kind is required")?;
+    let jwks: Vec<Value> = match f.take("jwks-file") {
+        None => Vec::new(),
+        Some(path) => {
+            let t = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            let v: Value = serde_json::from_str(&t).map_err(|e| format!("{path}: {e}"))?;
+            match v.get("keys").cloned().unwrap_or(v) {
+                Value::Array(a) => a,
+                one @ Value::Object(_) => vec![one],
+                _ => return Err(format!("{path}: a JWK or a JWK Set is expected")),
+            }
+        }
+    };
+    Ok(json!({
+        "kind": kind,
+        "redirect_uris": list(f.take("redirect-uris")),
+        "post_logout_redirect_uris": list(f.take("post-logout-uris")),
+        "exchange_to": list(f.take("exchange-to")),
+        "jwks": jwks,
+        "consent": f.take("consent").is_some(),
+    }))
+}
+
+/// The request for a command.
+fn request(cmd: &str, args: &[String]) -> Result<Req, String> {
     let mut f = Flags(flags(args)?);
     let r = match cmd {
-        "state" => ("/admin/state", None),
+        "state" => Req {
+            method: "GET",
+            path: "/admin/state".into(),
+            body: None,
+        },
+        "register-app" => {
+            let id = f.take("client-id").ok_or("--client-id is required")?;
+            let mut b = app_settings(&mut f)?;
+            b["client_id"] = json!(id);
+            post("/admin/apps", b)
+        }
+        "update-app" => {
+            let id = f.take("client-id").ok_or("--client-id is required")?;
+            let mut b = app_settings(&mut f)?;
+            b["rotate_secret"] = json!(f.take("rotate-secret").is_some());
+            Req {
+                method: "PUT",
+                path: format!("/admin/apps/{}", path_segment(&id)),
+                body: Some(b),
+            }
+        }
+        "retire-app" => {
+            let id = f.take("client-id").ok_or("--client-id is required")?;
+            Req {
+                method: "DELETE",
+                path: format!("/admin/apps/{}", path_segment(&id)),
+                body: None,
+            }
+        }
         "invite" => {
             let id = f.num("id")?;
             let scope = match (f.take("org"), f.take("central")) {
@@ -93,18 +180,19 @@ fn request(cmd: &str, args: &[String]) -> Result<(&'static str, Option<Value>), 
                 _ => return Err("give exactly one of --org O and --central".into()),
             };
             let level = f.num("level")?;
-            (
+            post(
                 "/admin/actions",
-                Some(json!({ "Invite": { "id": id, "scope": scope, "level": level } })),
+                json!({ "Invite": { "id": id, "scope": scope, "level": level } }),
             )
         }
-        "delete-user" => (
+        "delete-user" => post(
             "/admin/actions",
-            Some(json!({ "DeleteUser": { "target": f.num("user")? } })),
+            json!({ "DeleteUser": { "target": f.num("user")? } }),
         ),
-        "revoke-tokens" => (
+        "reset-factors" => post("/admin/factors/reset", json!({ "user_id": f.num("user")? })),
+        "revoke-tokens" => post(
             "/admin/actions",
-            Some(json!({ "RevokeTokens": { "target": f.num("user")? } })),
+            json!({ "RevokeTokens": { "target": f.num("user")? } }),
         ),
         "enable-app" | "disable-app" => {
             let a = if cmd == "enable-app" {
@@ -112,9 +200,9 @@ fn request(cmd: &str, args: &[String]) -> Result<(&'static str, Option<Value>), 
             } else {
                 "DisableApp"
             };
-            (
+            post(
                 "/admin/actions",
-                Some(json!({ a: { "org": f.num("org")?, "client": f.num("client")? } })),
+                json!({ a: { "org": f.num("org")?, "client": f.num("client")? } }),
             )
         }
         "grant" | "revoke-role" => {
@@ -124,7 +212,7 @@ fn request(cmd: &str, args: &[String]) -> Result<(&'static str, Option<Value>), 
                 "RevokeRole"
             };
             let b = json!({ a: { "target": f.num("user")?, "client": f.num("client")?, "rank": f.num("rank")? } });
-            ("/admin/actions", Some(b))
+            post("/admin/actions", b)
         }
         "set-credentials" => {
             let user = f.num("user")?;
@@ -133,20 +221,33 @@ fn request(cmd: &str, args: &[String]) -> Result<(&'static str, Option<Value>), 
             let pw = read_lines(1)?.remove(0);
             let b =
                 json!({ "user_id": user, "login": login, "email": email, "password": pw.as_str() });
-            ("/admin/credentials", Some(b))
+            post("/admin/credentials", b)
         }
         "passwd" => {
             let mut p = read_lines(2)?;
             let (cur, new) = (p.remove(0), p.remove(0));
-            (
+            post(
                 "/account/password",
-                Some(json!({ "current_password": cur.as_str(), "new_password": new.as_str() })),
+                json!({ "current_password": cur.as_str(), "new_password": new.as_str() }),
             )
         }
         _ => return Err(format!("unknown command {cmd}")),
     };
     f.done()?;
     Ok(r)
+}
+
+/// A client identifier as one path segment, percent-encoded.
+fn path_segment(id: &str) -> String {
+    id.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 fn read_lines(n: usize) -> Result<Vec<Zeroizing<String>>, String> {
@@ -286,6 +387,15 @@ fn print_state(v: &Value) {
             apps.join(", ")
         }
     );
+    println!("\n{:>6}  {:<8} application", "number", "kind");
+    for a in v["apps"].as_array().into_iter().flatten() {
+        println!(
+            "{:>6}  {:<8} {}",
+            a["num"],
+            a["kind"].as_str().unwrap_or("?"),
+            a["client_id"].as_str().unwrap_or("?")
+        );
+    }
     let roles: Vec<String> = v["app_roles"]
         .as_array()
         .into_iter()
@@ -308,7 +418,7 @@ pub fn run(args: &[String]) -> i32 {
         Ok(x) => x,
         Err(e) => return fail(1, &e),
     };
-    let (path, body) = match request(&cmd, &rest) {
+    let req = match request(&cmd, &rest) {
         Ok(x) => x,
         Err(e) => return fail(1, &format!("{e}\n{USAGE}")),
     };
@@ -322,17 +432,25 @@ pub fn run(args: &[String]) -> i32 {
         .timeout_global(Some(std::time::Duration::from_secs(30)))
         .build()
         .into();
-    let url = format!("{}{path}", o.issuer);
+    let url = format!("{}{}", o.issuer, req.path);
     let auth = Zeroizing::new(format!("Bearer {}", o.token.as_str()));
-    let sent = match &body {
-        None => agent
+    let sent = match (req.method, &req.body) {
+        ("GET", _) => agent
             .get(&url)
             .header("Authorization", auth.as_str())
             .call(),
-        Some(b) => agent
-            .post(&url)
+        ("DELETE", _) => agent
+            .delete(&url)
+            .header("Authorization", auth.as_str())
+            .call(),
+        ("PUT", Some(b)) => agent
+            .put(&url)
             .header("Authorization", auth.as_str())
             .send_json(b),
+        (_, b) => agent
+            .post(&url)
+            .header("Authorization", auth.as_str())
+            .send_json(b.clone().unwrap_or(Value::Null)),
     };
     let mut resp = match sent {
         Ok(r) => r,
@@ -343,8 +461,19 @@ pub fn run(args: &[String]) -> i32 {
     if status == 200 {
         if o.json {
             println!("{v}");
-        } else if path == "/admin/state" {
+        } else if req.path == "/admin/state" {
             print_state(&v);
+        } else if let Some(secret) = v["client_secret"].as_str() {
+            println!(
+                "done: application {} is number {}",
+                v["client_id"], v["num"]
+            );
+            println!("client secret, shown only now: {secret}");
+        } else if v.get("num").is_some() {
+            println!(
+                "done: application {} is number {}",
+                v["client_id"], v["num"]
+            );
         } else {
             println!("done");
         }
@@ -379,24 +508,93 @@ mod tests {
 
     #[test]
     fn requests() {
-        let (p, b) = request("invite", &s(&["--id", "7", "--org", "3", "--level", "2"])).unwrap();
-        assert_eq!(p, "/admin/actions");
+        let r = request("invite", &s(&["--id", "7", "--org", "3", "--level", "2"])).unwrap();
+        assert_eq!((r.method, r.path.as_str()), ("POST", "/admin/actions"));
         assert_eq!(
-            b.unwrap(),
+            r.body.unwrap(),
             json!({ "Invite": { "id": 7, "scope": { "Org": 3 }, "level": 2 } })
         );
-        let (_, b) = request("invite", &s(&["--id", "1", "--central", "--level", "0"])).unwrap();
+        let b = request("invite", &s(&["--id", "1", "--central", "--level", "0"]))
+            .unwrap()
+            .body;
         assert_eq!(b.unwrap()["Invite"]["scope"], "Central");
-        let (_, b) = request(
+        let b = request(
             "grant",
             &s(&["--user", "4", "--client", "1", "--rank", "2"]),
         )
-        .unwrap();
+        .unwrap()
+        .body;
         assert_eq!(
             b.unwrap(),
             json!({ "GrantRole": { "target": 4, "client": 1, "rank": 2 } })
         );
-        assert_eq!(request("state", &[]).unwrap(), ("/admin/state", None));
+        let st = request("state", &[]).unwrap();
+        assert_eq!(
+            (st.method, st.path.as_str(), st.body),
+            ("GET", "/admin/state", None)
+        );
+        // Applications.
+        let r = request(
+            "register-app",
+            &s(&[
+                "--client-id",
+                "my app",
+                "--kind",
+                "public",
+                "--redirect-uris",
+                "https://a.example/cb, com.example.app:/cb",
+            ]),
+        )
+        .unwrap();
+        assert_eq!((r.method, r.path.as_str()), ("POST", "/admin/apps"));
+        let b = r.body.unwrap();
+        assert_eq!(b["client_id"], "my app");
+        assert_eq!(
+            b["redirect_uris"],
+            json!(["https://a.example/cb", "com.example.app:/cb"])
+        );
+        let r = request(
+            "update-app",
+            &s(&[
+                "--client-id",
+                "my app/x",
+                "--kind",
+                "secret",
+                "--redirect-uris",
+                "https://a.example/cb",
+                "--rotate-secret",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            (r.method, r.path.as_str()),
+            ("PUT", "/admin/apps/my%20app%2Fx")
+        );
+        let b = r.body.unwrap();
+        assert_eq!(
+            (b["rotate_secret"].clone(), b["consent"].clone()),
+            (json!(true), json!(false))
+        );
+        let r = request(
+            "register-app",
+            &s(&[
+                "--client-id",
+                "p",
+                "--kind",
+                "public",
+                "--redirect-uris",
+                "https://a.example/cb",
+                "--consent",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(r.body.unwrap()["consent"], true);
+        let r = request("retire-app", &s(&["--client-id", "web"])).unwrap();
+        assert_eq!(
+            (r.method, r.path.as_str(), r.body),
+            ("DELETE", "/admin/apps/web", None)
+        );
+        assert!(request("register-app", &s(&["--client-id", "x"])).is_err());
         assert!(
             request(
                 "invite",

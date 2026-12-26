@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod webauthn;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -421,6 +423,38 @@ impl ClientKey {
         Ok(Self { alg, kid, public })
     }
 
+    /// A WebAuthn signature over `msg`: DER-encoded ECDSA for P-256 (WebAuthn 6.5.6),
+    /// raw 64 bytes for Ed25519, checked strictly.
+    pub(crate) fn verify_webauthn(&self, msg: &[u8], sig: &[u8]) -> bool {
+        let raw = |s: &str| URL_SAFE_NO_PAD.decode(s).ok();
+        match &self.public {
+            Public::Okp { x } => {
+                let (Some(x), Ok(sig)) = (raw(x), ed25519_dalek::Signature::from_slice(sig)) else {
+                    return false;
+                };
+                let Ok(x) = <[u8; 32]>::try_from(x.as_slice()) else {
+                    return false;
+                };
+                ed25519_dalek::VerifyingKey::from_bytes(&x)
+                    .is_ok_and(|k| k.verify_strict(msg, &sig).is_ok())
+            }
+            Public::Ec { x, y } => {
+                use p256::ecdsa::signature::Verifier;
+                let (Some(x), Some(y)) = (raw(x), raw(y)) else {
+                    return false;
+                };
+                let sec1 = [&[4u8][..], &x, &y].concat();
+                let (Ok(k), Ok(sig)) = (
+                    p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1),
+                    p256::ecdsa::Signature::from_der(sig),
+                ) else {
+                    return false;
+                };
+                k.verify(msg, &sig).is_ok()
+            }
+        }
+    }
+
     /// RFC 7638 thumbprint, whatever `kid` the JWK itself carried.
     pub fn kid(&self) -> &str {
         &self.kid
@@ -631,6 +665,9 @@ pub struct IdClaims {
     /// Session identifier (OpenID Connect Front-Channel and Back-Channel Logout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
+    /// Authentication methods (RFC 8176).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amr: Vec<String>,
 }
 
 /// Claims of an access token: the application ranks come from the authorization
@@ -644,6 +681,9 @@ pub struct AccessClaims {
     pub iat: u64,
     pub jti: String,
     pub ranks: Vec<u64>,
+    /// Scopes granted, space separated (RFC 9068, 2.2.3); `userinfo` releases claims by them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
     /// Key the token is bound to (RFC 9449, 6): only its holder can present it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cnf: Option<Cnf>,
@@ -690,7 +730,7 @@ pub fn discovery(issuer: &str, alg: Alg) -> Value {
         "revocation_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256"],
         "dpop_signing_alg_values_supported": ["EdDSA", "ES256"],
         "scopes_supported": ["openid", "profile", "email"],
-        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "auth_time", "sid", "email"],
+        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "auth_time", "sid", "amr", "email", "email_verified"],
         "authorization_response_iss_parameter_supported": true
     })
 }
@@ -727,6 +767,7 @@ mod tests {
             iat: now(),
             jti: "t1".into(),
             ranks: vec![1],
+            scope: "openid".into(),
             cnf: None,
             act: None,
         }
@@ -821,6 +862,7 @@ mod tests {
             nonce: Some("n-0S6_WzA2Mj".into()),
             auth_time: None,
             sid: None,
+            amr: vec![],
         };
         let t = ks.sign(&c).unwrap();
         let back: IdClaims = ks.verify(&t, ISS, "app-100").unwrap();

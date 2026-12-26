@@ -1,0 +1,50 @@
+# systemd unit for Akwaba ID. Install the binary in /usr/local/bin, the configuration in
+# /etc/akwaba-id/config.json, and give the vault passphrase as a credential:
+#   systemd-creds encrypt --name=vault-passphrase passphrase.txt /etc/akwaba-id/vault-passphrase.cred
+# then set "passphrase_file": "/run/credentials/akwaba-id.service/vault-passphrase" in the
+# configuration's vault section.
+[Unit]
+Description=Akwaba ID identity provider
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/akwaba-id run /etc/akwaba-id/config.json
+LoadCredentialEncrypted=vault-passphrase:/etc/akwaba-id/vault-passphrase.cred
+DynamicUser=yes
+StateDirectory=akwaba-id
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/akwaba-id
+Restart=on-failure
+RestartSec=2s
+
+# Hardening: the server needs its state directory and the network, nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

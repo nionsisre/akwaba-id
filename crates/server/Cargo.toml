@@ -26,8 +26,15 @@ zeroize = "1"
 # Command line client of the administration API (HTTPS with rustls and ring).
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Password reset and address verification mail (SMTP with STARTTLS or TLS, rustls).
+# Codes of authenticator apps (RFC 6238 uses HMAC-SHA-1), and the QR code to enroll one.
+hmac = "0.13"
+sha1 = "0.11"
+qrcode = { version = "0.14", default-features = false }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots", "hostname"] }
 
 [dev-dependencies]
+akwaba-id-tokens = { path = "../tokens", features = ["soft-authenticator"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 getrandom = "0.4"

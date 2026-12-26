@@ -16,6 +16,9 @@
 //! akwaba-id vault remove-passphrase <vault> <slot>
 //!                                    remove a slot (a passphrase of another slot on stdin)
 //! akwaba-id vault slots <vault>      list the slots (passphrase on stdin)
+//! akwaba-id gen-totp-key <file> --vault <vault>
+//!                                    key encrypting authenticator app secrets, sealed
+//! akwaba-id backup <database> <file> consistent copy of the database, while it runs
 //! akwaba-id admin ...                administration API client (`akwaba-id admin` for help)
 //! ```
 //!
@@ -59,6 +62,19 @@ struct FileConfig {
     /// Lifetime of a browser session (single sign-on), in seconds; 8 hours by default.
     #[serde(default = "d_session")]
     session_ttl: u64,
+    /// Reverse proxies in front of the server, whose `X-Forwarded-For` is believed.
+    #[serde(default)]
+    trusted_proxies: Vec<std::net::IpAddr>,
+    /// Bearer token of `/metrics` (at least 32 characters); absent, no `/metrics`.
+    #[serde(default)]
+    metrics_token: Option<String>,
+    /// One JSON line per request on standard error; on by default.
+    #[serde(default = "d_true")]
+    access_log: bool,
+    /// Outgoing mail; absent, no password reset or address verification.
+    smtp: Option<FileSmtp>,
+    /// Sealed key of authenticator app secrets (`gen-totp-key`); absent, no TOTP.
+    totp_key: Option<String>,
     clients: Vec<FileClient>,
     accounts: Vec<FileAccount>,
     #[serde(default)]
@@ -69,6 +85,21 @@ struct FileConfig {
     admin: Option<FileAdmin>,
     /// Vault that sealed the signing keys; absent, key files are read as they are.
     vault: Option<FileVault>,
+}
+
+/// Outgoing mail, for password reset and address verification.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSmtp {
+    host: String,
+    /// 465 for `tls`, 587 for `starttls` by default.
+    port: Option<u16>,
+    security: server::mail::Security,
+    username: Option<String>,
+    /// File holding the password (for instance a systemd credential).
+    password_file: Option<String>,
+    /// `Akwaba ID <id@example.com>`.
+    from: String,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +152,9 @@ struct FileClient {
     /// Where people may be sent back after logout.
     #[serde(default)]
     post_logout_redirect_uris: Vec<String>,
+    /// A third-party application: ask the person's consent.
+    #[serde(default)]
+    consent: bool,
 }
 
 #[derive(Deserialize)]
@@ -222,7 +256,7 @@ fn vault_command(args: &[String]) -> Result<(), String> {
 
 const USAGE: &str = "usage: akwaba-id run <config.json> | hash-password | secret-digest | admin ... \
 | gen-key <file> [EdDSA|ES256] [--vault <vault>] | vault init <vault> | vault seal <vault> <key> <sealed> \
-| vault add-passphrase <vault> | vault remove-passphrase <vault> <slot> | vault slots <vault>";
+| vault add-passphrase <vault> | vault remove-passphrase <vault> <slot> | vault slots <vault> | backup <database> <file> | gen-totp-key <file> --vault <vault>";
 
 fn stdin_line() -> Result<String, String> {
     let mut s = String::new();
@@ -232,9 +266,18 @@ fn stdin_line() -> Result<String, String> {
     Ok(s.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+fn d_true() -> bool {
+    true
+}
+
 fn load(path: &str) -> Result<(App, String), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let f: FileConfig = serde_json::from_str(&raw).map_err(|e| format!("{path}: {e}"))?;
+    if f.metrics_token.as_ref().is_some_and(|t| t.len() < 32) {
+        return Err(format!(
+            "{path}: metrics_token must have at least 32 characters"
+        ));
+    }
     let vault = match &f.vault {
         Some(fv) => {
             let p = match &fv.passphrase_file {
@@ -254,7 +297,21 @@ fn load(path: &str) -> Result<(App, String), String> {
     for path in &f.retired_signing_keys {
         keys.retire(read_key(path, vault.as_ref())?);
     }
-    // The master key is wiped here: the signing keys are all that the server keeps.
+    let totp_key = match &f.totp_key {
+        Some(path) => {
+            let v = vault
+                .as_ref()
+                .ok_or(format!("{path}: totp_key needs a vault"))?;
+            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let k = v
+                .open(server::totp::VAULT_PURPOSE, &bytes)
+                .map_err(|e| format!("{path}: {e}"))?;
+            Some(std::sync::Arc::new(server::totp::SecretKey::new(&k)?))
+        }
+        None => None,
+    };
+    // The master key is wiped here: the signing keys and the TOTP key are all that the
+    // server keeps.
     drop(vault);
 
     let mut clients = Vec::new();
@@ -291,6 +348,7 @@ fn load(path: &str) -> Result<(App, String), String> {
             keys,
             exchange_to: c.exchange_to,
             post_logout_redirect_uris: c.post_logout_redirect_uris,
+            consent: c.consent,
         });
     }
     for c in &clients {
@@ -347,6 +405,34 @@ fn load(path: &str) -> Result<(App, String), String> {
         }
         None => None,
     };
+    let smtp: Option<std::sync::Arc<dyn server::mail::Outbox>> = match f.smtp {
+        Some(m) => {
+            let password = match &m.password_file {
+                Some(pf) => {
+                    let s = Zeroizing::new(
+                        std::fs::read_to_string(pf).map_err(|e| format!("{pf}: {e}"))?,
+                    );
+                    Some(Zeroizing::new(s.trim_end_matches(['\r', '\n']).to_owned()))
+                }
+                None => None,
+            };
+            let port = m.port.unwrap_or(match m.security {
+                server::mail::Security::Tls => 465,
+                server::mail::Security::Starttls => 587,
+            });
+            Some(std::sync::Arc::new(server::mail::Smtp::new(
+                server::mail::SmtpConfig {
+                    host: m.host,
+                    port,
+                    security: m.security,
+                    username: m.username,
+                    password,
+                    from: m.from,
+                },
+            )?))
+        }
+        None => None,
+    };
     let cfg = Config {
         issuer: f.issuer,
         admin,
@@ -356,6 +442,11 @@ fn load(path: &str) -> Result<(App, String), String> {
         id_ttl: f.id_ttl,
         refresh_ttl: f.refresh_ttl,
         session_ttl: f.session_ttl,
+        trusted_proxies: f.trusted_proxies,
+        outbox: smtp,
+        totp_key,
+        metrics_token: f.metrics_token,
+        access_log: f.access_log,
     };
     let app = match &f.database {
         Some(db) => App::open(cfg, keys, model, server::system_clock(), db)?,
@@ -443,12 +534,15 @@ async fn run() -> Result<(), String> {
                 .await
                 .map_err(|e| format!("{bind}: {e}"))?;
             eprintln!("listening on {bind}");
-            axum::serve(listener, server::router(app))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await
-                .map_err(|e| e.to_string())
+            axum::serve(
+                listener,
+                server::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| e.to_string())
         }
         Some("hash-password") => {
             println!("{}", server::hash_password(&stdin_line()?)?);
@@ -482,6 +576,17 @@ async fn run() -> Result<(), String> {
                 None => key,
             };
             write_secret(&args[2], &out).map_err(|e| format!("{}: {e}", args[2]))
+        }
+        Some("gen-totp-key") if args.len() == 5 && args[3] == "--vault" => {
+            let mut k = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *k).map_err(|e| e.to_string())?;
+            let sealed = unlock(&args[4], None)?.seal(server::totp::VAULT_PURPOSE, &*k)?;
+            write_secret(&args[2], sealed.as_bytes()).map_err(|e| format!("{}: {e}", args[2]))
+        }
+        Some("backup") if args.len() == 4 => {
+            server::store::Store::backup(&args[2], &args[3])?;
+            eprintln!("{} written and checked", args[3]);
+            Ok(())
         }
         Some("vault") => vault_command(&args[2..]),
         Some("admin") => std::process::exit(admin_cli::run(&args[2..])),

@@ -50,6 +50,20 @@ struct T {
     clock: Arc<AtomicU64>,
     verify_keys: KeySet,
     db: String,
+    mail: Arc<Mailbox>,
+}
+
+/// The test outbox: messages are kept, in order, as (to, subject, text).
+#[derive(Default)]
+struct Mailbox(std::sync::Mutex<Vec<(String, String, String)>>);
+
+impl server::mail::Outbox for Mailbox {
+    fn send(&self, to: &str, subject: &str, text: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((to.into(), subject.into(), text.into()));
+    }
 }
 
 /// Every test runs on a database. At the end, the state rebuilt from the database
@@ -57,7 +71,7 @@ struct T {
 impl Drop for T {
     fn drop(&mut self) {
         if !std::thread::panicking() {
-            let again = open(&self.db, self.clock.clone());
+            let again = open(&self.db, self.clock.clone(), self.mail.clone());
             assert!(
                 self.app.same_state(&again),
                 "state rebuilt from the database differs from the live state"
@@ -90,6 +104,7 @@ fn config() -> Config {
                 keys: vec![],
                 exchange_to: vec![],
                 post_logout_redirect_uris: vec!["https://app.example/bye".into()],
+                consent: false,
             },
             Client {
                 client_id: "backend".into(),
@@ -99,6 +114,7 @@ fn config() -> Config {
                 keys: vec![],
                 exchange_to: vec!["web".into()],
                 post_logout_redirect_uris: vec![],
+                consent: false,
             },
             Client {
                 client_id: "console".into(),
@@ -108,6 +124,7 @@ fn config() -> Config {
                 keys: vec![],
                 exchange_to: vec![],
                 post_logout_redirect_uris: vec![],
+                consent: false,
             },
             Client {
                 client_id: "agent".into(),
@@ -117,6 +134,7 @@ fn config() -> Config {
                 keys: vec![tokens::ClientKey::from_jwk(&agent_key().jwk()).unwrap()],
                 exchange_to: vec![],
                 post_logout_redirect_uris: vec![],
+                consent: false,
             },
         ],
         accounts: vec![
@@ -149,6 +167,11 @@ fn config() -> Config {
         id_ttl: 300,
         refresh_ttl: 86400,
         session_ttl: 28800,
+        trusted_proxies: vec![],
+        access_log: false,
+        outbox: None,
+        totp_key: None,
+        metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),
         admin: Some(AdminConfig {
             client_id: "console".into(),
             policy: LevelPolicy {
@@ -184,10 +207,14 @@ fn model() -> authz::State {
     }
 }
 
-fn open(db: &str, clock: Arc<AtomicU64>) -> App {
+fn open(db: &str, clock: Arc<AtomicU64>, mail: Arc<Mailbox>) -> App {
     let keys = KeySet::new(SignKey::from_seed(&SEED).unwrap());
     App::open(
-        config(),
+        Config {
+            outbox: Some(mail),
+            totp_key: Some(Arc::new(server::totp::SecretKey::new(&[9u8; 32]).unwrap())),
+            ..config()
+        },
         keys,
         model(),
         Arc::new(move || clock.load(Ordering::SeqCst)),
@@ -204,8 +231,10 @@ fn setup() -> T {
         .to_string_lossy()
         .into_owned();
     let clock = Arc::new(AtomicU64::new(1_900_000_000));
-    let app = open(&db, clock.clone());
+    let mail = Arc::new(Mailbox::default());
+    let app = open(&db, clock.clone(), mail.clone());
     T {
+        mail,
         router: server::router(app.clone()),
         app,
         clock,
@@ -216,7 +245,7 @@ fn setup() -> T {
 
 /// Stop the server and start a new one on the same database.
 fn restart(t: &mut T) {
-    t.app = open(&t.db, t.clock.clone());
+    t.app = open(&t.db, t.clock.clone(), t.mail.clone());
     t.router = server::router(t.app.clone());
 }
 
@@ -1571,7 +1600,13 @@ async fn pages_follow_the_language_and_the_switch_changes_nothing_else() {
     let de = send(&t, req.unwrap()).await;
     assert!(de.body.contains("lang=\"de\"") && de.body.contains("Anmelden"));
     let en = get(&t, &authorize_uri("web", &[])).await;
-    assert!(en.body.contains("lang=\"en\"") && !en.body.contains("<script"));
+    // No inline code: the only script is the passkey one, from this server.
+    assert!(en.body.contains("lang=\"en\""));
+    assert_eq!(en.body.matches("<script").count(), 1);
+    assert!(
+        en.body
+            .contains("<script src=\"passkey.js\" defer></script>")
+    );
 
     // The switch shows the same form in another language, without counting an attempt.
     let id = request_id(&en.body);
@@ -2435,5 +2470,829 @@ async fn applications_are_managed_through_the_model() {
         .await
         .status,
         StatusCode::OK
+    );
+}
+
+fn b64u(b: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+}
+
+fn unb64u(s: &str) -> Vec<u8> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .unwrap()
+}
+
+fn attr<'a>(body: &'a str, name: &str) -> &'a str {
+    let k = format!("{name}=\"");
+    let i = body.find(&k).unwrap() + k.len();
+    &body[i..i + body[i..].find('"').unwrap()]
+}
+
+async fn bearer_get(t: &T, uri: &str, token: &str) -> Resp {
+    let b = Request::get(uri).header(header::AUTHORIZATION, format!("Bearer {token}"));
+    send(t, b.body(Body::empty()).unwrap()).await
+}
+
+#[tokio::test]
+async fn passkeys_register_and_sign_in() {
+    use tokens::webauthn::soft::Soft;
+    let t = setup();
+    let (rp, origin) = ("id.example", "https://id.example");
+    let tok = access_for(&t, "web", "alice").await;
+
+    // A wrong current password refuses and burns the token presented.
+    let r = admin_json(
+        &t,
+        "/account/passkeys/options",
+        &tok,
+        r#"{"current_password":"wrong guess here"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        bearer_get(&t, "/account/passkeys", &tok).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let tok = access_for(&t, "web", "alice").await;
+    let r = admin_json(
+        &t,
+        "/account/passkeys/options",
+        &tok,
+        r#"{"current_password":"correct horse"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let o = r.json();
+    assert_eq!(o["rp"]["id"], rp);
+    assert_eq!(o["authenticatorSelection"]["userVerification"], "required");
+    assert_eq!(o["attestation"], "none");
+    let handle = o["user"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(unb64u(&handle).len(), 16, "an opaque user handle");
+    let ch = unb64u(o["challenge"].as_str().unwrap());
+
+    // Registration with the software authenticator; its challenge is then spent.
+    let mut a = Soft::new(11);
+    let (cd, att) = a.create(rp, origin, &ch);
+    let body = serde_json::json!({ "name": "Laptop", "client_data": b64u(&cd), "attestation_object": b64u(&att) }).to_string();
+    let r = admin_json(&t, "/account/passkeys", &tok, &body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let id = r.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        admin_json(&t, "/account/passkeys", &tok, &body)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let list = bearer_get(&t, "/account/passkeys", &tok).await.json();
+    assert_eq!(list["available"], true);
+    assert_eq!(list["passkeys"][0]["name"], "Laptop");
+    assert!(
+        list.to_string().find("\"x\"").is_none(),
+        "no key material listed"
+    );
+
+    // Sign-in with it: the page's challenge, a code, amr in the ID token.
+    let sign = |a: &mut Soft, page: &str, handle: &str| {
+        let ch = unb64u(attr(page, "data-challenge"));
+        let (cd, d, sig) = a.get(rp, origin, &ch);
+        vec![
+            ("request".to_owned(), request_id(page)),
+            ("credential".to_owned(), b64u(&a.id)),
+            ("client_data".to_owned(), b64u(&cd)),
+            ("authenticator_data".to_owned(), b64u(&d)),
+            ("signature".to_owned(), b64u(&sig)),
+            ("user_handle".to_owned(), handle.to_owned()),
+        ]
+    };
+    let page = get(&t, &authorize_uri("web", &[])).await.body;
+    assert!(page.contains("<script src=\"passkey.js\" defer></script>"));
+    let f = sign(&mut a, &page, &handle);
+    let fr: Vec<(&str, &str)> = f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let r = post(&t, "/authorize", &fr, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let q = query(&r.location().unwrap());
+    let idt = id_claims(&t, &exchange(&t, &q["code"]).await);
+    assert_eq!(idt.sub, "4");
+    assert_eq!(idt.amr, vec!["swk".to_owned(), "mfa".to_owned()]);
+    let pw = sign_in(&t, "web", "alice").await;
+    assert_eq!(
+        id_claims(&t, &exchange(&t, &pw["code"]).await).amr,
+        vec!["pwd".to_owned()]
+    );
+
+    // The same answer on another page, a wrong user handle, a counter going back: refused.
+    let page2 = get(&t, &authorize_uri("web", &[])).await.body;
+    let mut replay = f.clone();
+    replay[0].1 = request_id(&page2);
+    let fr: Vec<(&str, &str)> = replay
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let r = post(&t, "/authorize", &fr, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.body.contains("The passkey could not be used"));
+    let page3 = get(&t, &authorize_uri("web", &[])).await.body;
+    let f = sign(&mut a, &page3, &b64u(&[0u8; 16]));
+    let fr: Vec<(&str, &str)> = f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(
+        post(&t, "/authorize", &fr, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    a.count = 0;
+    let page4 = get(&t, &authorize_uri("web", &[])).await.body;
+    let f = sign(&mut a, &page4, &handle);
+    let fr: Vec<(&str, &str)> = f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(
+        post(&t, "/authorize", &fr, None).await.status,
+        StatusCode::UNAUTHORIZED,
+        "cloned counter"
+    );
+
+    // Removed, it no longer signs in; another account cannot remove it.
+    let carol = access_for(&t, "console", "carol").await;
+    assert_eq!(
+        admin_req(&t, "DELETE", &format!("/account/passkeys/{id}"), &carol, "")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        admin_req(&t, "DELETE", &format!("/account/passkeys/{id}"), &tok, "")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    a.count = 100;
+    let page5 = get(&t, &authorize_uri("web", &[])).await.body;
+    let f = sign(&mut a, &page5, &handle);
+    let fr: Vec<(&str, &str)> = f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(
+        post(&t, "/authorize", &fr, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn failed_passwords_slow_down_the_login_across_pages() {
+    let t = setup();
+    let attempt = |pw: &'static str| {
+        let t = &t;
+        async move {
+            let id = request_id(&get(t, &authorize_uri("web", &[])).await.body);
+            post(
+                t,
+                "/authorize",
+                &[("request", &id), ("login", "alice"), ("password", pw)],
+                None,
+            )
+            .await
+        }
+    };
+    // A fresh page each time: the per-page limit alone would never stop this.
+    for _ in 0..server::limits::FREE_FAILURES {
+        assert_eq!(
+            attempt("wrong password!").await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // Now even the right password waits, and the page says why.
+    let r = attempt("correct horse").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.body.contains("Too many attempts for this account"));
+    // Another login is not affected.
+    let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "bob"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    // After the wait, the right password signs in and clears the count.
+    t.clock.fetch_add(2, Ordering::SeqCst);
+    assert_eq!(attempt("correct horse").await.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        attempt("wrong password!").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(attempt("correct horse").await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn health_and_metrics() {
+    let t = setup();
+    let r = get(&t, "/health").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["status"], "ok");
+    sign_in(&t, "web", "alice").await;
+    // Metrics need their own token, never an access token or nothing.
+    assert_eq!(get(&t, "/metrics").await.status, StatusCode::UNAUTHORIZED);
+    let tok = access_for(&t, "web", "alice").await;
+    assert_eq!(
+        bearer_get(&t, "/metrics", &tok).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let r = bearer_get(&t, "/metrics", "metrics-token-for-the-tests-0123456789").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("# TYPE akwaba_sign_in_ok_total counter"));
+    assert!(
+        r.body
+            .lines()
+            .any(|l| l.starts_with("akwaba_sign_in_ok_total ") && l != "akwaba_sign_in_ok_total 0")
+    );
+    assert!(!r.body.contains("alice"), "counts only");
+}
+
+async fn post_with_cookie(t: &T, form: &[(&str, &str)], cookie: &str) -> Resp {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in form {
+        ser.append_pair(k, v);
+    }
+    let b = Request::post("/authorize")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, cookie);
+    send(t, b.body(Body::from(ser.finish())).unwrap()).await
+}
+
+fn partner_uri(extra: &[(&str, &str)]) -> String {
+    authorize_uri("partner", extra)
+        .replace("scope=openid+email", "scope=openid+email+calendar.read")
+}
+
+#[tokio::test]
+async fn third_party_applications_ask_consent() {
+    let t = setup();
+    let op = access_for(&t, "console", "operator").await;
+    let body = r#"{"client_id":"partner","kind":"public","consent":true,"redirect_uris":["https://app.example/cb"]}"#;
+    let r = admin_json(&t, "/admin/apps", &op, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let num = r.json()["num"].as_u64().unwrap();
+    let r = admin_post(
+        &t,
+        &op,
+        &format!(r#"{{"EnableApp":{{"org":7,"client":{num}}}}}"#),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Signing in shows the consent page, with the scopes, instead of a code.
+    let id = request_id(&get(&t, &partner_uri(&[])).await.body);
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("<bdi>partner</bdi> asks to:"));
+    assert!(
+        r.body.contains("See your email address") && r.body.contains("<code>calendar.read</code>")
+    );
+    let csp = r.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        csp.contains("form-action 'self' https://app.example;"),
+        "{csp}"
+    );
+    let cookie = session_cookie(&r)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let consent_id = request_id(&r.body);
+
+    // Only the session that signed in may answer; a password cannot be posted there.
+    let r = post(
+        &t,
+        "/authorize",
+        &[("request", &consent_id), ("consent", "allow")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // That attempt spent the request: sign in again through SSO.
+    let r = get_with_cookie(&t, &partner_uri(&[]), &cookie).await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "consent asked again, without a password"
+    );
+    let consent_id = request_id(&r.body);
+    let r = post_with_cookie(
+        &t,
+        &[
+            ("request", &consent_id),
+            ("login", "alice"),
+            ("password", "x"),
+        ],
+        &cookie,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Deny: access_denied, nothing remembered.
+    let consent_id = request_id(&get_with_cookie(&t, &partner_uri(&[]), &cookie).await.body);
+    let r = post_with_cookie(
+        &t,
+        &[("request", &consent_id), ("consent", "deny")],
+        &cookie,
+    )
+    .await;
+    assert_eq!(query(&r.location().unwrap())["error"], "access_denied");
+    let tok = access_for(&t, "web", "alice").await;
+    let list = bearer_get(&t, "/account/consents", &tok).await.json();
+    assert_eq!(list["consents"].as_array().unwrap().len(), 0);
+    // prompt=none without consent: consent_required, no page.
+    let r = get_with_cookie(&t, &partner_uri(&[("prompt", "none")]), &cookie).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "consent_required");
+
+    // Allow: a code, remembered; the next sign-in goes straight through.
+    let consent_id = request_id(&get_with_cookie(&t, &partner_uri(&[]), &cookie).await.body);
+    let r = post_with_cookie(
+        &t,
+        &[("request", &consent_id), ("consent", "allow")],
+        &cookie,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let q = query(&r.location().unwrap());
+    assert_eq!(q["state"], "st-123");
+    let v = exchange_for(&t, "partner", &q["code"]).await.json();
+    assert_eq!(
+        userinfo(&t, v["access_token"].as_str().unwrap())
+            .await
+            .json()["email"],
+        "alice@example.org"
+    );
+    let r = get_with_cookie(&t, &partner_uri(&[("prompt", "none")]), &cookie).await;
+    assert!(query(&r.location().unwrap()).contains_key("code"));
+    // A new scope, or prompt=consent, asks again.
+    let more = partner_uri(&[]).replace("calendar.read", "calendar.write");
+    assert_eq!(
+        get_with_cookie(&t, &more, &cookie).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_with_cookie(&t, &partner_uri(&[("prompt", "consent")]), &cookie)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Listed for the account, withdrawn by it: refresh tokens end, consent asked again.
+    let list = bearer_get(&t, "/account/consents", &tok).await.json();
+    assert_eq!(list["consents"][0]["client_id"], "partner");
+    assert_eq!(
+        list["consents"][0]["scopes"],
+        serde_json::json!(["calendar.read", "email", "openid"])
+    );
+    let r = admin_req(&t, "DELETE", "/account/consents/partner", &tok, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let rt = v["refresh_token"].as_str().map(str::to_owned);
+    if let Some(rt) = rt {
+        let r = post(
+            &t,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &rt),
+                ("client_id", "partner"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    let r = get_with_cookie(&t, &partner_uri(&[("prompt", "none")]), &cookie).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "consent_required");
+    assert_eq!(
+        admin_req(&t, "DELETE", "/account/consents/partner", &tok, "")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn userinfo_releases_email_only_for_its_scope() {
+    let t = setup();
+    let uri = authorize_uri("web", &[]).replace("scope=openid+email", "scope=openid");
+    let id = request_id(&get(&t, &uri).await.body);
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    let q = query(&r.location().unwrap());
+    let v = exchange(&t, &q["code"]).await.json();
+    let u = userinfo(&t, v["access_token"].as_str().unwrap())
+        .await
+        .json();
+    assert_eq!(u["sub"], "4");
+    assert!(u.get("email").is_none(), "{u}");
+}
+
+/// The token of the last link mailed to `to`.
+fn mailed_token(t: &T, to: &str) -> String {
+    let m = t.mail.0.lock().unwrap();
+    let (_, _, text) = m
+        .iter()
+        .rev()
+        .find(|(dest, _, _)| dest == to)
+        .expect("a message");
+    let i = text.find("?t=").unwrap() + 3;
+    text[i..i + text[i..].find('&').unwrap()].to_owned()
+}
+
+fn mail_count(t: &T) -> usize {
+    t.mail.0.lock().unwrap().len()
+}
+
+#[tokio::test]
+async fn addresses_are_verified_and_passwords_reset_by_mail() {
+    let t = setup();
+    let page = get(&t, &authorize_uri("web", &[])).await.body;
+    assert!(page.contains("<a href=\"reset?lang=en\">Forgot your password?</a>"));
+    // An unconfirmed address gets no reset link; the page says the same as always.
+    let r = post(&t, "/reset", &[("login", "alice"), ("lang", "en")], None).await;
+    assert!(
+        r.body
+            .contains("If an account matches, a message is on its way")
+    );
+    assert_eq!(mail_count(&t), 0);
+
+    // Confirming the address: a link, a button (a scanner following the link changes nothing).
+    let tok = access_for(&t, "web", "alice").await;
+    let r = admin_json(&t, "/account/email/verification", &tok, r#"{"lang":"fr"}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        t.mail.0.lock().unwrap()[0].1,
+        "Confirmez votre adresse e-mail"
+    );
+    let v = mailed_token(&t, "alice@example.org");
+    let r = get(&t, &format!("/verify-email?t={v}&lang=fr")).await;
+    assert!(r.body.contains("alice@example.org") && r.body.contains("Confirmer"));
+    assert_eq!(userinfo(&t, &tok).await.json()["email_verified"], false);
+    let r = post(&t, "/verify-email", &[("t", &v), ("lang", "fr")], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(userinfo(&t, &tok).await.json()["email_verified"], true);
+    assert_eq!(
+        post(&t, "/verify-email", &[("t", &v)], None).await.status,
+        StatusCode::BAD_REQUEST,
+        "used once"
+    );
+    let r = admin_json(&t, "/account/email/verification", &tok, "{}").await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+
+    // Reset by login or by address, the same page for an unknown one; one message a minute.
+    let n = mail_count(&t);
+    post(&t, "/reset", &[("login", "nobody")], None).await;
+    assert_eq!(mail_count(&t), n);
+    post(&t, "/reset", &[("login", "ALICE@example.org")], None).await;
+    assert_eq!(mail_count(&t), n + 1);
+    post(&t, "/reset", &[("login", "alice")], None).await;
+    assert_eq!(mail_count(&t), n + 1, "not twice in a minute");
+    let k = mailed_token(&t, "alice@example.org");
+    assert!(
+        get(&t, &format!("/reset/new?t={k}"))
+            .await
+            .body
+            .contains("New password")
+    );
+    // Mismatch and weak passwords are refused on the page, the link still works.
+    let r = post(
+        &t,
+        "/reset/new",
+        &[
+            ("t", &k),
+            ("password", "a new long passphrase"),
+            ("again", "another"),
+        ],
+        None,
+    )
+    .await;
+    assert!(r.status == StatusCode::BAD_REQUEST && r.body.contains("The two passwords differ"));
+    let r = post(
+        &t,
+        "/reset/new",
+        &[("t", &k), ("password", "short"), ("again", "short")],
+        None,
+    )
+    .await;
+    assert!(r.body.contains("at least 12 characters"));
+    let r = post(
+        &t,
+        "/reset/new",
+        &[
+            ("t", &k),
+            ("password", "a new long passphrase"),
+            ("again", "a new long passphrase"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("signed out everywhere"));
+    // Signed out everywhere; the old password no longer works, the new one does.
+    assert_eq!(userinfo(&t, &tok).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        try_password(&t, "alice", "correct horse").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        sign_in_with(&t, "web", "alice", "a new long passphrase")
+            .await
+            .contains_key("code")
+    );
+    // The link is spent.
+    let r = post(
+        &t,
+        "/reset/new",
+        &[
+            ("t", &k),
+            ("password", "a third passphrase!"),
+            ("again", "a third passphrase!"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // A link expires.
+    t.clock.fetch_add(120, Ordering::SeqCst);
+    post(&t, "/reset", &[("login", "alice")], None).await;
+    let k = mailed_token(&t, "alice@example.org");
+    t.clock.fetch_add(server::RESET_TTL + 1, Ordering::SeqCst);
+    assert_eq!(
+        get(&t, &format!("/reset/new?t={k}")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+fn unbase32(s: &str) -> Vec<u8> {
+    let (mut buf, mut bits, mut out) = (0u32, 0u32, Vec::new());
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => panic!("base32"),
+        };
+        buf = (buf << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn otp_at(secret: &[u8], t: &T) -> String {
+    let now = t.clock.load(Ordering::SeqCst);
+    format!(
+        "{:06}",
+        server::totp::code(secret, now / server::totp::STEP)
+    )
+}
+
+#[tokio::test]
+async fn authenticator_app_is_a_second_step() {
+    let t = setup();
+    let tok = access_for(&t, "web", "alice").await;
+    let st = bearer_get(&t, "/account/totp", &tok).await.json();
+    assert_eq!(
+        (st["available"].clone(), st["enabled"].clone()),
+        (serde_json::json!(true), serde_json::json!(false))
+    );
+    // Enrollment: password first, then the first code proves the app.
+    let r = admin_json(
+        &t,
+        "/account/totp/options",
+        &tok,
+        r#"{"current_password":"correct horse"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let o = r.json();
+    assert!(
+        o["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("otpauth://totp/Akwaba%20ID%20%28id.example%29:alice?secret=")
+    );
+    assert!(!o["qr"].as_array().unwrap().is_empty());
+    let secret = unbase32(o["secret"].as_str().unwrap());
+    assert_eq!(
+        admin_json(&t, "/account/totp", &tok, r#"{"code":"000000"}"#)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let r = admin_json(
+        &t,
+        "/account/totp",
+        &tok,
+        &format!(r#"{{"code":"{}"}}"#, otp_at(&secret, &t)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let codes: Vec<String> = r.json()["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(codes.len(), server::RECOVERY_CODES);
+    let st = bearer_get(&t, "/account/totp", &tok).await.json();
+    assert_eq!(st["enabled"], true);
+    assert!(
+        !st.to_string().contains(o["secret"].as_str().unwrap()),
+        "never shown again"
+    );
+
+    // Sign-in: the password leads to the code page, not to a code.
+    let password = || async {
+        let id = request_id(&get(&t, &authorize_uri("web", &[])).await.body);
+        let r = post(
+            &t,
+            "/authorize",
+            &[
+                ("request", &id),
+                ("login", "alice"),
+                ("password", "correct horse"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert!(r.body.contains("authenticator app"));
+        id
+    };
+    let id = password().await;
+    // The code used at enrollment is spent; a wrong code is refused and counted.
+    let r = post(
+        &t,
+        "/authorize",
+        &[("request", &id), ("otp", &otp_at(&secret, &t))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // Nothing else is accepted on that request, not even the password again.
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    t.clock.fetch_add(server::totp::STEP, Ordering::SeqCst);
+    let r = post(
+        &t,
+        "/authorize",
+        &[("request", &id), ("otp", &otp_at(&secret, &t))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let q = query(&r.location().unwrap());
+    let idt = id_claims(&t, &exchange(&t, &q["code"]).await);
+    assert_eq!(
+        idt.amr,
+        vec!["pwd".to_owned(), "otp".to_owned(), "mfa".to_owned()]
+    );
+
+    // A recovery code works once, written any way.
+    let id = password().await;
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("otp", &codes[0].to_uppercase().replace('-', " ")),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let id = password().await;
+    assert_eq!(
+        post(
+            &t,
+            "/authorize",
+            &[("request", &id), ("otp", &codes[0])],
+            None
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        bearer_get(&t, "/account/totp", &tok).await.json()["recovery_left"],
+        9
+    );
+
+    // Five wrong codes end the request.
+    let id = password().await;
+    for _ in 0..server::MAX_ATTEMPTS - 1 {
+        assert_eq!(
+            post(
+                &t,
+                "/authorize",
+                &[("request", &id), ("otp", "111111")],
+                None
+            )
+            .await
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert!(
+        post(
+            &t,
+            "/authorize",
+            &[("request", &id), ("otp", "111111")],
+            None
+        )
+        .await
+        .body
+        .contains("Too many attempts")
+    );
+
+    // Removed with the password, the password alone signs in again.
+    let r = admin_req(
+        &t,
+        "DELETE",
+        "/account/totp",
+        &tok,
+        r#"{"current_password":"correct horse"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(sign_in(&t, "web", "alice").await.contains_key("code"));
+}
+
+#[tokio::test]
+async fn an_administrator_resets_lost_factors() {
+    let t = setup();
+    let tok = access_for(&t, "web", "alice").await;
+    let o = admin_json(
+        &t,
+        "/account/totp/options",
+        &tok,
+        r#"{"current_password":"correct horse"}"#,
+    )
+    .await
+    .json();
+    let secret = unbase32(o["secret"].as_str().unwrap());
+    let r = admin_json(
+        &t,
+        "/account/totp",
+        &tok,
+        &format!(r#"{{"code":"{}"}}"#, otp_at(&secret, &t)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    // The operator may: the app is gone and alice is signed out.
+    let op = access_for(&t, "console", "operator").await;
+    let r = admin_json(&t, "/admin/factors/reset", &op, r#"{"user_id":4}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["totp"], true);
+    assert_eq!(userinfo(&t, &tok).await.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        sign_in(&t, "web", "alice").await.contains_key("code"),
+        "the password alone again"
+    );
+    let carol = access_for(&t, "console", "carol").await;
+    let r = admin_json(&t, "/admin/factors/reset", &carol, r#"{"user_id":1}"#).await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "carol cannot act on the operator"
     );
 }

@@ -14,6 +14,7 @@ const LOGO: &str = include_str!("../assets/logo.svg");
 const ICON_ALERT: &str = include_str!("../assets/icons/circle-exclamation.svg");
 const ICON_GLOBE: &str = include_str!("../assets/icons/globe.svg");
 const ICON_LOCK: &str = include_str!("../assets/icons/lock.svg");
+const ICON_KEY: &str = include_str!("../assets/icons/key.svg");
 
 /// An icon inline, hidden from assistive technologies (the text beside it says it all).
 fn icon(svg: &str) -> String {
@@ -64,6 +65,14 @@ input[aria-invalid=true]{border-color:var(--accent);border-width:2px}\
 button{min-height:48px;padding:0 21px;font:inherit;font-weight:600;border-radius:8px;cursor:pointer}\
 .primary{width:100%;margin-block-start:34px;border:0;background:var(--accent);color:var(--on-accent)}\
 .primary:hover{background:var(--accent-hover)}\
+[hidden]{display:none!important}\
+.or{display:flex;align-items:center;gap:13px;margin:21px 0;color:var(--muted);font-size:.875rem}\
+.or::before,.or::after{content:\"\";flex:1;border-top:1px solid var(--rule,#E6DFD6)}\
+.forgot{margin:-6px 0 16px;font-size:.875rem;text-align:end}.forgot a{color:var(--ink)}\
+.scopes{margin:0 0 20px;padding-inline-start:20px;line-height:1.6}.scopes code{font-size:.9em}\
+.note{margin:16px 0 0;font-size:.875rem;color:var(--muted)}.field .note{margin-top:6px}form .secondary{margin-top:10px}\
+.secondary{width:100%;display:flex;align-items:center;justify-content:center;gap:8px;background:transparent;\
+color:var(--ink);border:1px solid var(--line)}.secondary:hover{border-color:var(--ink)}\
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}\
 input:focus-visible,select:focus-visible{outline-offset:0;border-color:var(--accent)}\
 footer{width:100%;max-width:25rem;display:flex;flex-direction:column;align-items:center;gap:13px;color:var(--muted);\
@@ -76,7 +85,7 @@ font-size:.875rem;text-align:center}\
 .sec{margin:0;display:inline-flex;align-items:center;gap:5px}.sec .ico{width:.8125em;height:.8125em}\
 .lang label{display:inline-flex;align-items:center;gap:5px}\
 @media (max-width:30rem){body{justify-content:flex-start;padding-block-start:21px}main{padding:21px;box-shadow:none}}\
-@media (forced-colors:active){.primary,.lang button{border:1px solid ButtonText}.alert{border:1px solid CanvasText}}\
+@media (forced-colors:active){.primary,.secondary,.lang button{border:1px solid ButtonText}.alert{border:1px solid CanvasText}}\
 @media print{footer{display:none}main{box-shadow:none}}";
 
 fn page(lang: Lang, title: &str, main: &str, footer: &str) -> String {
@@ -97,26 +106,90 @@ fn page(lang: Lang, title: &str, main: &str, footer: &str) -> String {
     )
 }
 
-/// The sign-in form. `failed_login`: the login of a refused attempt, kept in the field.
-pub fn login(lang: Lang, request: &str, client_id: &str, failed_login: Option<&str>) -> String {
+/// A refused attempt: with a password (the login is kept in the field) or a passkey.
+#[derive(Clone, Copy, Debug)]
+pub enum Failed<'a> {
+    Password(&'a str),
+    Passkey,
+    /// Too many failed passwords for this login for now.
+    Throttled(&'a str),
+}
+
+/// The sign-in form. `passkey`: the page's WebAuthn challenge and relying party, when
+/// passkeys can be offered.
+pub fn login(
+    lang: Lang,
+    request: &str,
+    client_id: &str,
+    failed: Option<Failed<'_>>,
+    passkey: Option<(&str, &str)>,
+    reset: bool,
+) -> String {
     let t = lang.txt();
     let r = html_escape(request);
+    let forgot = if reset {
+        format!(
+            "<p class=\"forgot\"><a href=\"reset?lang={}\">{}</a></p>",
+            lang.code(),
+            html_escape(t.forgot)
+        )
+    } else {
+        String::new()
+    };
     let sub = html_escape(t.continue_to)
         .replace("{app}", &format!("<bdi>{}</bdi>", html_escape(client_id)));
+    let (failed_login, message) = match failed {
+        Some(Failed::Password(l)) => (Some(l), t.incorrect),
+        Some(Failed::Throttled(l)) => (Some(l), t.throttled),
+        _ => (None, t.incorrect),
+    };
     let (alert, invalid, login_value, focus_login, focus_pw) = match failed_login {
         Some(l) => (
             format!(
                 "<p class=\"alert\" id=\"err\" role=\"alert\">{}<span>{}</span></p>",
                 icon(ICON_ALERT),
-                html_escape(t.incorrect)
+                html_escape(message)
             ),
             " aria-invalid=\"true\" aria-describedby=\"err\"",
             format!(" value=\"{}\"", html_escape(l)),
             "",
             " autofocus",
         ),
+        None if matches!(failed, Some(Failed::Passkey)) => (
+            format!(
+                "<p class=\"alert\" id=\"err\" role=\"alert\">{}<span>{}</span></p>",
+                icon(ICON_ALERT),
+                html_escape(t.passkey_failed)
+            ),
+            "",
+            String::new(),
+            " autofocus",
+            "",
+        ),
         None => (String::new(), "", String::new(), " autofocus", ""),
     };
+    // Hidden until the script finds WebAuthn in the browser: without it, the page is the
+    // password form alone.
+    let passkey = passkey.map_or(String::new(), |(ch, rp)| {
+        format!(
+            "<form id=\"passkey\" class=\"passkey\" method=\"post\" action=\"authorize\" hidden \
+data-challenge=\"{ch}\" data-rp=\"{rp}\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
+<input type=\"hidden\" name=\"lang\" value=\"{code}\"><input type=\"hidden\" name=\"credential\">\
+<input type=\"hidden\" name=\"client_data\"><input type=\"hidden\" name=\"authenticator_data\">\
+<input type=\"hidden\" name=\"signature\"><input type=\"hidden\" name=\"user_handle\">\
+<p class=\"or\"><span>{or}</span></p><button type=\"submit\" class=\"secondary\">{key}{label}</button>\
+<p class=\"alert\" role=\"status\" hidden>{alert_icon}<span>{failed}</span></p></form>\
+<script src=\"passkey.js\" defer></script>",
+            ch = html_escape(ch),
+            rp = html_escape(rp),
+            code = lang.code(),
+            or = html_escape(t.or),
+            key = icon(ICON_KEY),
+            label = html_escape(t.passkey_button),
+            alert_icon = icon(ICON_ALERT),
+            failed = html_escape(t.passkey_failed),
+        )
+    });
     let main = format!(
         "<h1>{title}</h1><p class=\"sub\">{sub}</p>{alert}\
 <form class=\"signin\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
@@ -124,8 +197,8 @@ pub fn login(lang: Lang, request: &str, client_id: &str, failed_login: Option<&s
 <div class=\"field\"><label for=\"login\">{login}</label><input id=\"login\" name=\"login\" autocomplete=\"username\" \
 autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required{login_value}{invalid}{focus_login}></div>\
 <div class=\"field\"><label for=\"password\">{password}</label><input id=\"password\" name=\"password\" type=\"password\" \
-autocomplete=\"current-password\" required{invalid}{focus_pw}></div>\
-<button class=\"primary\" type=\"submit\">{submit}</button></form>",
+autocomplete=\"current-password\" required{invalid}{focus_pw}></div>{forgot}\
+<button class=\"primary\" type=\"submit\">{submit}</button></form>{passkey}",
         title = html_escape(t.title),
         code = lang.code(),
         login = html_escape(t.login),
@@ -181,6 +254,165 @@ pub fn signout_confirm(lang: Lang, hidden: &[(&str, &str)]) -> String {
     page(lang, t.signout_title, &main, "")
 }
 
+/// Ask the person to allow a third-party application the scopes it requests.
+pub fn consent(lang: Lang, request: &str, client_id: &str, scopes: &[&str]) -> String {
+    let t = lang.txt();
+    let app = format!("<bdi>{}</bdi>", html_escape(client_id));
+    let items: String = scopes
+        .iter()
+        .map(|s| {
+            let text = match *s {
+                "openid" => html_escape(t.scope_openid),
+                "profile" => html_escape(t.scope_profile),
+                "email" => html_escape(t.scope_email),
+                "offline_access" => html_escape(t.scope_offline),
+                other => format!(
+                    "{} <code>{}</code>",
+                    html_escape(t.scope_other),
+                    html_escape(other)
+                ),
+            };
+            format!("<li>{text}</li>")
+        })
+        .collect();
+    let main = format!(
+        "<h1>{title}</h1><p class=\"sub\">{q}</p><ul class=\"scopes\">{items}</ul>\
+<form method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
+<input type=\"hidden\" name=\"lang\" value=\"{code}\">\
+<button class=\"primary\" type=\"submit\" name=\"consent\" value=\"allow\" autofocus>{allow}</button>\
+<button class=\"secondary\" type=\"submit\" name=\"consent\" value=\"deny\">{deny}</button></form>\
+<p class=\"note\">{note}</p>",
+        title = html_escape(t.consent_title),
+        q = html_escape(t.consent_question).replace("{app}", &app),
+        r = html_escape(request),
+        code = lang.code(),
+        allow = html_escape(t.consent_allow),
+        deny = html_escape(t.consent_deny),
+        note = html_escape(t.consent_note),
+    );
+    page(lang, t.consent_title, &main, "")
+}
+
+fn hidden(k: &str, v: &str) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+        html_escape(k),
+        html_escape(v)
+    )
+}
+
+fn alert(text: &str) -> String {
+    format!(
+        "<p class=\"alert\" id=\"err\" role=\"alert\">{}<span>{}</span></p>",
+        icon(ICON_ALERT),
+        html_escape(text)
+    )
+}
+
+/// A page that only tells something.
+pub fn notice(lang: Lang, title: &str, text: &str) -> String {
+    let main = format!(
+        "<h1>{}</h1><p class=\"sub\" role=\"status\">{}</p>",
+        html_escape(title),
+        html_escape(text)
+    );
+    page(lang, title, &main, "")
+}
+
+/// The second step of sign-in: the authenticator app's code, or a recovery code.
+pub fn second_factor(lang: Lang, request: &str, wrong: bool) -> String {
+    let t = lang.txt();
+    let (err, invalid) = if wrong {
+        (
+            alert(t.otp_wrong),
+            " aria-invalid=\"true\" aria-describedby=\"err\"",
+        )
+    } else {
+        (String::new(), "")
+    };
+    let main = format!(
+        "<h1>{title}</h1><p class=\"sub\">{text}</p>{err}<form method=\"post\" action=\"authorize\">{req}{lang}\
+<div class=\"field\"><label for=\"otp\">{label}</label><input id=\"otp\" name=\"otp\" autocomplete=\"one-time-code\" \
+autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"ltr\" maxlength=\"20\" required autofocus{invalid}>\
+<p class=\"note\">{recovery}</p></div>\
+<button class=\"primary\" type=\"submit\">{submit}</button></form>",
+        title = html_escape(t.otp_title),
+        text = html_escape(t.otp_text),
+        req = hidden("request", request),
+        lang = hidden("lang", lang.code()),
+        label = html_escape(t.otp_label),
+        recovery = html_escape(t.otp_recovery),
+        submit = html_escape(t.otp_submit),
+    );
+    page(lang, t.otp_title, &main, "")
+}
+
+/// Ask for a reset link. `sent`: the request was taken (whether or not an account
+/// matched: the page is the same either way).
+pub fn reset_request(lang: Lang, sent: bool) -> String {
+    let t = lang.txt();
+    if sent {
+        return notice(lang, t.reset_title, t.reset_sent);
+    }
+    let main = format!(
+        "<h1>{title}</h1><p class=\"sub\">{intro}</p><form method=\"post\" action=\"reset\">{lang}\
+<div class=\"field\"><label for=\"login\">{login}</label><input id=\"login\" name=\"login\" autocomplete=\"username\" \
+autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required autofocus></div>\
+<button class=\"primary\" type=\"submit\">{send}</button></form>",
+        title = html_escape(t.reset_title),
+        intro = html_escape(t.reset_intro),
+        lang = hidden("lang", lang.code()),
+        login = html_escape(t.login),
+        send = html_escape(t.reset_send),
+    );
+    page(lang, t.reset_title, &main, "")
+}
+
+/// Choose the new password, with the link's token. `error`: why the last try failed.
+pub fn reset_new(lang: Lang, token: &str, error: Option<&str>) -> String {
+    let t = lang.txt();
+    let (err, invalid) = match error {
+        Some(e) => (alert(e), " aria-invalid=\"true\" aria-describedby=\"err\""),
+        None => (String::new(), ""),
+    };
+    let main = format!(
+        "<h1>{title}</h1>{err}<form method=\"post\" action=\"new\">{tok}{lang}\
+<input type=\"text\" name=\"username\" autocomplete=\"username\" hidden>\
+<div class=\"field\"><label for=\"password\">{new}</label><input id=\"password\" name=\"password\" type=\"password\" \
+autocomplete=\"new-password\" minlength=\"12\" required autofocus aria-describedby=\"rules\"{invalid}>\
+<p id=\"rules\" class=\"note\">{rules}</p></div>\
+<div class=\"field\"><label for=\"again\">{again}</label><input id=\"again\" name=\"again\" type=\"password\" \
+autocomplete=\"new-password\" minlength=\"12\" required{invalid}></div>\
+<button class=\"primary\" type=\"submit\">{submit}</button></form>",
+        title = html_escape(t.reset_title),
+        tok = hidden("t", token),
+        lang = hidden("lang", lang.code()),
+        new = html_escape(t.new_password),
+        rules = html_escape(t.password_rules),
+        again = html_escape(t.confirm_password),
+        submit = html_escape(t.reset_submit),
+    );
+    page(lang, t.reset_title, &main, "")
+}
+
+/// Confirm an address: a button, so that a mail scanner following the link changes
+/// nothing.
+pub fn verify_confirm(lang: Lang, token: &str, email: &str) -> String {
+    let t = lang.txt();
+    let main = format!(
+        "<h1>{title}</h1><p class=\"sub\">{text}</p><p><bdi dir=\"ltr\"><strong>{email}</strong></bdi></p>\
+<form method=\"post\" action=\"verify-email\">{tok}{lang}\
+<button class=\"primary\" type=\"submit\" autofocus>{button}</button></form>",
+        title = html_escape(t.verify_title),
+        text = html_escape(t.verify_text),
+        email = html_escape(email),
+        tok = hidden("t", token),
+        lang = hidden("lang", lang.code()),
+        button = html_escape(t.verify_button),
+    );
+    page(lang, t.verify_title, &main, "")
+}
+
 /// After logout, when the application gave no address to return to.
 pub fn signed_out(lang: Lang) -> String {
     let t = lang.txt();
@@ -210,13 +442,36 @@ mod tests {
 
     #[test]
     fn pages_escape_and_mirror() {
-        let p = login(Lang::Ar, "r\"<", "app<x>", Some("a\"b"));
+        let p = login(
+            Lang::Ar,
+            "r\"<",
+            "app<x>",
+            Some(Failed::Password("a\"b")),
+            None,
+            false,
+        );
         assert!(p.contains("lang=\"ar\" dir=\"rtl\""));
         assert!(p.contains("name=\"request\" value=\"r&quot;&lt;\""));
         assert!(p.contains("<bdi>app&lt;x&gt;</bdi>"));
         assert!(p.contains("value=\"a&quot;b\""));
         assert!(p.contains("role=\"alert\""));
-        assert!(!p.contains("<script"));
+        assert!(!p.contains("<script"), "no passkey offered, no script");
+        // With passkeys: the script, hidden form, escaped challenge and relying party.
+        let p = login(
+            Lang::En,
+            "r",
+            "app",
+            Some(Failed::Passkey),
+            Some(("c\"h", "id<x")),
+            true,
+        );
+        assert!(p.contains("<script src=\"passkey.js\" defer></script>"));
+        assert!(p.contains("data-challenge=\"c&quot;h\" data-rp=\"id&lt;x\""));
+        assert!(p.contains(
+            "id=\"passkey\" class=\"passkey\" method=\"post\" action=\"authorize\" hidden"
+        ));
+        assert!(p.contains("The passkey could not be used"));
+        assert!(p.contains("<a href=\"reset?lang=en\">Forgot your password?</a>"));
         let e = error(Lang::Fr, Msg::Expired);
         assert!(e.contains("lang=\"fr\" dir=\"ltr\"") && e.contains("a expiré"));
     }

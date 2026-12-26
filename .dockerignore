@@ -1,0 +1,8 @@
+target
+proofs/.lake
+console/node_modules
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+CADRAGE.md
+.git

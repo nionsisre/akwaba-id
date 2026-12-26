@@ -20,7 +20,7 @@ static KEYS: LazyLock<KeySet> = LazyLock::new(|| {
 static ED_ONLY: LazyLock<KeySet> = LazyLock::new(|| KeySet::new(SignKey::from_seed(&[7u8; 32]).unwrap()));
 
 fn claims() -> AccessClaims {
-    AccessClaims { iss: ISS.into(), sub: "4".into(), aud: "web".into(), exp: u64::MAX / 4, iat: 0, jti: "t".into(), ranks: vec![2, 1], cnf: None, act: None }
+    AccessClaims { iss: ISS.into(), sub: "4".into(), aud: "web".into(), exp: u64::MAX / 4, iat: 0, jti: "t".into(), ranks: vec![2, 1], scope: String::new(), cnf: None, act: None }
 }
 
 #[derive(Arbitrary, Debug)]

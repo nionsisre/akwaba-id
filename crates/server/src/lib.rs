@@ -26,7 +26,10 @@
 
 pub mod i18n;
 pub mod journal;
+pub mod limits;
+pub mod mail;
 pub mod store;
+pub mod totp;
 mod ui;
 pub mod vault;
 
@@ -43,7 +46,10 @@ use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use i18n::{Lang, Msg};
-use journal::{AppRec, CodeMeta, Cred, Event, Issued, Mem, Pending, Refresh, Session};
+use journal::{
+    AppRec, Challenge, CodeMeta, Cred, Event, Issued, MailToken, Mem, Pending, Purpose, Refresh,
+    Session,
+};
 use oidc_core::RedeemError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -71,6 +77,9 @@ pub struct Client {
     pub exchange_to: Vec<String>,
     /// Where the person may be sent back after logout (RP-Initiated Logout), exact match.
     pub post_logout_redirect_uris: Vec<String>,
+    /// A third-party application: the person is asked to allow the scopes it requests
+    /// before its first sign-in, and may withdraw that consent later.
+    pub consent: bool,
 }
 
 /// A sign-in identity tied to an account of the authorization model. Accounts of the
@@ -95,6 +104,17 @@ pub struct Config {
     pub refresh_ttl: u64,
     /// Lifetime of a browser session (single sign-on), from the sign-in, never extended.
     pub session_ttl: u64,
+    /// Reverse proxies whose `X-Forwarded-For` is believed for rate limiting.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    /// Bearer token of `/metrics`; absent, `/metrics` is not served.
+    pub metrics_token: Option<String>,
+    /// One JSON line per request on standard error (see `access_log`).
+    pub access_log: bool,
+    /// Where password reset and address verification messages go; without it, neither
+    /// is offered (an administrator sets passwords).
+    pub outbox: Option<std::sync::Arc<dyn mail::Outbox>>,
+    /// Key of authenticator app secrets; without it, TOTP is not offered.
+    pub totp_key: Option<std::sync::Arc<totp::SecretKey>>,
     /// Administration API; `None` leaves `/admin` unrouted.
     pub admin: Option<AdminConfig>,
 }
@@ -160,7 +180,25 @@ struct Shared {
     keys: KeySet,
     clock: Clock,
     dummy_hash: String,
+    limits: limits::Limits,
+    counters: Counters,
     inner: Mutex<Inner>,
+}
+
+/// Counters exposed at `/metrics`, since the start of the process.
+#[derive(Default)]
+struct Counters {
+    sign_in_ok: std::sync::atomic::AtomicU64,
+    sign_in_failed: std::sync::atomic::AtomicU64,
+    sign_in_throttled: std::sync::atomic::AtomicU64,
+    passkey_ok: std::sync::atomic::AtomicU64,
+    passkey_failed: std::sync::atomic::AtomicU64,
+    rate_limited: std::sync::atomic::AtomicU64,
+    responses_5xx: std::sync::atomic::AtomicU64,
+}
+
+fn bump(c: &std::sync::atomic::AtomicU64) {
+    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Clone)]
@@ -288,6 +326,8 @@ impl App {
             keys,
             clock,
             dummy_hash,
+            limits: limits::Limits::default(),
+            counters: Counters::default(),
             inner: Mutex::new(Inner { mem, store }),
         })))
     }
@@ -365,6 +405,8 @@ fn cred_of(a: &Account) -> Cred {
         user_id: a.user.id,
         password_hash: a.password_hash.clone(),
         email: a.email.clone(),
+        // Until the person follows the link mailed to it.
+        email_verified: false,
     }
 }
 
@@ -405,6 +447,7 @@ pub fn client_of(id: &str, rec: &AppRec) -> Result<Client, String> {
         keys,
         exchange_to: rec.exchange_to.clone(),
         post_logout_redirect_uris: rec.post_logout_redirect_uris.clone(),
+        consent: rec.consent,
     })
 }
 
@@ -417,6 +460,7 @@ pub fn rec_of(c: &Client) -> AppRec {
         jwks: c.keys.iter().map(tokens::ClientKey::jwk).collect(),
         exchange_to: c.exchange_to.clone(),
         post_logout_redirect_uris: c.post_logout_redirect_uris.clone(),
+        consent: c.consent,
     }
 }
 
@@ -588,6 +632,10 @@ pub fn router(app: App) -> Router {
             .route("/admin/state", get(admin_state))
             .route("/admin/actions", axum::routing::post(admin_action))
             .route("/admin/credentials", axum::routing::post(admin_credentials))
+            .route(
+                "/admin/factors/reset",
+                axum::routing::post(admin_factors_reset),
+            )
             .route("/admin/apps", axum::routing::post(admin_app_register))
             .route(
                 "/admin/apps/{client_id}",
@@ -612,8 +660,39 @@ pub fn router(app: App) -> Router {
             .route("/console/config.json", get(console_config));
     }
     r.route("/account/password", axum::routing::post(account_password))
+        .route(
+            "/account/passkeys/options",
+            axum::routing::post(passkey_options),
+        )
+        .route(
+            "/account/passkeys",
+            get(passkey_list).post(passkey_register),
+        )
+        .route(
+            "/account/passkeys/{id}",
+            axum::routing::delete(passkey_remove),
+        )
+        .route("/account/consents", get(consent_list))
+        .route(
+            "/account/email/verification",
+            axum::routing::post(email_verification),
+        )
+        .route(
+            "/account/totp",
+            get(totp_state).post(totp_confirm).delete(totp_remove),
+        )
+        .route("/account/totp/options", axum::routing::post(totp_options))
+        .route("/reset", get(reset_get).post(reset_post))
+        .route("/reset/new", get(reset_new_get).post(reset_new_post))
+        .route("/verify-email", get(verify_get).post(verify_post))
+        .route(
+            "/account/consents/{client_id}",
+            axum::routing::delete(consent_withdraw),
+        )
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/jwks", get(jwks))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/authorize", get(authorize_get).post(authorize_post))
         .route("/token", axum::routing::post(token))
         .route("/userinfo", get(userinfo).post(userinfo))
@@ -628,12 +707,234 @@ pub fn router(app: App) -> Router {
             get(|| async { asset("image/svg+xml", ui::ICON_SVG.as_bytes()) }),
         )
         .route(
+            "/passkey.js",
+            get(|| async {
+                let mut r = include_bytes!("../assets/passkey.js")
+                    .as_slice()
+                    .into_response();
+                let h = r.headers_mut();
+                h.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/javascript; charset=utf-8"),
+                );
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                r
+            }),
+        )
+        .route(
             "/apple-touch-icon.png",
             get(|| async { asset("image/png", ui::APPLE_TOUCH_ICON) }),
         )
         .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            rate_limit,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            access_log,
+        ))
         .layer(axum::middleware::map_response(security_headers))
         .with_state(app)
+}
+
+/// One JSON line per request: time, client address, method, path (never the query,
+/// which carries codes and states), status and duration. Nothing else: no headers, no
+/// bodies, no identifiers of accounts. Server errors are counted for `/metrics`.
+async fn access_log(
+    State(app): State<App>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let start = std::time::Instant::now();
+    let method = req.method().clone();
+    let path: String = req.uri().path().chars().take(200).collect();
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let fwd = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let r = next.run(req).await;
+    if r.status().is_server_error() {
+        bump(&app.0.counters.responses_5xx);
+    }
+    if app.0.cfg.access_log {
+        let ip = limits::client_ip(peer, fwd.as_deref(), &app.0.cfg.trusted_proxies);
+        let line = json!({
+            "t": app.now(),
+            "ip": ip.map(|i| i.to_string()),
+            "method": method.as_str(),
+            "path": path,
+            "status": r.status().as_u16(),
+            "ms": start.elapsed().as_millis() as u64,
+        });
+        eprintln!("{line}");
+    }
+    r
+}
+
+/// Requests that change state are limited per client address (see `limits`). The
+/// address comes from the connection (`ConnectInfo`), or from `X-Forwarded-For` when
+/// the connection is from a trusted proxy.
+async fn rate_limit(
+    State(app): State<App>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE) {
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0.ip());
+        let fwd = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok());
+        if let Some(ip) = limits::client_ip(peer, fwd, &app.0.cfg.trusted_proxies)
+            && !app.0.limits.ip_allows(ip, app.now())
+        {
+            bump(&app.0.counters.rate_limited);
+            let mut r = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "slow_down" })),
+            )
+                .into_response();
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return r;
+        }
+    }
+    next.run(req).await
+}
+
+/// `GET /health`: 200 when the state is reachable and the database answers, 503 otherwise.
+/// For load balancers and orchestrators; tells nothing about the accounts.
+async fn health(State(app): State<App>) -> Response {
+    let g = app.lock();
+    let ok = g.store.as_ref().is_none_or(|s| s.ping().is_ok());
+    drop(g);
+    let (code, status) = if ok {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    };
+    let mut r = (code, Json(json!({ "status": status }))).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+/// `GET /metrics`: Prometheus text format. Off unless `metrics_token` is configured;
+/// then it needs `Authorization: Bearer <metrics_token>`. Counts only, no identifiers.
+async fn metrics(State(app): State<App>, headers: HeaderMap) -> Response {
+    let Some(want) = app.0.cfg.metrics_token.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let a = Sha256::digest(given.as_bytes());
+    let b = Sha256::digest(want.as_bytes());
+    if !bool::from(a.ct_eq(&b)) {
+        return bearer_error("invalid_token");
+    }
+    let now = app.now();
+    let (users, sessions, apps, passkeys, refresh) = {
+        let g = app.lock();
+        (
+            g.mem.model.users.len(),
+            g.mem
+                .sessions
+                .values()
+                .filter(|s| s.expires_at > now)
+                .count(),
+            g.mem.apps.len(),
+            g.mem.passkeys.len(),
+            g.mem.refresh.len(),
+        )
+    };
+    let c = &app.0.counters;
+    let ld = |x: &std::sync::atomic::AtomicU64| x.load(std::sync::atomic::Ordering::Relaxed);
+    let mut out = String::new();
+    let mut g = |name: &str, kind: &str, help: &str, v: u64| {
+        out.push_str(&format!(
+            "# HELP akwaba_{name} {help}\n# TYPE akwaba_{name} {kind}\nakwaba_{name} {v}\n"
+        ));
+    };
+    g("users", "gauge", "Accounts in the model.", users as u64);
+    g(
+        "sessions",
+        "gauge",
+        "Browser sessions not expired.",
+        sessions as u64,
+    );
+    g(
+        "applications",
+        "gauge",
+        "Registered applications.",
+        apps as u64,
+    );
+    g("passkeys", "gauge", "Registered passkeys.", passkeys as u64);
+    g(
+        "refresh_tokens",
+        "gauge",
+        "Refresh tokens held.",
+        refresh as u64,
+    );
+    g(
+        "sign_in_ok_total",
+        "counter",
+        "Password sign-ins that succeeded.",
+        ld(&c.sign_in_ok),
+    );
+    g(
+        "sign_in_failed_total",
+        "counter",
+        "Password sign-ins that failed.",
+        ld(&c.sign_in_failed),
+    );
+    g(
+        "sign_in_throttled_total",
+        "counter",
+        "Password sign-ins refused while a login waits.",
+        ld(&c.sign_in_throttled),
+    );
+    g(
+        "passkey_ok_total",
+        "counter",
+        "Passkey sign-ins that succeeded.",
+        ld(&c.passkey_ok),
+    );
+    g(
+        "passkey_failed_total",
+        "counter",
+        "Passkey sign-ins that failed.",
+        ld(&c.passkey_failed),
+    );
+    g(
+        "rate_limited_total",
+        "counter",
+        "Requests refused by the per-address limit.",
+        ld(&c.rate_limited),
+    );
+    g(
+        "responses_5xx_total",
+        "counter",
+        "Server errors returned.",
+        ld(&c.responses_5xx),
+    );
+    let mut r = out.into_response();
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    r
 }
 
 async fn security_headers(mut r: Response) -> Response {
@@ -718,13 +1019,112 @@ fn error_page(status: StatusCode, lang: Lang, m: Msg) -> Response {
     (status, Html(ui::error(lang, m))).into_response()
 }
 
+/// The sign-in page: its own script (the passkey button) and nothing else. It works
+/// without the script; the passkey button only appears when the browser has WebAuthn
+/// and the issuer has a domain name a passkey can be bound to.
 fn login_form(
+    app: &App,
     lang: Lang,
+    pend: &Pending,
     request: &str,
-    client_id: &str,
-    failed_login: Option<&str>,
-) -> Html<String> {
-    Html(ui::login(lang, request, client_id, failed_login))
+    failed: Option<ui::Failed<'_>>,
+) -> Response {
+    let pk = rp(app)
+        .zip(pend.passkey_challenge.as_deref())
+        .map(|((rp_id, _), ch)| (ch.to_owned(), rp_id));
+    let pk = pk.as_ref().map(|(c, r)| (c.as_str(), r.as_str()));
+    let reset = app.0.cfg.outbox.is_some();
+    let r = Html(ui::login(lang, request, &pend.client_id, failed, pk, reset)).into_response();
+    with_form_csp(r, "script-src 'self'; ", &pend.redirect_uri)
+}
+
+/// The page's own policy: its forms post to this server only, and the answer may then
+/// redirect to the application's registered address (browsers apply `form-action` to
+/// the redirect after a form too).
+fn with_form_csp(mut r: Response, script: &str, redirect_uri: &str) -> Response {
+    let target = form_target(redirect_uri);
+    let csp = format!(
+        "default-src 'none'; {script}style-src 'unsafe-inline'; img-src 'self'; \
+         form-action 'self' {target}; frame-ancestors 'none'; base-uri 'none'"
+    );
+    if let Ok(v) = HeaderValue::from_str(&csp) {
+        r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    r
+}
+
+/// The CSP source of a registered redirect address: its origin (`https://app.example`),
+/// or its scheme for a native application (`com.example.app:`). Registered addresses
+/// have no whitespace, quote or semicolon (see `redirect_uri_acceptable`).
+fn form_target(u: &str) -> String {
+    let Some((scheme, rest)) = u.split_once(':') else {
+        return String::new();
+    };
+    match rest.strip_prefix("//") {
+        Some(r) if scheme == "https" || scheme == "http" => {
+            let auth = r.split(['/', '?']).next().unwrap_or("");
+            format!("{scheme}://{auth}")
+        }
+        _ => format!("{scheme}:"),
+    }
+}
+
+/// The consent page, as a response.
+fn consent_page(lang: Lang, request: &str, pend: &Pending) -> Response {
+    let scopes: Vec<&str> = requested_scopes(&pend.scope);
+    let r = Html(ui::consent(lang, request, &pend.client_id, &scopes)).into_response();
+    with_form_csp(r, "", &pend.redirect_uri)
+}
+
+/// The distinct scopes of a request, in order, `openid` first.
+fn requested_scopes(scope: &str) -> Vec<&str> {
+    let mut v: Vec<&str> = vec!["openid"];
+    for s in scope.split(' ').filter(|s| !s.is_empty()) {
+        if !v.contains(&s) {
+            v.push(s);
+        }
+    }
+    v
+}
+
+/// The WebAuthn relying party: identifier (the issuer's host name) and origin. `None`
+/// when the issuer is an IP address, to which browsers bind no passkey.
+fn rp(app: &App) -> Option<(String, String)> {
+    let i = app.issuer();
+    let (scheme, rest) = i.split_once("://")?;
+    let hostport = rest.split('/').next()?;
+    let host = if hostport.starts_with('[') {
+        return None;
+    } else {
+        hostport.split(':').next()?
+    };
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if scheme != "https" && host != "localhost" {
+        return None;
+    }
+    Some((host.to_owned(), format!("{scheme}://{hostport}")))
+}
+
+/// The user handle of an account in its passkeys: opaque, stable, no personal data.
+fn user_handle(app: &App, uid: u64) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(b"akwaba-id passkey user handle\n");
+    h.update(app.issuer().as_bytes());
+    h.update(b"\n");
+    h.update(uid.to_be_bytes());
+    h.finalize()[..16].to_vec()
+}
+
+/// How a person signed in, as `amr` values (RFC 8176).
+fn amr_password() -> Vec<String> {
+    vec!["pwd".into()]
+}
+
+fn amr_passkey(p: &journal::Passkey) -> Vec<String> {
+    let kind = if p.backup_eligible { "swk" } else { "hwk" };
+    vec![kind.into(), "mfa".into()]
 }
 
 fn accept_language(h: &HeaderMap) -> Option<&str> {
@@ -802,6 +1202,10 @@ async fn authorize_get(
     let now = app.now();
     let mut tx = app.tx();
     tx.apply(Event::Purge { now });
+    let mut pk = [0u8; 32];
+    if getrandom::fill(&mut pk).is_err() {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+    }
     let pend = Pending {
         client_id: client.client_id.clone(),
         redirect_uri: ru.clone(),
@@ -811,6 +1215,10 @@ async fn authorize_get(
         scope,
         expires_at: now + PENDING_TTL,
         attempts: 0,
+        passkey_challenge: Some(URL_SAFE_NO_PAD.encode(pk)),
+        force_consent: prompt.contains(&"consent"),
+        consent_sid: None,
+        second_factor_for: None,
     };
     // Single sign-on: a live session of an account the model still holds, recent
     // enough for `max_age`, signs in without the form unless `prompt=login`.
@@ -818,17 +1226,19 @@ async fn authorize_get(
         .filter(|(_, s)| max_age.is_none_or(|m| now.saturating_sub(s.auth_time) <= m))
         .and_then(|(_, s)| model_user(tx.mem(), s.user_id).map(|u| (u, s)));
     if let Some((user, s)) = live.filter(|_| !force) {
-        let r = code_response(&app, &mut tx, lang, &pend, user, &s, now);
+        let ask = if none { Ask::NoPage } else { Ask::Page };
+        let r = code_response(&app, &mut tx, lang, &pend, user, &s, now, ask);
         return tx.finish(r);
     }
     if none {
         return tx.finish(redirect_error(&app, ru, state, "login_required"));
     }
+    let page = login_form(&app, lang, &pend, &id, None);
     tx.apply(Event::PendingNew {
         key: key_of(&id),
         p: pend,
     });
-    tx.finish(login_form(lang, &id, &client.client_id, None).into_response())
+    tx.finish(page)
 }
 
 async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
@@ -849,18 +1259,51 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
     };
     let key = key_of(req);
     let now = app.now();
-    let client_id = match app.lock().mem.pending.get(&key) {
-        Some(x) if x.expires_at > now => x.client_id.clone(),
+    let pend = match app.lock().mem.pending.get(&key) {
+        Some(x) if x.expires_at > now => x.clone(),
         _ => return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired),
     };
+    // A request awaiting consent takes only the consent answer (or a language change).
+    if pend.consent_sid.is_some() {
+        return match p.get("consent").map(String::as_str) {
+            Some(a @ ("allow" | "deny")) => {
+                consent_answer(&app, &headers, lang, &key, &pend, a == "allow", now)
+            }
+            None if p.len() <= 2 && p.contains_key("lang") => consent_page(lang, req, &pend),
+            _ => error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest),
+        };
+    }
+    if p.contains_key("consent") {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+    }
+    // After the password, only the second step (or a language change).
+    if let Some(uid) = pend.second_factor_for {
+        return match p.get("otp") {
+            Some(code) => second_factor(&app, &headers, lang, req, &key, uid, code, now),
+            None if p.len() <= 2 && p.contains_key("lang") => {
+                Html(ui::second_factor(lang, req, false)).into_response()
+            }
+            None => error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest),
+        };
+    }
+    if p.contains_key("credential") {
+        return passkey_sign_in(&app, &headers, lang, req, &key, &pend, &p, now);
+    }
     let (Some(login), Some(pw)) = (p.get("login"), p.get("password")) else {
         // The language switch: the same form again, in the chosen language; nothing else changes.
         if p.contains_key("lang") && !p.contains_key("login") && !p.contains_key("password") {
-            return login_form(lang, req, &client_id, None).into_response();
+            return login_form(&app, lang, &pend, req, None);
         }
         return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
 
+    // Too many failures for this login: no hashing, the person is told to wait.
+    if app.0.limits.login_wait(login, now) > 0 {
+        bump(&app.0.counters.sign_in_throttled);
+        let mut page = login_form(&app, lang, &pend, req, Some(ui::Failed::Throttled(login)));
+        *page.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        return page;
+    }
     // The slow hash runs without holding the lock.
     let found = app.lock().mem.accounts.get(login.as_str()).cloned();
     let hash = found
@@ -876,6 +1319,24 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
     let user = found
         .filter(|c| ok && tx.mem().accounts.get(login.as_str()) == Some(c))
         .and_then(|c| model_user(tx.mem(), c.user_id));
+    if user.is_some() {
+        bump(&app.0.counters.sign_in_ok);
+        app.0.limits.login_succeeded(login);
+    } else {
+        bump(&app.0.counters.sign_in_failed);
+        app.0.limits.login_failed(login, now);
+    }
+    // An account with an authenticator app: its code is the second step.
+    if let Some(u) = &user
+        && app.0.cfg.totp_key.is_some()
+        && tx.mem().totp.contains_key(&u.id)
+    {
+        tx.apply(Event::PendingSecondFactor {
+            key: key.clone(),
+            user_id: u.id,
+        });
+        return tx.finish(Html(ui::second_factor(lang, req, false)).into_response());
+    }
     let previous = session_of(tx.mem(), &headers).map(|(k, _)| k);
     let r = authorize_decide(
         &app,
@@ -884,9 +1345,235 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         Form {
             req,
             key: &key,
-            client_id: &client_id,
-            login,
+            failed: ui::Failed::Password(login),
             previous,
+            amr: amr_password(),
+        },
+        user,
+        now,
+    );
+    tx.finish(r)
+}
+
+/// The answer of the consent page. Only the browser session that signed in may give
+/// it: the request names that session, and the cookie must be the same.
+fn consent_answer(
+    app: &App,
+    headers: &HeaderMap,
+    lang: Lang,
+    key: &str,
+    pend: &Pending,
+    allow: bool,
+    now: u64,
+) -> Response {
+    let mut tx = app.tx();
+    // Used once, whatever the answer.
+    tx.apply(Event::PendingDrop {
+        key: key.to_owned(),
+    });
+    let live = session_of(tx.mem(), headers)
+        .filter(|(_, s)| pend.consent_sid.as_deref() == Some(s.sid.as_str()))
+        .and_then(|(_, s)| model_user(tx.mem(), s.user_id).map(|u| (u, s)));
+    let Some((user, s)) = live else {
+        return tx.finish(error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired));
+    };
+    if !allow {
+        let r = redirect_error(
+            app,
+            &pend.redirect_uri,
+            pend.state.as_deref(),
+            "access_denied",
+        );
+        return tx.finish(r);
+    }
+    tx.apply(Event::GrantSet {
+        user_id: user.id,
+        client_id: pend.client_id.clone(),
+        scopes: requested_scopes(&pend.scope)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        at: now,
+    });
+    let r = code_response(app, &mut tx, lang, pend, user, &s, now, Ask::Given);
+    tx.finish(r)
+}
+
+/// Key of the per-account limit on second-factor codes (not a login string: a NUL
+/// cannot be typed in a login).
+fn otp_limit_key(uid: u64) -> String {
+    format!("\0totp {uid}")
+}
+
+/// The digest a recovery code is stored as: case, spaces and dashes do not matter.
+fn recovery_digest(code: &str) -> String {
+    let n: String = code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    key_of(&n)
+}
+
+/// The second step: a current code of the account's authenticator app (each time step
+/// once), or one of its recovery codes (each once). Failures count against the request
+/// and against the account, whatever request they come from.
+#[allow(clippy::too_many_arguments)]
+fn second_factor(
+    app: &App,
+    headers: &HeaderMap,
+    lang: Lang,
+    req: &str,
+    key: &str,
+    uid: u64,
+    code: &str,
+    now: u64,
+) -> Response {
+    let limit = otp_limit_key(uid);
+    let mut tx = app.tx();
+    let (Some(k), Some(t)) = (
+        app.0.cfg.totp_key.as_ref(),
+        tx.mem().totp.get(&uid).cloned(),
+    ) else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+    };
+    let mut amr = None;
+    if app.0.limits.login_wait(&limit, now) == 0 {
+        let secret = URL_SAFE_NO_PAD
+            .decode(&t.sealed)
+            .ok()
+            .and_then(|s| k.open(uid, &s));
+        if let Some(step) = secret.and_then(|s| totp::check(&s, code, now, Some(t.last_step))) {
+            tx.apply(Event::TotpUsed { user_id: uid, step });
+            amr = Some(vec!["pwd".into(), "otp".into(), "mfa".into()]);
+        } else {
+            let d = recovery_digest(code);
+            if code.len() >= 10 && t.recovery.contains(&d) {
+                tx.apply(Event::TotpRecoveryUsed {
+                    user_id: uid,
+                    digest: d,
+                });
+                amr = Some(vec!["pwd".into(), "mfa".into()]);
+            }
+        }
+    }
+    let Some(amr) = amr else {
+        app.0.limits.login_failed(&limit, now);
+        let attempts = tx
+            .mem()
+            .pending
+            .get(key)
+            .map_or(MAX_ATTEMPTS, |p| p.attempts);
+        if attempts + 1 >= MAX_ATTEMPTS {
+            tx.apply(Event::PendingDrop {
+                key: key.to_owned(),
+            });
+            return tx.finish(error_page(StatusCode::BAD_REQUEST, lang, Msg::TooMany));
+        }
+        tx.apply(Event::PendingAttempt {
+            key: key.to_owned(),
+        });
+        let page = (
+            StatusCode::UNAUTHORIZED,
+            Html(ui::second_factor(lang, req, true)),
+        )
+            .into_response();
+        return tx.finish(page);
+    };
+    app.0.limits.login_succeeded(&limit);
+    let user = model_user(tx.mem(), uid);
+    let previous = session_of(tx.mem(), headers).map(|(k, _)| k);
+    let r = authorize_decide(
+        app,
+        &mut tx,
+        lang,
+        Form {
+            req,
+            key,
+            failed: ui::Failed::Passkey,
+            previous,
+            amr,
+        },
+        user,
+        now,
+    );
+    tx.finish(r)
+}
+
+/// Sign-in with a passkey (WebAuthn 7.2): the assertion answers the page's challenge,
+/// names a registered credential, and its signature verifies with that credential's
+/// public key; the counter must grow. A failure counts as a failed attempt.
+#[allow(clippy::too_many_arguments)]
+fn passkey_sign_in(
+    app: &App,
+    headers: &HeaderMap,
+    lang: Lang,
+    req: &str,
+    key: &str,
+    pend: &Pending,
+    p: &HashMap<String, String>,
+    now: u64,
+) -> Response {
+    let field = |k: &str| p.get(k).and_then(|v| URL_SAFE_NO_PAD.decode(v).ok());
+    let mut tx = app.tx();
+    let verified = (|| {
+        let (rp_id, origin) = rp(app)?;
+        let challenge = URL_SAFE_NO_PAD
+            .decode(pend.passkey_challenge.as_deref()?)
+            .ok()?;
+        let id = p.get("credential")?;
+        let pk = tx.mem().passkeys.get(id)?.clone();
+        // The authenticator names the account too; it must be the passkey's.
+        if let Some(h) = p.get("user_handle").filter(|h| !h.is_empty())
+            && URL_SAFE_NO_PAD.decode(h).ok()? != user_handle(app, pk.user_id)
+        {
+            return None;
+        }
+        let k = tokens::ClientKey::from_jwk(&pk.jwk).ok()?;
+        let e = tokens::webauthn::Expect {
+            rp_id: &rp_id,
+            origin: &origin,
+            challenge: &challenge,
+            user_verification: true,
+        };
+        let ok = tokens::webauthn::verify_authentication(
+            &e,
+            &k,
+            pk.sign_count,
+            &field("client_data")?,
+            &field("authenticator_data")?,
+            &field("signature")?,
+        )
+        .ok()?;
+        Some((id.clone(), pk, ok.sign_count))
+    })();
+    let (user, amr) = match verified {
+        Some((id, pk, sign_count)) => {
+            tx.apply(Event::PasskeyUsed {
+                id,
+                sign_count,
+                at: now,
+            });
+            (model_user(tx.mem(), pk.user_id), amr_passkey(&pk))
+        }
+        None => (None, Vec::new()),
+    };
+    bump(if user.is_some() {
+        &app.0.counters.passkey_ok
+    } else {
+        &app.0.counters.passkey_failed
+    });
+    let previous = session_of(tx.mem(), headers).map(|(k, _)| k);
+    let r = authorize_decide(
+        app,
+        &mut tx,
+        lang,
+        Form {
+            req,
+            key,
+            failed: ui::Failed::Passkey,
+            previous,
+            amr,
         },
         user,
         now,
@@ -898,10 +1585,12 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
 struct Form<'a> {
     req: &'a str,
     key: &'a str,
-    client_id: &'a str,
-    login: &'a str,
+    /// What to show if the attempt fails.
+    failed: ui::Failed<'a>,
     /// The browser's current session, replaced by the new one (no session fixation).
     previous: Option<String>,
+    /// How the person authenticated, if the attempt succeeds.
+    amr: Vec<String>,
 }
 
 fn authorize_decide(
@@ -915,9 +1604,9 @@ fn authorize_decide(
     let Form {
         req,
         key,
-        client_id,
-        login,
+        failed,
         previous,
+        amr,
     } = f;
     let Some(pend) = tx
         .mem()
@@ -938,11 +1627,9 @@ fn authorize_decide(
         tx.apply(Event::PendingAttempt {
             key: key.to_owned(),
         });
-        return (
-            StatusCode::UNAUTHORIZED,
-            login_form(lang, req, client_id, Some(login)),
-        )
-            .into_response();
+        let mut page = login_form(app, lang, &pend, req, Some(failed));
+        *page.status_mut() = StatusCode::UNAUTHORIZED;
+        return page;
     };
     tx.apply(Event::PendingDrop {
         key: key.to_owned(),
@@ -971,17 +1658,30 @@ fn authorize_decide(
         sid,
         auth_time: now,
         expires_at: now + app.0.cfg.session_ttl,
+        amr,
     };
     tx.apply(Event::SessionNew {
         key: key_of(&cookie),
         s: s.clone(),
     });
-    let mut r = code_response(app, tx, lang, &pend, user, &s, now);
+    let mut r = code_response(app, tx, lang, &pend, user, &s, now, Ask::Page);
     set_session_cookie(&mut r, &cookie, app.0.cfg.session_ttl);
     r
 }
 
+/// Whether the consent page may be shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// It may (an interactive request).
+    Page,
+    /// It may not (`prompt=none`): `consent_required` instead.
+    NoPage,
+    /// The person just allowed the request.
+    Given,
+}
+
 /// Redirect to the application with a new code for `user`, whose session is `s`.
+#[allow(clippy::too_many_arguments)]
 fn code_response(
     app: &App,
     tx: &mut Tx,
@@ -990,6 +1690,7 @@ fn code_response(
     user: User,
     s: &Session,
     now: u64,
+    consent: Ask,
 ) -> Response {
     let Some(client) = client_in(tx.mem(), &pend.client_id) else {
         return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
@@ -1001,6 +1702,44 @@ fn code_response(
             pend.state.as_deref(),
             "access_denied",
         );
+    }
+    // A third-party application needs the person's consent to the scopes it asks.
+    if client.consent && consent != Ask::Given {
+        let granted = tx
+            .mem()
+            .grants
+            .get(&journal::grant_key(user.id, &client.client_id))
+            .is_some_and(|g| {
+                requested_scopes(&pend.scope)
+                    .iter()
+                    .all(|w| g.scopes.iter().any(|h| h == w))
+            });
+        if pend.force_consent || !granted {
+            if consent == Ask::NoPage {
+                return redirect_error(
+                    app,
+                    &pend.redirect_uri,
+                    pend.state.as_deref(),
+                    "consent_required",
+                );
+            }
+            let Ok(id) = random_token() else {
+                return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+            };
+            let p = Pending {
+                consent_sid: Some(s.sid.clone()),
+                expires_at: now + PENDING_TTL,
+                attempts: 0,
+                passkey_challenge: None,
+                ..pend.clone()
+            };
+            let page = consent_page(lang, &id, &p);
+            tx.apply(Event::PendingNew {
+                key: key_of(&id),
+                p,
+            });
+            return page;
+        }
     }
     let Ok((code, ckey, grant)) = oidc_core::prepare(
         &client.client_id,
@@ -1020,6 +1759,7 @@ fn code_response(
             scope: pend.scope.clone(),
             auth_time: Some(s.auth_time),
             sid: Some(s.sid.clone()),
+            amr: s.amr.clone(),
         },
     });
     let mut q = vec![("code", code.as_str()), ("iss", app.issuer())];
@@ -1385,6 +2125,7 @@ fn issue(
         iat: now,
         jti: tid.to_string(),
         ranks,
+        scope: scope.to_owned(),
         cnf: jkt.clone().map(|jkt| tokens::Cnf { jkt }),
         act: None,
     };
@@ -1400,6 +2141,7 @@ fn issue(
                 nonce: meta.nonce.clone(),
                 auth_time: meta.auth_time,
                 sid: meta.sid.clone(),
+                amr: meta.amr.clone(),
             };
             Some(app.0.keys.sign(&c).map_err(|_| server())?)
         }
@@ -1487,6 +2229,7 @@ fn token_code(
         scope: "openid".into(),
         auth_time: None,
         sid: None,
+        amr: Vec::new(),
     });
     tx.apply(Event::CodeSpent { key: key.clone() });
     let Some(user) = model_user(tx.mem(), grant.user_id) else {
@@ -1663,6 +2406,8 @@ fn token_exchange(
         iat: now,
         jti: tid.to_string(),
         ranks,
+        // The subject token's scopes, never more.
+        scope: c.scope,
         cnf: jkt.clone().map(|jkt| tokens::Cnf { jkt }),
         act: Some(tokens::Act {
             sub: client.client_id.clone(),
@@ -1743,17 +2488,13 @@ fn presented_access(
 /// Verify an access token issued to any registered client, and check that the model
 /// still holds it (not revoked, account not deleted).
 fn live_access(app: &App, tok: &str) -> Option<AccessClaims> {
-    let auds: Vec<&str> = app
-        .0
-        .cfg
-        .clients
-        .iter()
-        .map(|c| c.client_id.as_str())
-        .collect();
+    let g = app.lock();
+    // The registry, not the configuration: registered applications count, retired
+    // ones no longer do.
+    let auds: Vec<&str> = g.mem.apps.keys().map(String::as_str).collect();
     let c: AccessClaims = app.0.keys.verify_for(tok, app.issuer(), &auds).ok()?;
     let tid: u64 = c.jti.parse().ok()?;
     let uid: u64 = c.sub.parse().ok()?;
-    let g = app.lock();
     g.mem
         .model
         .tokens
@@ -1768,6 +2509,10 @@ async fn userinfo(State(app): State<App>, method: Method, headers: HeaderMap) ->
         Err(r) => return r,
     };
     let mut v = json!({ "sub": c.sub });
+    // Claims beyond `sub` only for the scopes the token was granted.
+    if !c.scope.split(' ').any(|s| s == "email") {
+        return Json(v).into_response();
+    }
     let uid: u64 = c.sub.parse().unwrap_or(u64::MAX);
     let email = app
         .lock()
@@ -1775,9 +2520,10 @@ async fn userinfo(State(app): State<App>, method: Method, headers: HeaderMap) ->
         .accounts
         .values()
         .find(|c| c.user_id == uid)
-        .and_then(|c| c.email.clone());
-    if let Some(e) = email {
+        .and_then(|c| c.email.clone().map(|e| (e, c.email_verified)));
+    if let Some((e, verified)) = email {
         v["email"] = Value::String(e);
+        v["email_verified"] = Value::Bool(verified);
     }
     Json(v).into_response()
 }
@@ -1918,6 +2664,7 @@ async fn admin_state(State(app): State<App>, method: Method, headers: HeaderMap)
             json!({ "client_id": id, "num": a.num, "kind": kind,
                     "redirect_uris": a.redirect_uris,
                     "post_logout_redirect_uris": a.post_logout_redirect_uris,
+                    "consent": a.consent,
                     "exchange_to": a.exchange_to, "jwks": a.jwks })
         })
         .collect();
@@ -1995,6 +2742,9 @@ struct AppSettings {
     /// On change of a `secret` application: issue a new secret (the old one stops).
     #[serde(default)]
     rotate_secret: bool,
+    /// Ask the person's consent (a third-party application).
+    #[serde(default)]
+    consent: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -2047,6 +2797,7 @@ fn app_rec(
         jwks: Vec::new(),
         exchange_to: s.exchange_to,
         post_logout_redirect_uris: s.post_logout_redirect_uris,
+        consent: s.consent,
     };
     // Keys are stored in canonical form, so the record reads back the same.
     for j in &s.jwks {
@@ -2238,6 +2989,58 @@ struct CredRequest {
 /// tokens: same organization, not more powerful, user-management permission. So an
 /// organization administrator can never take over an operator or another
 /// organization's account by resetting its password.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FactorsReset {
+    user_id: u64,
+}
+
+/// `POST /admin/factors/reset`: remove an account's authenticator app and passkeys (a
+/// person who lost both phone and recovery codes). The model decides, as for setting a
+/// password: the actor must be allowed to sign the account out.
+async fn admin_factors_reset(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match admin_actor(&app, &headers, &method, "/admin/factors/reset") {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(admin) = app.0.cfg.admin.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<FactorsReset>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let act = Action::RevokeTokens { target: r.user_id };
+    let mut tx = app.tx();
+    if !authz::authorize(&admin.policy, &tx.mem().model, &actor, &act) {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let keys: Vec<String> = tx
+        .mem()
+        .passkeys
+        .iter()
+        .filter(|(_, p)| p.user_id == r.user_id)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let had_totp = tx.mem().totp.contains_key(&r.user_id);
+    tx.apply(Event::TotpDrop { user_id: r.user_id });
+    for id in &keys {
+        tx.apply(Event::PasskeyDrop { id: id.clone() });
+    }
+    // Signed out too: whoever held the lost factors loses their sessions.
+    tx.apply(Event::Model { actor, act });
+    tx.finish(
+        Json(json!({ "applied": true, "totp": had_totp, "passkeys": keys.len() })).into_response(),
+    )
+}
+
 async fn admin_credentials(
     State(app): State<App>,
     method: Method,
@@ -2284,15 +3087,28 @@ async fn admin_credentials(
     {
         return admin_error(StatusCode::CONFLICT, "login_taken");
     }
+    // A verified address stays verified only if it does not change.
+    let email_verified = tx
+        .mem()
+        .accounts
+        .values()
+        .any(|c| c.user_id == r.user_id && c.email_verified && c.email == r.email);
     tx.apply(Event::Model { actor, act });
+    let to_verify = r.email.clone().filter(|_| !email_verified);
     tx.apply(Event::AccountSet {
         login: r.login,
         cred: Cred {
             user_id: r.user_id,
             password_hash: hash,
             email: r.email,
+            email_verified,
         },
     });
+    // A new address gets its confirmation link at once.
+    if let Some(e) = to_verify {
+        let lang = Lang::negotiate(None, accept_language(&headers));
+        mail_link(&app, &mut tx, lang, r.user_id, &e, Purpose::VerifyEmail);
+    }
     tx.finish_erasing(Json(json!({ "applied": true })).into_response())
 }
 
@@ -2307,6 +3123,782 @@ struct PasswordChange {
 /// token of any application and its current password. A wrong current password
 /// revokes the token presented, so a stolen token allows one guess. On success every
 /// token of the account is revoked.
+/// Passkeys an account may hold.
+pub const MAX_PASSKEYS: usize = 20;
+/// How long a passkey registration may take.
+const PASSKEY_CHALLENGE_TTL: u64 = 300;
+
+/// The account presenting the access token, by identifier and token identifier.
+fn account_of(
+    app: &App,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+) -> Result<(u64, u64), Response> {
+    let (c, _) = presented_access(app, headers, method, path)?;
+    match (c.sub.parse::<u64>(), c.jti.parse::<u64>()) {
+        (Ok(u), Ok(t)) => Ok((u, t)),
+        _ => Err(bearer_error("invalid_token")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyOptionsReq {
+    current_password: String,
+}
+
+/// `POST /account/passkeys/options`: the options of `navigator.credentials.create` for a
+/// new passkey of the account. The current password is required, so that a stolen
+/// access token alone cannot plant a passkey; a wrong one burns the token.
+async fn passkey_options(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (uid, tid) = match account_of(&app, &headers, &method, "/account/passkeys/options") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Some((rp_id, _)) = rp(&app) else {
+        return admin_error(StatusCode::CONFLICT, "passkeys_unavailable");
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<PasskeyOptionsReq>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let found = app
+        .lock()
+        .mem
+        .accounts
+        .iter()
+        .find(|(_, c)| c.user_id == uid)
+        .map(|(l, c)| (l.clone(), c.password_hash.clone()));
+    let Some((login, h)) = found else {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    };
+    let cur = r.current_password;
+    let ok = tokio::task::spawn_blocking(move || verify_password(&h, &cur))
+        .await
+        .unwrap_or(false);
+    let mut tx = app.tx();
+    if !ok {
+        tx.apply(Event::RevokeToken { id: tid });
+        return tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password"));
+    }
+    let mine: Vec<&String> = tx
+        .mem()
+        .passkeys
+        .iter()
+        .filter(|(_, p)| p.user_id == uid)
+        .map(|(id, _)| id)
+        .collect();
+    if mine.len() >= MAX_PASSKEYS {
+        return admin_error(StatusCode::CONFLICT, "too_many_passkeys");
+    }
+    let exclude: Vec<Value> = mine
+        .iter()
+        .map(|id| json!({ "type": "public-key", "id": id }))
+        .collect();
+    let mut ch = [0u8; 32];
+    if getrandom::fill(&mut ch).is_err() {
+        return admin_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    }
+    let ch = URL_SAFE_NO_PAD.encode(ch);
+    let now = app.now();
+    tx.apply(Event::Purge { now });
+    tx.apply(Event::ChallengeNew {
+        key: key_of(&ch),
+        c: Challenge {
+            user_id: Some(uid),
+            expires_at: now + PASSKEY_CHALLENGE_TTL,
+        },
+    });
+    let options = json!({
+        "challenge": ch,
+        "rp": { "id": rp_id, "name": "Akwaba ID" },
+        "user": {
+            "id": URL_SAFE_NO_PAD.encode(user_handle(&app, uid)),
+            "name": login,
+            "displayName": login,
+        },
+        "pubKeyCredParams": [
+            { "type": "public-key", "alg": -8 },
+            { "type": "public-key", "alg": -7 },
+        ],
+        "authenticatorSelection": { "residentKey": "required", "userVerification": "required" },
+        "attestation": "none",
+        "excludeCredentials": exclude,
+        "timeout": PASSKEY_CHALLENGE_TTL * 1000,
+    });
+    tx.finish(Json(options).into_response())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyRegistration {
+    name: String,
+    /// base64url, as the browser returned them.
+    client_data: String,
+    attestation_object: String,
+}
+
+/// `POST /account/passkeys`: store the passkey created with the options above.
+async fn passkey_register(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (uid, _) = match account_of(&app, &headers, &method, "/account/passkeys") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Some((rp_id, origin)) = rp(&app) else {
+        return admin_error(StatusCode::CONFLICT, "passkeys_unavailable");
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<PasskeyRegistration>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let name = r.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_name");
+    }
+    let bad = || admin_error(StatusCode::BAD_REQUEST, "invalid_passkey");
+    let (Ok(cd), Ok(att)) = (
+        URL_SAFE_NO_PAD.decode(&r.client_data),
+        URL_SAFE_NO_PAD.decode(&r.attestation_object),
+    ) else {
+        return bad();
+    };
+    // The challenge the browser answered names the outstanding registration.
+    let Some(ch) = serde_json::from_slice::<Value>(&cd).ok().and_then(|v| {
+        v.get("challenge")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }) else {
+        return bad();
+    };
+    let now = app.now();
+    let mut tx = app.tx();
+    let ckey = key_of(&ch);
+    match tx.mem().challenges.get(&ckey) {
+        Some(c) if c.user_id == Some(uid) && c.expires_at > now => {}
+        _ => return bad(),
+    }
+    // Used once, whatever the outcome.
+    tx.apply(Event::ChallengeDrop { key: ckey });
+    let Ok(challenge) = URL_SAFE_NO_PAD.decode(&ch) else {
+        return tx.finish(bad());
+    };
+    let e = tokens::webauthn::Expect {
+        rp_id: &rp_id,
+        origin: &origin,
+        challenge: &challenge,
+        user_verification: true,
+    };
+    let Ok(p) = tokens::webauthn::verify_registration(&e, &cd, &att) else {
+        return tx.finish(bad());
+    };
+    let id = URL_SAFE_NO_PAD.encode(&p.credential_id);
+    if tx.mem().passkeys.contains_key(&id) {
+        return tx.finish(admin_error(StatusCode::CONFLICT, "passkey_exists"));
+    }
+    tx.apply(Event::PasskeyAdd {
+        id: id.clone(),
+        p: journal::Passkey {
+            user_id: uid,
+            jwk: p.key.jwk(),
+            sign_count: p.sign_count,
+            name,
+            created: now,
+            last_used: None,
+            backup_eligible: p.backup_eligible,
+        },
+    });
+    tx.finish(Json(json!({ "applied": true, "id": id })).into_response())
+}
+
+/// `GET /account/passkeys`: the account's passkeys, without their keys.
+async fn passkey_list(State(app): State<App>, method: Method, headers: HeaderMap) -> Response {
+    let (uid, _) = match account_of(&app, &headers, &method, "/account/passkeys") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let g = app.lock();
+    let mut v: Vec<Value> = g
+        .mem
+        .passkeys
+        .iter()
+        .filter(|(_, p)| p.user_id == uid)
+        .map(|(id, p)| {
+            json!({ "id": id, "name": p.name, "created": p.created,
+                    "last_used": p.last_used, "synced": p.backup_eligible })
+        })
+        .collect();
+    v.sort_by_key(|p| p["created"].as_u64());
+    Json(json!({ "available": rp(&app).is_some(), "passkeys": v })).into_response()
+}
+
+/// `GET /account/consents`: the third-party applications the account allowed.
+async fn consent_list(State(app): State<App>, method: Method, headers: HeaderMap) -> Response {
+    let (uid, _) = match account_of(&app, &headers, &method, "/account/consents") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let prefix = format!("{uid} ");
+    let g = app.lock();
+    let mut v: Vec<Value> = g
+        .mem
+        .grants
+        .iter()
+        .filter_map(|(k, c)| k.strip_prefix(&prefix).map(|id| (id, c)))
+        .map(|(id, c)| json!({ "client_id": id, "scopes": c.scopes, "at": c.at }))
+        .collect();
+    v.sort_by(|a, b| a["client_id"].as_str().cmp(&b["client_id"].as_str()));
+    Json(json!({ "consents": v })).into_response()
+}
+
+/// `DELETE /account/consents/{client_id}`: withdraw a consent. The application's refresh
+/// tokens for the account end with it; its next sign-in asks again.
+async fn consent_withdraw(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    axum::extract::Path(client_id): axum::extract::Path<String>,
+) -> Response {
+    let path = format!("/account/consents/{client_id}");
+    let (uid, _) = match account_of(&app, &headers, &method, &path) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let mut tx = app.tx();
+    if !tx
+        .mem()
+        .grants
+        .contains_key(&journal::grant_key(uid, &client_id))
+    {
+        return admin_error(StatusCode::NOT_FOUND, "unknown_consent");
+    }
+    tx.apply(Event::GrantDrop {
+        user_id: uid,
+        client_id,
+    });
+    tx.finish(Json(json!({ "applied": true })).into_response())
+}
+
+/// `DELETE /account/passkeys/{id}`: remove one of the account's passkeys.
+async fn passkey_remove(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let path = format!("/account/passkeys/{id}");
+    let (uid, _) = match account_of(&app, &headers, &method, &path) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let mut tx = app.tx();
+    if tx.mem().passkeys.get(&id).is_none_or(|p| p.user_id != uid) {
+        return admin_error(StatusCode::NOT_FOUND, "unknown_passkey");
+    }
+    tx.apply(Event::PasskeyDrop { id });
+    tx.finish(Json(json!({ "applied": true })).into_response())
+}
+
+// ---------------------------------------------------------------- authenticator apps
+
+/// How long an authenticator app enrollment may take.
+const TOTP_ENROLL_TTL: u64 = 600;
+/// Recovery codes given with an authenticator app.
+pub const RECOVERY_CODES: usize = 10;
+
+/// The account's current password, checked off the lock; a wrong one burns the token.
+async fn current_password_ok(
+    app: &App,
+    uid: u64,
+    tid: u64,
+    given: String,
+) -> Result<(String, Cred), Response> {
+    let found = app
+        .lock()
+        .mem
+        .accounts
+        .iter()
+        .find(|(_, c)| c.user_id == uid)
+        .map(|(l, c)| (l.clone(), c.clone()));
+    let Some((login, cred)) = found else {
+        return Err(admin_error(StatusCode::FORBIDDEN, "forbidden"));
+    };
+    let h = cred.password_hash.clone();
+    let ok = tokio::task::spawn_blocking(move || verify_password(&h, &given))
+        .await
+        .unwrap_or(false);
+    if !ok {
+        let mut tx = app.tx();
+        tx.apply(Event::RevokeToken { id: tid });
+        return Err(tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password")));
+    }
+    Ok((login, cred))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithPassword {
+    current_password: String,
+}
+
+/// `GET /account/totp`: whether the account has an authenticator app.
+async fn totp_state(State(app): State<App>, method: Method, headers: HeaderMap) -> Response {
+    let (uid, _) = match account_of(&app, &headers, &method, "/account/totp") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let g = app.lock();
+    let t = g.mem.totp.get(&uid);
+    Json(json!({
+        "available": app.0.cfg.totp_key.is_some(),
+        "enabled": t.is_some(),
+        "created": t.map(|t| t.created),
+        "recovery_left": t.map_or(0, |t| t.recovery.len()),
+    }))
+    .into_response()
+}
+
+/// `POST /account/totp/options`: a new secret to add to an authenticator app (current
+/// password required). Shown once, as a QR code, a URI and in base32.
+async fn totp_options(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (uid, tid) = match account_of(&app, &headers, &method, "/account/totp/options") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Some(k) = app.0.cfg.totp_key.clone() else {
+        return admin_error(StatusCode::CONFLICT, "totp_unavailable");
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<WithPassword>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let (login, _) = match current_password_ok(&app, uid, tid, r.current_password).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let mut tx = app.tx();
+    if tx.mem().totp.contains_key(&uid) {
+        return admin_error(StatusCode::CONFLICT, "totp_exists");
+    }
+    let mut secret = zeroize::Zeroizing::new([0u8; totp::SECRET_LEN]);
+    if getrandom::fill(&mut *secret).is_err() {
+        return admin_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    }
+    let Ok(sealed) = k.seal(uid, &*secret) else {
+        return admin_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    };
+    let now = app.now();
+    tx.apply(Event::Purge { now });
+    tx.apply(Event::TotpEnrollNew {
+        user_id: uid,
+        e: journal::TotpEnroll {
+            sealed: URL_SAFE_NO_PAD.encode(sealed),
+            expires_at: now + TOTP_ENROLL_TTL,
+        },
+    });
+    let issuer = rp(&app).map_or_else(
+        || "Akwaba ID".to_owned(),
+        |(h, _)| format!("Akwaba ID ({h})"),
+    );
+    let (uri, qr) = totp::enrollment(&*secret, &issuer, &login);
+    tx.finish(
+        Json(json!({ "secret": totp::base32(&*secret), "uri": uri, "qr": qr })).into_response(),
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TotpCode {
+    code: String,
+}
+
+/// `POST /account/totp`: the first code proves the app holds the secret; the app is
+/// added and the recovery codes are shown, once.
+async fn totp_confirm(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (uid, _) = match account_of(&app, &headers, &method, "/account/totp") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Some(k) = app.0.cfg.totp_key.clone() else {
+        return admin_error(StatusCode::CONFLICT, "totp_unavailable");
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<TotpCode>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let now = app.now();
+    let mut tx = app.tx();
+    let Some(e) = tx
+        .mem()
+        .totp_enroll
+        .get(&uid)
+        .filter(|e| e.expires_at > now)
+        .cloned()
+    else {
+        return admin_error(StatusCode::CONFLICT, "no_enrollment");
+    };
+    let secret = URL_SAFE_NO_PAD
+        .decode(&e.sealed)
+        .ok()
+        .and_then(|s| k.open(uid, &s));
+    let Some(step) = secret.and_then(|s| totp::check(&s, &r.code, now, None)) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_code");
+    };
+    let mut codes = Vec::new();
+    for _ in 0..RECOVERY_CODES {
+        let mut b = [0u8; 7];
+        if getrandom::fill(&mut b).is_err() {
+            return admin_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        }
+        let c = totp::base32(&b)[..10].to_ascii_lowercase();
+        codes.push(format!("{}-{}", &c[..5], &c[5..]));
+    }
+    tx.apply(Event::TotpSet {
+        user_id: uid,
+        t: journal::Totp {
+            sealed: e.sealed,
+            last_step: step,
+            created: now,
+            recovery: codes.iter().map(|c| recovery_digest(c)).collect(),
+        },
+    });
+    tx.finish(Json(json!({ "applied": true, "recovery_codes": codes })).into_response())
+}
+
+/// `DELETE /account/totp`: remove the authenticator app (current password required).
+async fn totp_remove(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (uid, tid) = match account_of(&app, &headers, &method, "/account/totp") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Ok(r) = serde_json::from_slice::<WithPassword>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if let Err(resp) = current_password_ok(&app, uid, tid, r.current_password).await {
+        return resp;
+    }
+    let mut tx = app.tx();
+    if !tx.mem().totp.contains_key(&uid) {
+        return admin_error(StatusCode::NOT_FOUND, "no_totp");
+    }
+    tx.apply(Event::TotpDrop { user_id: uid });
+    tx.finish(Json(json!({ "applied": true })).into_response())
+}
+
+// ---------------------------------------------------------------- mailed links
+
+/// How long a password reset link works.
+pub const RESET_TTL: u64 = 30 * 60;
+/// How long an address verification link works.
+pub const VERIFY_TTL: u64 = 24 * 3600;
+/// At most one message per account and purpose in this many seconds.
+const MAIL_INTERVAL: u64 = 60;
+
+/// The language of a page reached by a link or a form: `lang`, else the browser's.
+fn page_lang(p: &HashMap<String, String>, headers: &HeaderMap) -> Lang {
+    p.get("lang")
+        .and_then(|l| Lang::from_code(l))
+        .unwrap_or_else(|| Lang::negotiate(None, accept_language(headers)))
+}
+
+/// Mail a link for `purpose` to `email`, unless one was sent less than a minute ago.
+/// An earlier link of the same purpose stops working. Never waits for the mail server.
+fn mail_link(app: &App, tx: &mut Tx, lang: Lang, uid: u64, email: &str, purpose: Purpose) {
+    let Some(outbox) = app.0.cfg.outbox.clone() else {
+        return;
+    };
+    let now = app.now();
+    let recent = tx
+        .mem()
+        .mail_tokens
+        .values()
+        .any(|t| t.user_id == uid && t.purpose == purpose && now < t.created + MAIL_INTERVAL);
+    let Ok(token) = random_token() else {
+        return;
+    };
+    if recent {
+        return;
+    }
+    let (ttl, path, subject, body) = match purpose {
+        Purpose::ResetPassword => (
+            RESET_TTL,
+            "reset/new",
+            lang.txt().mail_reset_subject,
+            lang.txt().mail_reset_body,
+        ),
+        Purpose::VerifyEmail => (
+            VERIFY_TTL,
+            "verify-email",
+            lang.txt().mail_verify_subject,
+            lang.txt().mail_verify_body,
+        ),
+    };
+    tx.apply(Event::MailTokenNew {
+        key: key_of(&token),
+        t: MailToken {
+            user_id: uid,
+            purpose,
+            email: email.to_owned(),
+            created: now,
+            expires_at: now + ttl,
+        },
+    });
+    let link = format!("{}/{path}?t={token}&lang={}", app.issuer(), lang.code());
+    outbox.send(email, subject, &body.replace("{link}", &link));
+}
+
+/// The live token `t` for `purpose`, still bound to the account's current address.
+fn mail_token(m: &Mem, t: &str, purpose: Purpose, now: u64) -> Option<(String, MailToken)> {
+    let key = key_of(t);
+    let tok = m.mail_tokens.get(&key)?;
+    let current = m
+        .accounts
+        .values()
+        .any(|c| c.user_id == tok.user_id && c.email.as_deref() == Some(tok.email.as_str()));
+    (tok.purpose == purpose && tok.expires_at > now && current).then(|| (key, tok.clone()))
+}
+
+fn query_params(q: Option<String>) -> HashMap<String, String> {
+    params(q.unwrap_or_default().as_bytes()).unwrap_or_default()
+}
+
+/// `GET /reset`: ask for a reset link.
+async fn reset_get(State(app): State<App>, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
+    let lang = page_lang(&query_params(q), &headers);
+    if app.0.cfg.outbox.is_none() {
+        return error_page(StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
+    }
+    Html(ui::reset_request(lang, false)).into_response()
+}
+
+/// `POST /reset`: mail a link if a login or a confirmed address matches. The answer is
+/// the same page whether or not one does, and comes before the mail is sent.
+async fn reset_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let p = params(&body).unwrap_or_default();
+    let lang = page_lang(&p, &headers);
+    if app.0.cfg.outbox.is_none() {
+        return error_page(StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
+    }
+    let Some(who) = p
+        .get("login")
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && l.len() <= 254)
+    else {
+        return Html(ui::reset_request(lang, false)).into_response();
+    };
+    let mut tx = app.tx();
+    let found = {
+        let m = tx.mem();
+        m.accounts
+            .get(who)
+            .or_else(|| {
+                m.accounts.values().find(|c| {
+                    c.email_verified
+                        && c.email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(who))
+                })
+            })
+            .filter(|c| c.email_verified)
+            .and_then(|c| c.email.clone().map(|e| (c.user_id, e)))
+            .filter(|(uid, _)| model_user(m, *uid).is_some())
+    };
+    if let Some((uid, email)) = found {
+        tx.apply(Event::Purge { now: app.now() });
+        mail_link(&app, &mut tx, lang, uid, &email, Purpose::ResetPassword);
+    }
+    tx.finish(Html(ui::reset_request(lang, true)).into_response())
+}
+
+/// `GET /reset/new?t=`: the form for the new password.
+async fn reset_new_get(
+    State(app): State<App>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let p = query_params(q);
+    let lang = page_lang(&p, &headers);
+    let t = p.get("t").map(String::as_str).unwrap_or("");
+    if mail_token(&app.lock().mem, t, Purpose::ResetPassword, app.now()).is_none() {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+    }
+    Html(ui::reset_new(lang, t, None)).into_response()
+}
+
+/// `POST /reset/new`: set the new password. The link is spent, the account is signed
+/// out everywhere, and the address counts as confirmed (the link reached it).
+async fn reset_new_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let p = params(&body).unwrap_or_default();
+    let lang = page_lang(&p, &headers);
+    let t = p.get("t").cloned().unwrap_or_default();
+    let (pw, again) = (
+        p.get("password").cloned().unwrap_or_default(),
+        p.get("again").cloned().unwrap_or_default(),
+    );
+    if mail_token(&app.lock().mem, &t, Purpose::ResetPassword, app.now()).is_none() {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+    }
+    let txt = lang.txt();
+    let retry = |e: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Html(ui::reset_new(lang, &t, Some(e))),
+        )
+            .into_response()
+    };
+    if pw != again {
+        return retry(txt.mismatch);
+    }
+    if !password_ok(&pw) {
+        return retry(txt.weak);
+    }
+    let Ok(hash) = hash_off_thread(pw).await else {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+    };
+    let mut tx = app.tx();
+    // Checked again: the link may have been spent while the password was hashed.
+    let Some((key, tok)) = mail_token(tx.mem(), &t, Purpose::ResetPassword, app.now()) else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+    };
+    let found = tx
+        .mem()
+        .accounts
+        .iter()
+        .find(|(_, c)| c.user_id == tok.user_id)
+        .map(|(l, c)| (l.clone(), c.clone()));
+    tx.apply(Event::MailTokenDrop { key });
+    let Some((login, cred)) = found else {
+        return tx.finish(error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid));
+    };
+    tx.apply(Event::AccountSet {
+        login: login.clone(),
+        cred: Cred {
+            password_hash: hash,
+            email_verified: true,
+            ..cred
+        },
+    });
+    tx.apply(Event::SignOut {
+        user_id: tok.user_id,
+    });
+    app.0.limits.login_succeeded(&login);
+    tx.finish_erasing(Html(ui::notice(lang, txt.reset_title, txt.reset_done)).into_response())
+}
+
+/// `GET /verify-email?t=`: the confirmation button.
+async fn verify_get(State(app): State<App>, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
+    let p = query_params(q);
+    let lang = page_lang(&p, &headers);
+    let t = p.get("t").map(String::as_str).unwrap_or("");
+    match mail_token(&app.lock().mem, t, Purpose::VerifyEmail, app.now()) {
+        Some((_, tok)) => Html(ui::verify_confirm(lang, t, &tok.email)).into_response(),
+        None => error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid),
+    }
+}
+
+/// `POST /verify-email`: the address is confirmed.
+async fn verify_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let p = params(&body).unwrap_or_default();
+    let lang = page_lang(&p, &headers);
+    let t = p.get("t").map(String::as_str).unwrap_or("");
+    let mut tx = app.tx();
+    let Some((key, tok)) = mail_token(tx.mem(), t, Purpose::VerifyEmail, app.now()) else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+    };
+    tx.apply(Event::MailTokenDrop { key });
+    tx.apply(Event::EmailVerified {
+        user_id: tok.user_id,
+        email: tok.email,
+    });
+    let txt = lang.txt();
+    tx.finish(Html(ui::notice(lang, txt.verify_title, txt.verified)).into_response())
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct VerificationReq {
+    #[serde(default)]
+    lang: Option<String>,
+}
+
+/// `POST /account/email/verification`: mail a confirmation link to the account's address.
+async fn email_verification(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (uid, _) = match account_of(&app, &headers, &method, "/account/email/verification") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if app.0.cfg.outbox.is_none() {
+        return admin_error(StatusCode::CONFLICT, "mail_unavailable");
+    }
+    let r: VerificationReq = if body.is_empty() {
+        VerificationReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(_) => return admin_error(StatusCode::BAD_REQUEST, "invalid_request"),
+        }
+    };
+    let lang = r
+        .lang
+        .as_deref()
+        .and_then(Lang::from_code)
+        .unwrap_or_else(|| Lang::negotiate(None, accept_language(&headers)));
+    let mut tx = app.tx();
+    let cred = tx
+        .mem()
+        .accounts
+        .values()
+        .find(|c| c.user_id == uid)
+        .cloned();
+    let Some(email) = cred.as_ref().and_then(|c| c.email.clone()) else {
+        return admin_error(StatusCode::CONFLICT, "no_email");
+    };
+    if cred.is_some_and(|c| c.email_verified) {
+        return admin_error(StatusCode::CONFLICT, "already_verified");
+    }
+    tx.apply(Event::Purge { now: app.now() });
+    mail_link(&app, &mut tx, lang, uid, &email, Purpose::VerifyEmail);
+    tx.finish(Json(json!({ "sent": true })).into_response())
+}
+
 async fn account_password(
     State(app): State<App>,
     method: Method,
