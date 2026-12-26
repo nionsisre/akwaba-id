@@ -9,6 +9,11 @@ administration API may change between versions.
 
 ### Added
 
+- Post-quantum signatures: signing keys, client keys (`private_key_jwt`) and DPoP keys
+  may be ML-DSA-44, ML-DSA-65 or ML-DSA-87 (FIPS 204), published as `AKP` JWKs (IETF
+  JOSE draft for ML-DSA), through `aws-lc-rs`. Moving to them is a key rotation.
+- Hybrid post-quantum key exchange (X25519MLKEM768) preferred by the command line client
+  and for outgoing mail; TLS moves from ring to AWS-LC.
 - Passkeys (WebAuthn level 3): registration from the console, sign-in without a password,
   strict CBOR decoding, ES256 and EdDSA keys, signature counter checks, `amr` per RFC 8176.
 - Authenticator apps (TOTP, RFC 6238) as a second sign-in step. Secrets are encrypted with

@@ -126,8 +126,8 @@ operations tooling are in place, covered by 111 tests, fuzzing and differential 
 against the Lean model. Changes are listed in [CHANGELOG.md](CHANGELOG.md). On the way
 to 1.0:
 
-- [ ] post-quantum readiness: hybrid key exchange (X25519MLKEM768) for the command line
-  client, and ML-DSA signatures as an option
+- [x] post-quantum readiness: ML-DSA signatures (FIPS 204) as an option, hybrid
+  X25519MLKEM768 key exchange for outgoing connections
 - [ ] OpenID Foundation conformance suite (Basic and Config OP profiles)
 - [ ] review of the eleven translations by native speakers
 - [ ] independent security review
