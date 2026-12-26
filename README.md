@@ -66,7 +66,7 @@ test these rules; Akwaba ID **proves** them.
 | **Sender-constrained tokens** | DPoP (RFC 9449) for access and public clients' refresh tokens |
 | **Delegation** | Token exchange (RFC 8693) with the `act` chain, through the model |
 | **Multi-tenancy** | Organizations, account levels, per-application role ranks, applications enabled per organization |
-| **Signing** | EdDSA (Ed25519) or ES256, RFC 7638 key ids, rotation across algorithms |
+| **Signing** | EdDSA (Ed25519), ES256, or post-quantum ML-DSA-44/65/87 (FIPS 204); RFC 7638 key ids, rotation across algorithms |
 | **Secrets at rest** | Built-in vault: XChaCha20-Poly1305 envelope, Argon2id passphrase slots, keys bound to their purpose |
 | **Administration** | Web console (Vue), command line client, JSON API, all decided by the model, applications included: registration, settings, secret rotation, retirement |
 | **Sign-in page** | Twelve languages including Arabic (right to left), dark mode, WCAG 2.2 AA contrast, server-rendered, works without JavaScript |
@@ -120,12 +120,16 @@ docs/              operations guide
 
 ## Roadmap to 1.0
 
-The protocol core, the proofs, client authentication without shared secrets, the vault
-and the administration are in place, covered by 87 tests, fuzzing and differential
-testing against the Lean model. On the way to 1.0:
+The protocol core, the proofs, client authentication without shared secrets, passkeys
+and authenticator apps, consent, account recovery, the vault, the administration and the
+operations tooling are in place, covered by 111 tests, fuzzing and differential testing
+against the Lean model. Changes are listed in [CHANGELOG.md](CHANGELOG.md). On the way
+to 1.0:
 
+- [ ] post-quantum readiness: hybrid key exchange (X25519MLKEM768) for the command line
+  client, and ML-DSA signatures as an option
 - [ ] OpenID Foundation conformance suite (Basic and Config OP profiles)
-- [ ] review of the ten translations by native speakers
+- [ ] review of the eleven translations by native speakers
 - [ ] independent security review
 - [ ] stable configuration format and administration API (until 1.0, they may change)
 
@@ -172,7 +176,13 @@ reported for revocation, exact redirect URI matching (RFC 9700).
 ### Signed tokens (`crates/tokens`)
 
 EdDSA over Ed25519 (RFC 8037) or ES256, ECDSA over P-256 (RFC 7518), through
-`ed25519-dalek`, `p256` and `jsonwebtoken` with its pure-Rust backend. Key identifiers
+`ed25519-dalek`, `p256` and `jsonwebtoken` with its pure-Rust backend; or ML-DSA-44,
+ML-DSA-65 and ML-DSA-87 (FIPS 204), lattice signatures that a quantum computer does not
+break, through `aws-lc-rs` (AWS-LC, the cryptography of the AWS services), with
+the `AKP` key type and the algorithm names of the IETF JOSE draft for ML-DSA. Clients
+may authenticate (`private_key_jwt`) and bind their tokens (DPoP) with ML-DSA keys too.
+An ML-DSA-65 ID token is about 5 kB, against 0.5 kB with EdDSA: choose it when the
+applications that verify the tokens support it. Key identifiers
 are JWK thumbprints (RFC 7638), checked against the RFC 8037 and RFC 7515 test vectors
 and against an independent implementation. Key rotation keeps retired keys for
 verification, and they may use another algorithm, so changing algorithm is a rotation.
@@ -365,8 +375,9 @@ printf %s 'password' | akwaba-id hash-password
 akwaba-id run config.json
 ```
 
-`gen-key` writes an Ed25519 seed (32 bytes, the default) or, with `ES256`, a P-256 key
-in PKCS#8 DER; the server recognises either. To change key or algorithm, generate a new
+`gen-key` writes an Ed25519 seed (32 bytes, the default), with `ES256` a P-256 key in
+PKCS#8 DER, or with `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` an ML-DSA seed (32 bytes after
+a short header naming the parameter set); the server recognises each. To change key or algorithm, generate a new
 key, make it `signing_key` and list the previous one in `retired_signing_keys` until the
 tokens it signed have expired.
 

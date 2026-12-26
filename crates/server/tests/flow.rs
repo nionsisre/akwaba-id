@@ -1588,6 +1588,52 @@ async fn changing_the_signing_algorithm_is_a_rotation() {
     );
 }
 
+/// The deployment moves to ML-DSA-65 signatures (FIPS 204) by a rotation: ID and access
+/// tokens are signed by the lattice key, published as an AKP JWK, and the EdDSA tokens
+/// issued before keep working until the old key is dropped.
+#[tokio::test]
+async fn post_quantum_signatures_by_rotation() {
+    let mut t = setup();
+    let old_access = access_for(&t, "web", "alice").await;
+    let ml_dsa = || SignKey::from_ml_dsa_seed(tokens::Alg::MlDsa65, &[21u8; 32]).unwrap();
+    let clock = t.clock.clone();
+    let now = move || clock.load(Ordering::SeqCst);
+    let mut keys = KeySet::new(ml_dsa());
+    keys.retire(SignKey::from_seed(&SEED).unwrap());
+    t.app = App::open(config(), keys, model(), Arc::new(now), &t.db).unwrap();
+    t.router = server::router(t.app.clone());
+
+    let d = get(&t, "/.well-known/openid-configuration").await.json();
+    assert_eq!(
+        d["id_token_signing_alg_values_supported"],
+        serde_json::json!(["ML-DSA-65"])
+    );
+    let jwks = get(&t, "/jwks").await.json();
+    assert_eq!(jwks["keys"][0]["kty"], "AKP");
+    assert_eq!(jwks["keys"][0]["alg"], "ML-DSA-65");
+    assert_eq!(userinfo(&t, &old_access).await.status, StatusCode::OK);
+
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    let id_token = v["id_token"].as_str().unwrap();
+    let id: IdClaims = KeySet::new(ml_dsa()).verify(id_token, ISS, "web").unwrap();
+    assert_eq!(id.sub, "4");
+    // The ML-DSA-65 signature is 3309 bytes.
+    let sig = id_token.rsplit('.').next().unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(sig)
+            .unwrap()
+            .len(),
+        3309
+    );
+    let access = v["access_token"].as_str().unwrap();
+    assert_eq!(userinfo(&t, access).await.status, StatusCode::OK);
+    // A refresh token issued under ML-DSA rotates as before.
+    let r = refresh(&t, v["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 #[tokio::test]
 async fn pages_follow_the_language_and_the_switch_changes_nothing_else() {
     let t = setup();
@@ -1862,7 +1908,7 @@ async fn dpop_binds_tokens_to_the_client_key() {
     let d = get(&t, "/.well-known/openid-configuration").await.json();
     assert_eq!(
         d["dpop_signing_alg_values_supported"],
-        serde_json::json!(["EdDSA", "ES256"])
+        serde_json::json!(["EdDSA", "ES256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])
     );
 
     // A proof for another URI is refused at the token endpoint, before the code is used.

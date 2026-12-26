@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to Akwaba ID are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/). Until 1.0, the configuration format and the
+administration API may change between versions.
+
+## [Unreleased]
+
+### Added
+
+- Passkeys (WebAuthn level 3): registration from the console, sign-in without a password,
+  strict CBOR decoding, ES256 and EdDSA keys, signature counter checks, `amr` per RFC 8176.
+- Authenticator apps (TOTP, RFC 6238) as a second sign-in step. Secrets are encrypted with
+  XChaCha20-Poly1305 under a key sealed in the vault and bound to the account; each code
+  is accepted once; ten single-use recovery codes; per-account attempt limit.
+- Consent for third-party applications, remembered per account and withdrawable from the
+  console. Access tokens carry the granted `scope` (RFC 9068); userinfo releases the
+  address only for the `email` scope.
+- Account recovery by mail: password reset and address verification with single-use
+  tokens bound to the address, sent over SMTP with TLS. Pages never reveal whether an
+  account exists.
+- Administrator reset of lost second factors, decided by the authorization model like any
+  other administrative action; `akwaba-id admin reset-factors`.
+- Rate limits: exponential backoff per login across pages and requests, token bucket per
+  address; `X-Forwarded-For` is trusted only from configured proxies.
+- Operations: `/health`, Prometheus `/metrics` behind a bearer token, JSON access log
+  without query strings, online backups (`akwaba-id backup`), Docker image, hardened
+  systemd unit, backup rotation script, and an operations guide (`docs/OPERATIONS.md`).
+- Single sign-on session and RP-initiated logout.
+- Applications in the model: registration and settings from the API, the console and the
+  command line.
+- Continuous integration: proofs, formatting, lints, tests, differential test against the
+  Lean model, dependency policy, and a check that the committed console matches its build.
+
+### Earlier work
+
+- Authorization model proved in Lean and ported to Rust, tied by differential tests.
+- Authorization code flow with PKCE, refresh token rotation, userinfo, revocation, JWKS
+  and discovery; EdDSA and ES256 signing with rotation.
+- Event journal in SQLite with snapshots; credentials and administration through the
+  journal and the proved model.
+- Vault for signing keys, command line administration, web console.
+- Client authentication without shared secrets (`private_key_jwt`, DPoP) and token
+  exchange for delegation between services.
+- Sign-in pages in twelve languages, with dark mode; fuzz targets for the HTTP server and
+  token verification; dependency audit with cargo-deny.

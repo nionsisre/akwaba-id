@@ -23,15 +23,16 @@ serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 chacha20poly1305 = "0.11"
 zeroize = "1"
-# Command line client of the administration API (HTTPS with rustls and ring).
+# Command line client of the administration API (HTTPS with rustls and AWS-LC, preferring
+# the hybrid post-quantum key exchange X25519MLKEM768).
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 # Password reset and address verification mail (SMTP with STARTTLS or TLS, rustls).
 # Codes of authenticator apps (RFC 6238 uses HMAC-SHA-1), and the QR code to enroll one.
 hmac = "0.13"
 sha1 = "0.11"
 qrcode = { version = "0.14", default-features = false }
-lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots", "hostname"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname"] }
 
 [dev-dependencies]
 akwaba-id-tokens = { path = "../tokens", features = ["soft-authenticator"] }

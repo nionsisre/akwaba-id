@@ -1,8 +1,10 @@
 //! Signed tokens, signing keys and published metadata.
 //!
 //! * Signing: EdDSA over Ed25519 (RFC 8037) or ES256, ECDSA over P-256 (RFC 7518, 3.4),
-//!   through `ed25519-dalek`, `p256` and `jsonwebtoken` (RustCrypto backend).
-//!   No home-made cryptography: this crate only arranges keys, claims and documents.
+//!   through `ed25519-dalek`, `p256` and `jsonwebtoken` (RustCrypto backend); or, resistant
+//!   to quantum computers, ML-DSA-44, ML-DSA-65 and ML-DSA-87 (FIPS 204), through
+//!   `aws-lc-rs`, with the JOSE names and the `AKP` key type of the IETF JOSE draft for
+//!   ML-DSA. No home-made cryptography: this crate only arranges keys, claims and documents.
 //! * Key identifiers: JWK thumbprints (RFC 7638).
 //! * Rotation: one active key signs; retired keys stay published for verification until
 //!   removed, so tokens issued just before a rotation remain valid until they expire. The
@@ -28,6 +30,11 @@ pub enum Alg {
     EdDSA,
     /// ECDSA over P-256 with SHA-256 (RFC 7518, 3.4).
     ES256,
+    /// ML-DSA (FIPS 204), parameter sets 44, 65 and 87: lattice signatures that a quantum
+    /// computer does not break.
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
 }
 
 impl Alg {
@@ -36,6 +43,9 @@ impl Alg {
         match self {
             Alg::EdDSA => "EdDSA",
             Alg::ES256 => "ES256",
+            Alg::MlDsa44 => "ML-DSA-44",
+            Alg::MlDsa65 => "ML-DSA-65",
+            Alg::MlDsa87 => "ML-DSA-87",
         }
     }
 
@@ -43,17 +53,94 @@ impl Alg {
         match name {
             "EdDSA" => Some(Alg::EdDSA),
             "ES256" => Some(Alg::ES256),
+            "ML-DSA-44" => Some(Alg::MlDsa44),
+            "ML-DSA-65" => Some(Alg::MlDsa65),
+            "ML-DSA-87" => Some(Alg::MlDsa87),
             _ => None,
         }
     }
 
+    /// Whether this is one of the ML-DSA parameter sets.
+    pub fn post_quantum(self) -> bool {
+        matches!(self, Alg::MlDsa44 | Alg::MlDsa65 | Alg::MlDsa87)
+    }
+
+    /// The `jsonwebtoken` algorithm; ML-DSA keys sign and verify through `aws-lc-rs` only.
     fn jwt(self) -> Algorithm {
         match self {
             Alg::EdDSA => Algorithm::EdDSA,
             Alg::ES256 => Algorithm::ES256,
+            // Never reached: every path checks `post_quantum` first.
+            Alg::MlDsa44 | Alg::MlDsa65 | Alg::MlDsa87 => Algorithm::EdDSA,
+        }
+    }
+
+    fn ml_dsa(
+        self,
+    ) -> Option<(
+        &'static aws_lc_rs::signature::PqdsaSigningAlgorithm,
+        &'static aws_lc_rs::signature::PqdsaVerificationAlgorithm,
+    )> {
+        use aws_lc_rs::signature as s;
+        match self {
+            Alg::MlDsa44 => Some((&s::ML_DSA_44_SIGNING, &s::ML_DSA_44)),
+            Alg::MlDsa65 => Some((&s::ML_DSA_65_SIGNING, &s::ML_DSA_65)),
+            Alg::MlDsa87 => Some((&s::ML_DSA_87_SIGNING, &s::ML_DSA_87)),
+            Alg::EdDSA | Alg::ES256 => None,
         }
     }
 }
+
+/// RFC 7638 thumbprint of an ML-DSA public key (`AKP` key type): SHA-256 of the canonical
+/// JWK with its required members `alg`, `kty` and `pub`, in this order.
+pub fn akp_thumbprint(alg: Alg, pub_b64: &str) -> String {
+    let canonical = format!(
+        r#"{{"alg":"{}","kty":"AKP","pub":"{pub_b64}"}}"#,
+        alg.name()
+    );
+    URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// The decoded JOSE header of a compact token, whatever its algorithm.
+fn header_of(token: &str) -> Result<Value, String> {
+    let h = token.split('.').next().ok_or("malformed token")?;
+    URL_SAFE_NO_PAD
+        .decode(h)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object)
+        .ok_or_else(|| "malformed header".to_owned())
+}
+
+/// The claims of a compact token signed by the ML-DSA key `public` (base64url) of
+/// parameter set `alg`, after checking that signature; no claim is checked here.
+fn ml_dsa_payload(alg: Alg, public: &str, token: &str) -> Result<Value, String> {
+    let (_, verification) = alg.ml_dsa().ok_or("not an ML-DSA algorithm")?;
+    let mut parts = token.split('.');
+    let (Some(h), Some(p), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("malformed token".into());
+    };
+    let pk = URL_SAFE_NO_PAD
+        .decode(public)
+        .map_err(|_| "invalid key".to_owned())?;
+    let sig = URL_SAFE_NO_PAD
+        .decode(sig)
+        .map_err(|_| "invalid signature encoding".to_owned())?;
+    aws_lc_rs::signature::UnparsedPublicKey::new(verification, &pk)
+        .verify(format!("{h}.{p}").as_bytes(), &sig)
+        .map_err(|_| "invalid signature".to_owned())?;
+    URL_SAFE_NO_PAD
+        .decode(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object)
+        .ok_or_else(|| "malformed claims".to_owned())
+}
+
+/// Prefix of a key file holding an ML-DSA seed: the parameter set, then the 32-byte seed.
+pub const ML_DSA_FILE_PREFIX: &[u8] = b"akwaba-id ML-DSA-";
 
 /// RFC 7638 thumbprint of an Ed25519 public key: SHA-256 of the canonical JWK
 /// `{"crv":"Ed25519","kty":"OKP","x":...}` (members in lexicographic order, no spaces).
@@ -78,13 +165,19 @@ fn thumbprint(canonical: &str) -> String {
 enum Public {
     Okp { x: String },
     Ec { x: String, y: String },
+    Akp { public: String },
+}
+
+enum Signer {
+    Jwt(EncodingKey),
+    MlDsa(Box<aws_lc_rs::signature::PqdsaKeyPair>),
 }
 
 pub struct SignKey {
     alg: Alg,
     kid: String,
     public: Public,
-    encoding: EncodingKey,
+    signer: Signer,
 }
 
 impl SignKey {
@@ -98,7 +191,7 @@ impl SignKey {
             alg: Alg::EdDSA,
             kid: okp_thumbprint(&x),
             public: Public::Okp { x },
-            encoding: EncodingKey::from_ed_der(der.as_bytes()),
+            signer: Signer::Jwt(EncodingKey::from_ed_der(der.as_bytes())),
         })
     }
 
@@ -129,8 +222,45 @@ impl SignKey {
             alg: Alg::ES256,
             kid: ec_thumbprint(&x, &y),
             public: Public::Ec { x, y },
-            encoding: EncodingKey::from_ec_der(der.as_bytes()),
+            signer: Signer::Jwt(EncodingKey::from_ec_der(der.as_bytes())),
         })
+    }
+
+    /// ML-DSA key of parameter set `alg` from its 32-byte seed (FIPS 204, the `xi` of
+    /// ML-DSA.KeyGen).
+    pub fn from_ml_dsa_seed(alg: Alg, seed: &[u8; 32]) -> Result<Self, String> {
+        use aws_lc_rs::signature::KeyPair;
+        let (signing, _) = alg.ml_dsa().ok_or("not an ML-DSA algorithm")?;
+        let kp = aws_lc_rs::signature::PqdsaKeyPair::from_seed(signing, seed)
+            .map_err(|_| "invalid ML-DSA seed".to_owned())?;
+        let public = URL_SAFE_NO_PAD.encode(kp.public_key().as_ref());
+        Ok(Self {
+            alg,
+            kid: akp_thumbprint(alg, &public),
+            public: Public::Akp { public },
+            signer: Signer::MlDsa(Box::new(kp)),
+        })
+    }
+
+    /// Key from the bytes of a key file: a 32-byte Ed25519 seed, an ML-DSA seed after
+    /// `ML_DSA_FILE_PREFIX` and the parameter set (`akwaba-id ML-DSA-65` then 32 bytes),
+    /// or a P-256 key in PKCS#8 DER.
+    pub fn from_file_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if let Ok(seed) = <&[u8; 32]>::try_from(bytes) {
+            return Self::from_seed(seed);
+        }
+        if let Some(rest) = bytes.strip_prefix(ML_DSA_FILE_PREFIX) {
+            let alg = match rest.get(..2) {
+                Some(b"44") => Alg::MlDsa44,
+                Some(b"65") => Alg::MlDsa65,
+                Some(b"87") => Alg::MlDsa87,
+                _ => return Err("unknown ML-DSA parameter set".into()),
+            };
+            let seed = <&[u8; 32]>::try_from(&rest[2..])
+                .map_err(|_| "ML-DSA seed must be 32 bytes".to_owned())?;
+            return Self::from_ml_dsa_seed(alg, seed);
+        }
+        Self::from_p256_pkcs8(bytes)
     }
 
     /// A fresh key from the operating system's randomness.
@@ -138,6 +268,7 @@ impl SignKey {
         match alg {
             Alg::EdDSA => Self::from_seed(&random32()?),
             Alg::ES256 => Self::from_p256_scalar(&p256_scalar()?),
+            Alg::MlDsa44 | Alg::MlDsa65 | Alg::MlDsa87 => Self::from_ml_dsa_seed(alg, &random32()?),
         }
     }
 
@@ -158,6 +289,9 @@ impl SignKey {
             Public::Ec { x, y } => {
                 json!({"kty": "EC", "crv": "P-256", "x": x, "y": y, "kid": self.kid, "use": "sig", "alg": "ES256"})
             }
+            Public::Akp { public } => {
+                json!({"kty": "AKP", "alg": self.alg.name(), "pub": public, "kid": self.kid, "use": "sig"})
+            }
         }
     }
 
@@ -165,6 +299,7 @@ impl SignKey {
         match &self.public {
             Public::Okp { x } => DecodingKey::from_ed_components(x),
             Public::Ec { x, y } => DecodingKey::from_ec_components(x, y),
+            Public::Akp { .. } => return Err("ML-DSA keys verify through aws-lc-rs".into()),
         }
         .map_err(|e| e.to_string())
     }
@@ -212,8 +347,19 @@ impl SignKey {
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
-        let sig = jsonwebtoken::crypto::sign(input.as_bytes(), &self.encoding, self.alg.jwt())
-            .map_err(|e| e.to_string())?;
+        let sig = match &self.signer {
+            Signer::Jwt(k) => jsonwebtoken::crypto::sign(input.as_bytes(), k, self.alg.jwt())
+                .map_err(|e| e.to_string())?,
+            Signer::MlDsa(kp) => {
+                let (signing, _) = self.alg.ml_dsa().ok_or("not an ML-DSA algorithm")?;
+                let mut sig = vec![0u8; signing.signature_len()];
+                let n = kp
+                    .sign(input.as_bytes(), &mut sig)
+                    .map_err(|_| "ML-DSA signing failed".to_owned())?;
+                sig.truncate(n);
+                URL_SAFE_NO_PAD.encode(sig)
+            }
+        };
         Ok(format!("{input}.{sig}"))
     }
 }
@@ -288,10 +434,79 @@ impl KeySet {
     }
 
     pub fn sign<C: Serialize>(&self, claims: &C) -> Result<String, String> {
-        let mut h = Header::new(self.active.alg.jwt());
-        h.kid = Some(self.active.kid.clone());
-        h.typ = Some("JWT".into());
-        jsonwebtoken::encode(&h, claims, &self.active.encoding).map_err(|e| e.to_string())
+        let k = &self.active;
+        match &k.signer {
+            Signer::Jwt(enc) => {
+                let mut h = Header::new(k.alg.jwt());
+                h.kid = Some(k.kid.clone());
+                h.typ = Some("JWT".into());
+                jsonwebtoken::encode(&h, claims, enc).map_err(|e| e.to_string())
+            }
+            Signer::MlDsa(_) => {
+                let header = json!({"typ": "JWT", "alg": k.alg.name(), "kid": k.kid});
+                let claims = serde_json::to_value(claims).map_err(|e| e.to_string())?;
+                k.compact(&header, &claims)
+            }
+        }
+    }
+
+    /// The published key a token names by `kid`, with the token's algorithm pinned to it.
+    fn key_of(&self, token: &str) -> Result<&SignKey, String> {
+        let h = header_of(token)?;
+        let kid = h.get("kid").and_then(Value::as_str).ok_or("missing kid")?;
+        let key = self.all().find(|k| k.kid == kid).ok_or("unknown kid")?;
+        if h.get("alg").and_then(Value::as_str) != Some(key.alg.name()) {
+            return Err("unexpected algorithm".into());
+        }
+        Ok(key)
+    }
+
+    /// Signature by an ML-DSA key, then the claim checks `jsonwebtoken` applies to the
+    /// other algorithms: the `required` claims, issuer, audience (one of `audiences`,
+    /// unless `None`), and `exp` without leeway when `check_exp`.
+    fn ml_dsa_claims<C: for<'de> Deserialize<'de>>(
+        key: &SignKey,
+        token: &str,
+        issuer: &str,
+        audiences: Option<&[&str]>,
+        required: &[&str],
+        check_exp: bool,
+    ) -> Result<C, String> {
+        let Public::Akp { public } = &key.public else {
+            return Err("not an ML-DSA key".into());
+        };
+        let claims = ml_dsa_payload(key.alg, public, token)?;
+        for c in required {
+            if claims.get(c).is_none() {
+                return Err(format!("missing required claim {c}"));
+            }
+        }
+        if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
+            return Err("invalid issuer".into());
+        }
+        if let Some(auds) = audiences {
+            let ok = match claims.get("aud") {
+                Some(Value::String(a)) => auds.contains(&a.as_str()),
+                Some(Value::Array(v)) => v
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|a| auds.contains(&a)),
+                _ => false,
+            };
+            if !ok {
+                return Err("invalid audience".into());
+            }
+        }
+        if check_exp {
+            let exp = claims
+                .get("exp")
+                .and_then(Value::as_u64)
+                .ok_or("invalid exp")?;
+            if exp < jsonwebtoken::get_current_timestamp() {
+                return Err("token expired".into());
+            }
+        }
+        serde_json::from_value(claims).map_err(|e| e.to_string())
     }
 
     /// Algorithm of the active key, the only one used for new tokens.
@@ -316,11 +531,9 @@ impl KeySet {
         token: &str,
         issuer: &str,
     ) -> Result<C, String> {
-        let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
-        let kid = header.kid.ok_or("missing kid")?;
-        let key = self.all().find(|k| k.kid == kid).ok_or("unknown kid")?;
-        if header.alg != key.alg.jwt() {
-            return Err("unexpected algorithm".into());
+        let key = self.key_of(token)?;
+        if key.alg.post_quantum() {
+            return Self::ml_dsa_claims(key, token, issuer, None, &["iss", "aud", "sub"], false);
         }
         let mut v = Validation::new(key.alg.jwt());
         v.set_issuer(&[issuer]);
@@ -342,11 +555,10 @@ impl KeySet {
         if audiences.is_empty() {
             return Err("no audience".into());
         }
-        let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
-        let kid = header.kid.ok_or("missing kid")?;
-        let key = self.all().find(|k| k.kid == kid).ok_or("unknown kid")?;
-        if header.alg != key.alg.jwt() {
-            return Err("unexpected algorithm".into());
+        let key = self.key_of(token)?;
+        if key.alg.post_quantum() {
+            let required = ["exp", "iss", "aud", "sub"];
+            return Self::ml_dsa_claims(key, token, issuer, Some(audiences), &required, true);
         }
         let dk = key.decoding()?;
         let mut v = Validation::new(key.alg.jwt());
@@ -361,7 +573,8 @@ impl KeySet {
 }
 
 /// Public key of a client that authenticates with `private_key_jwt` (RFC 7523, OpenID
-/// Connect Core 9): Ed25519 or P-256, read from its JWK. A JWK carrying private members
+/// Connect Core 9) or binds its tokens with DPoP: Ed25519, P-256 or ML-DSA, read from
+/// its JWK. A JWK carrying private members
 /// is refused, so a configuration cannot hold a client's secret by mistake.
 #[derive(Clone, Debug)]
 pub struct ClientKey {
@@ -409,7 +622,30 @@ impl ClientKey {
                 let (x, y) = (URL_SAFE_NO_PAD.encode(x), URL_SAFE_NO_PAD.encode(y));
                 (Alg::ES256, Public::Ec { x, y })
             }
-            _ => return Err("only Ed25519 (OKP) and P-256 (EC) keys are accepted".into()),
+            (Some("AKP"), None) => {
+                let alg = field("alg")
+                    .and_then(Alg::parse)
+                    .filter(|a| a.post_quantum())
+                    .ok_or("an AKP key needs alg ML-DSA-44, ML-DSA-65 or ML-DSA-87")?;
+                if jwk.get("priv").is_some() {
+                    return Err("the JWK holds a private key; give the public key only".into());
+                }
+                let pk = b64("pub")?;
+                let (_, verification) = alg.ml_dsa().ok_or("not an ML-DSA algorithm")?;
+                aws_lc_rs::signature::ParsedPublicKey::new(verification, &pk)
+                    .map_err(|_| "invalid ML-DSA key")?;
+                (
+                    alg,
+                    Public::Akp {
+                        public: URL_SAFE_NO_PAD.encode(pk),
+                    },
+                )
+            }
+            _ => {
+                return Err(
+                    "only Ed25519 (OKP), P-256 (EC) and ML-DSA (AKP) keys are accepted".into(),
+                );
+            }
         };
         if let Some(a) = field("alg")
             && a != alg.name()
@@ -419,6 +655,7 @@ impl ClientKey {
         let kid = match &public {
             Public::Okp { x } => okp_thumbprint(x),
             Public::Ec { x, y } => ec_thumbprint(x, y),
+            Public::Akp { public } => akp_thumbprint(alg, public),
         };
         Ok(Self { alg, kid, public })
     }
@@ -452,7 +689,28 @@ impl ClientKey {
                 };
                 k.verify(msg, &sig).is_ok()
             }
+            // WebAuthn authenticators do not offer ML-DSA keys yet.
+            Public::Akp { .. } => false,
         }
+    }
+
+    /// Signature by this key over `token`, then its claims: through `jsonwebtoken` with
+    /// the checks of `v` for Ed25519 and P-256; for ML-DSA, the signature only, the
+    /// caller checking the claims itself (`ml_dsa` true).
+    fn decode<C: for<'de> Deserialize<'de>>(
+        &self,
+        token: &str,
+        v: &Validation,
+    ) -> Result<(C, bool), String> {
+        if let Public::Akp { public } = &self.public {
+            let c = ml_dsa_payload(self.alg, public, token)?;
+            return serde_json::from_value(c)
+                .map(|c| (c, true))
+                .map_err(|e| e.to_string());
+        }
+        jsonwebtoken::decode::<C>(token, &self.decoding()?, v)
+            .map(|d| (d.claims, false))
+            .map_err(|e| e.to_string())
     }
 
     /// RFC 7638 thumbprint, whatever `kid` the JWK itself carried.
@@ -469,6 +727,9 @@ impl ClientKey {
             Public::Ec { x, y } => {
                 json!({"kty": "EC", "crv": "P-256", "x": x, "y": y, "kid": self.kid, "use": "sig", "alg": "ES256"})
             }
+            Public::Akp { public } => {
+                json!({"kty": "AKP", "alg": self.alg.name(), "pub": public, "kid": self.kid, "use": "sig"})
+            }
         }
     }
 
@@ -476,6 +737,7 @@ impl ClientKey {
         match &self.public {
             Public::Okp { x } => DecodingKey::from_ed_components(x),
             Public::Ec { x, y } => DecodingKey::from_ec_components(x, y),
+            Public::Akp { .. } => return Err("ML-DSA keys verify through aws-lc-rs".into()),
         }
         .map_err(|e| e.to_string())
     }
@@ -515,18 +777,22 @@ pub fn verify_client_assertion(
     issuer: &str,
     now: u64,
 ) -> Result<Assertion, String> {
-    let header = jsonwebtoken::decode_header(jwt).map_err(|e| e.to_string())?;
+    let header = header_of(jwt)?;
+    let text = |k: &str| header.get(k).and_then(Value::as_str);
     // An assertion is not another kind of token presented in its place.
-    if let Some(t) = header.typ.as_deref()
+    if let Some(t) = text("typ")
         && !t.eq_ignore_ascii_case("JWT")
         && !t.eq_ignore_ascii_case("client-authentication+jwt")
     {
         return Err("unexpected token type".into());
     }
-    let key = match header.kid.as_deref() {
+    let alg = text("alg")
+        .and_then(Alg::parse)
+        .ok_or("unsupported algorithm")?;
+    let key = match text("kid") {
         Some(kid) => keys.iter().find(|k| k.kid == kid),
         None => {
-            let mut same = keys.iter().filter(|k| k.alg.jwt() == header.alg);
+            let mut same = keys.iter().filter(|k| k.alg == alg);
             match (same.next(), same.next()) {
                 (Some(k), None) => Some(k),
                 _ => None,
@@ -534,7 +800,7 @@ pub fn verify_client_assertion(
         }
     }
     .ok_or("no key of the client matches the assertion")?;
-    if header.alg != key.alg.jwt() {
+    if alg != key.alg {
         return Err("unexpected algorithm".into());
     }
     let mut v = Validation::new(key.alg.jwt());
@@ -544,9 +810,10 @@ pub fn verify_client_assertion(
     v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     v.validate_exp = false; // checked below against `now`
     v.validate_nbf = false;
-    let a = jsonwebtoken::decode::<Assertion>(jwt, &key.decoding()?, &v)
-        .map_err(|e| e.to_string())?
-        .claims;
+    let (a, ml_dsa) = key.decode::<Assertion>(jwt, &v)?;
+    if ml_dsa && (a.iss != client_id || a.sub != client_id || a.aud != issuer) {
+        return Err("assertion of another client or for another server".into());
+    }
     if a.exp + ASSERTION_SKEW <= now {
         return Err("expired assertion".into());
     }
@@ -587,7 +854,7 @@ pub struct DpopProof {
 }
 
 /// Verify a DPoP proof (RFC 9449, 4.3) for the request `htm` `htu` at time `now`: type
-/// `dpop+jwt`, signed by the public key in its own header (Ed25519 or P-256, never a
+/// `dpop+jwt`, signed by the public key in its own header (Ed25519, P-256 or ML-DSA, never a
 /// private key), algorithm pinned to that key, method and URI of this request (query and
 /// fragment ignored), recent `iat`, a `jti`, and with an access token, `ath` its hash.
 pub fn verify_dpop_proof(
@@ -597,12 +864,7 @@ pub fn verify_dpop_proof(
     access_token: Option<&str>,
     now: u64,
 ) -> Result<DpopProof, String> {
-    let h64 = proof.split('.').next().ok_or("malformed proof")?;
-    let header: Value = URL_SAFE_NO_PAD
-        .decode(h64)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or("malformed proof header")?;
+    let header = header_of(proof)?;
     if header.get("typ").and_then(Value::as_str) != Some("dpop+jwt") {
         return Err("not a DPoP proof".into());
     }
@@ -620,9 +882,7 @@ pub fn verify_dpop_proof(
     v.validate_exp = false;
     v.validate_nbf = false;
     v.validate_aud = false;
-    let c = jsonwebtoken::decode::<DpopClaims>(proof, &key.decoding()?, &v)
-        .map_err(|e| e.to_string())?
-        .claims;
+    let (c, _) = key.decode::<DpopClaims>(proof, &v)?;
     if c.htm != htm || c.htu.split(['?', '#']).next() != Some(htu) {
         return Err("proof made for another request".into());
     }
@@ -725,10 +985,10 @@ pub fn discovery(issuer: &str, alg: Alg) -> Value {
         "id_token_signing_alg_values_supported": [alg.name()],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt", "none"],
-        "token_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256"],
+        "token_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
         "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt", "none"],
-        "revocation_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256"],
-        "dpop_signing_alg_values_supported": ["EdDSA", "ES256"],
+        "revocation_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
+        "dpop_signing_alg_values_supported": ["EdDSA", "ES256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
         "scopes_supported": ["openid", "profile", "email"],
         "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nonce", "auth_time", "sid", "amr", "email", "email_verified"],
         "authorization_response_iss_parameter_supported": true
@@ -995,11 +1255,166 @@ mod tests {
         assert_eq!(kty, vec![json!("EC"), json!("OKP")]);
     }
 
+    impl SignKey {
+        fn jwt_key(&self) -> &EncodingKey {
+            match &self.signer {
+                Signer::Jwt(k) => k,
+                Signer::MlDsa(_) => panic!("not a jsonwebtoken key"),
+            }
+        }
+    }
+
+    #[test]
+    fn ml_dsa_tokens_sign_and_verify() {
+        #[derive(Serialize, Deserialize)]
+        struct C {
+            iss: String,
+            sub: String,
+            aud: String,
+            exp: u64,
+        }
+        let now = jsonwebtoken::get_current_timestamp();
+        let c = |aud: &str, exp: u64| C {
+            iss: "https://id.example".into(),
+            sub: "1".into(),
+            aud: aud.into(),
+            exp,
+        };
+        for alg in [Alg::MlDsa44, Alg::MlDsa65, Alg::MlDsa87] {
+            let k = SignKey::generate(alg).unwrap();
+            assert_eq!(
+                k.kid(),
+                akp_thumbprint(alg, k.jwk()["pub"].as_str().unwrap())
+            );
+            assert_eq!(k.jwk()["kty"], "AKP");
+            let ks = KeySet::new(k);
+            assert_eq!(ks.signing_alg(), alg);
+            let t = ks.sign(&c("app", now + 60)).unwrap();
+            let got: C = ks.verify(&t, "https://id.example", "app").unwrap();
+            assert_eq!(got.sub, "1");
+            assert!(ks.verify::<C>(&t, "https://id.example", "other").is_err());
+            assert!(ks.verify::<C>(&t, "https://evil.example", "app").is_err());
+            // A changed claim breaks the signature.
+            let mut parts: Vec<&str> = t.split('.').collect();
+            let forged = URL_SAFE_NO_PAD
+                .encode(r#"{"iss":"https://id.example","sub":"2","aud":"app","exp":99999999999}"#);
+            parts[1] = &forged;
+            assert!(
+                ks.verify::<C>(&parts.join("."), "https://id.example", "app")
+                    .is_err()
+            );
+            // Expired: refused by verify, accepted as a hint.
+            let old = ks.sign(&c("app", now - 1)).unwrap();
+            assert!(ks.verify::<C>(&old, "https://id.example", "app").is_err());
+            assert!(ks.verify_hint::<C>(&old, "https://id.example").is_ok());
+        }
+    }
+
+    #[test]
+    fn ml_dsa_client_keys_assert_and_prove_possession() {
+        let now = 1_900_000_000;
+        let k = SignKey::generate(Alg::MlDsa65).unwrap();
+        let ck = ClientKey::from_jwk(&k.jwk()).unwrap();
+        assert_eq!(ck.kid(), k.kid());
+        assert_eq!(ClientKey::from_jwk(&ck.jwk()).unwrap().kid(), k.kid());
+        let a = k
+            .client_assertion("app", "https://id.example", now, 60, "j1")
+            .unwrap();
+        let ok = verify_client_assertion(
+            &a,
+            std::slice::from_ref(&ck),
+            "app",
+            "https://id.example",
+            now,
+        );
+        assert_eq!(ok.unwrap().jti, "j1");
+        assert!(
+            verify_client_assertion(
+                &a,
+                std::slice::from_ref(&ck),
+                "other",
+                "https://id.example",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            verify_client_assertion(
+                &a,
+                std::slice::from_ref(&ck),
+                "app",
+                "https://evil.example",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            verify_client_assertion(
+                &a,
+                std::slice::from_ref(&ck),
+                "app",
+                "https://id.example",
+                now + 600
+            )
+            .is_err()
+        );
+        // Another client's ML-DSA key does not verify it.
+        let other = ClientKey::from_jwk(&SignKey::generate(Alg::MlDsa65).unwrap().jwk()).unwrap();
+        assert!(verify_client_assertion(&a, &[other], "app", "https://id.example", now).is_err());
+        let p = k
+            .dpop_proof("POST", "https://id.example/token", None, now, "d1")
+            .unwrap();
+        let d = verify_dpop_proof(&p, "POST", "https://id.example/token", None, now).unwrap();
+        assert_eq!(d.jkt, k.kid());
+        assert!(verify_dpop_proof(&p, "GET", "https://id.example/token", None, now).is_err());
+        // A JWK with the private member, a wrong length or a mismatched alg is refused.
+        let mut j = k.jwk();
+        j["priv"] = json!("AAAA");
+        assert!(ClientKey::from_jwk(&j).is_err());
+        let mut j = k.jwk();
+        j["alg"] = json!("ML-DSA-44");
+        assert!(ClientKey::from_jwk(&j).is_err());
+        let mut j = k.jwk();
+        j["pub"] = json!(URL_SAFE_NO_PAD.encode([1u8; 100]));
+        assert!(ClientKey::from_jwk(&j).is_err());
+    }
+
+    #[test]
+    fn ml_dsa_key_files_and_algorithm_pinning() {
+        let seed = [7u8; 32];
+        let mut file = ML_DSA_FILE_PREFIX.to_vec();
+        file.extend_from_slice(b"65");
+        file.extend_from_slice(&seed);
+        let a = SignKey::from_file_bytes(&file).unwrap();
+        let b = SignKey::from_ml_dsa_seed(Alg::MlDsa65, &seed).unwrap();
+        assert_eq!(a.alg(), Alg::MlDsa65);
+        assert_eq!(a.kid(), b.kid());
+        file[ML_DSA_FILE_PREFIX.len()] = b'9';
+        assert!(SignKey::from_file_bytes(&file).is_err());
+        assert_eq!(
+            SignKey::from_file_bytes(&[1u8; 32]).unwrap().alg(),
+            Alg::EdDSA
+        );
+        // A token claiming another algorithm for an ML-DSA key is refused.
+        let ks = KeySet::new(a);
+        let t = ks
+            .sign(&json!({"iss": "i", "sub": "s", "aud": "a", "exp": u64::MAX / 2}))
+            .unwrap();
+        let mut parts: Vec<String> = t.split('.').map(str::to_owned).collect();
+        parts[0] = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"EdDSA","kid":"{}"}}"#, b.kid()));
+        assert!(ks.verify::<Value>(&parts.join("."), "i", "a").is_err());
+        // Rotation from ML-DSA back to EdDSA keeps the old tokens valid.
+        let mut ks = ks;
+        ks.rotate(SignKey::generate(Alg::EdDSA).unwrap());
+        assert!(ks.verify::<Value>(&t, "i", "a").is_ok());
+        assert_eq!(ks.jwks()["keys"].as_array().unwrap().len(), 2);
+    }
+
     fn assertion(k: &SignKey, kid: bool, typ: Option<&str>, claims: Value) -> String {
         let mut h = Header::new(k.alg.jwt());
         h.kid = kid.then(|| k.kid.clone());
         h.typ = typ.map(str::to_owned);
-        jsonwebtoken::encode(&h, &claims, &k.encoding).unwrap()
+        jsonwebtoken::encode(&h, &claims, k.jwt_key()).unwrap()
     }
 
     fn claims(t: u64) -> Value {
@@ -1145,7 +1560,7 @@ mod tests {
         let h = json!({"typ": typ, "alg": k.alg.name(), "jwk": jwk});
         let p = URL_SAFE_NO_PAD.encode(claims.to_string());
         let input = format!("{}.{p}", URL_SAFE_NO_PAD.encode(h.to_string()));
-        let sig = jsonwebtoken::crypto::sign(input.as_bytes(), &k.encoding, k.alg.jwt()).unwrap();
+        let sig = jsonwebtoken::crypto::sign(input.as_bytes(), k.jwt_key(), k.alg.jwt()).unwrap();
         format!("{input}.{sig}")
     }
 

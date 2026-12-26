@@ -141,7 +141,7 @@ verified, and new ones would be signed by a new key.
 ## Signing key rotation
 
 1. Create the new key: `akwaba-id gen-key signing-2.key.sealed --vault vault.json`
-   (`ES256` after the file name for a P-256 key).
+   (`ES256` after the file name for a P-256 key, `ML-DSA-65` for a post-quantum key).
 2. In the configuration, move the current `signing_key` into `retired_signing_keys` and
    set `signing_key` to the new file. Restart.
 3. New tokens are signed with the new key; the JWKS publishes both, so tokens signed
@@ -149,7 +149,9 @@ verified, and new ones would be signed by a new key.
 4. After the longest token lifetime (the refresh token's), remove the retired key from
    the list and restart.
 
-Changing algorithm (EdDSA and ES256) is a rotation like any other.
+Changing algorithm (EdDSA, ES256, ML-DSA) is a rotation like any other. Before moving
+to ML-DSA, check that every application verifying the tokens accepts the `AKP` key type
+and the `ML-DSA-*` algorithms: the discovery document announces only the active key's.
 
 ## Vault passphrase rotation
 

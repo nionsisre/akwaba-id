@@ -6,8 +6,10 @@
 //! akwaba-id secret-digest           read a client secret on stdin, print its digest
 //! akwaba-id gen-key <file> [alg] [--vault <vault>]
 //!                                    write a new signing key (mode 0600); alg is EdDSA
-//!                                    (default, 32-byte seed) or ES256 (PKCS#8 DER); with a
-//!                                    vault, the key is written sealed
+//!                                    (default, 32-byte seed), ES256 (PKCS#8 DER) or, resistant
+//!                                    to quantum computers, ML-DSA-44, ML-DSA-65 or ML-DSA-87
+//!                                    (FIPS 204, 32-byte seed); with a vault, the key is
+//!                                    written sealed
 //! akwaba-id vault init <vault>       create a vault (passphrase on stdin)
 //! akwaba-id vault seal <vault> <key> <sealed>
 //!                                    seal an existing key file (passphrase on stdin)
@@ -255,7 +257,7 @@ fn vault_command(args: &[String]) -> Result<(), String> {
 }
 
 const USAGE: &str = "usage: akwaba-id run <config.json> | hash-password | secret-digest | admin ... \
-| gen-key <file> [EdDSA|ES256] [--vault <vault>] | vault init <vault> | vault seal <vault> <key> <sealed> \
+| gen-key <file> [EdDSA|ES256|ML-DSA-44|ML-DSA-65|ML-DSA-87] [--vault <vault>] | vault init <vault> | vault seal <vault> <key> <sealed> \
 | vault add-passphrase <vault> | vault remove-passphrase <vault> <slot> | vault slots <vault> | backup <database> <file> | gen-totp-key <file> --vault <vault>";
 
 fn stdin_line() -> Result<String, String> {
@@ -481,10 +483,7 @@ fn read_key(path: &str, vault: Option<&Vault>) -> Result<tokens::SignKey, String
 }
 
 fn read_raw_key(bytes: &[u8]) -> Result<tokens::SignKey, String> {
-    match <&[u8; 32]>::try_from(bytes) {
-        Ok(seed) => tokens::SignKey::from_seed(seed),
-        Err(_) => tokens::SignKey::from_p256_pkcs8(bytes),
-    }
+    tokens::SignKey::from_file_bytes(bytes)
 }
 
 fn new_key(alg: &str) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -499,7 +498,17 @@ fn new_key(alg: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         Some(tokens::Alg::ES256) => {
             Ok(Zeroizing::new(tokens::p256_pkcs8(&tokens::p256_scalar()?)?))
         }
-        None => Err(format!("unknown algorithm {alg}, expected EdDSA or ES256")),
+        Some(a @ (tokens::Alg::MlDsa44 | tokens::Alg::MlDsa65 | tokens::Alg::MlDsa87)) => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            getrandom::fill(seed.as_mut()).map_err(|e| e.to_string())?;
+            let mut file = Zeroizing::new(tokens::ML_DSA_FILE_PREFIX.to_vec());
+            file.extend_from_slice(&a.name().as_bytes()[7..]);
+            file.extend_from_slice(seed.as_ref());
+            Ok(file)
+        }
+        None => Err(format!(
+            "unknown algorithm {alg}, expected EdDSA, ES256, ML-DSA-44, ML-DSA-65 or ML-DSA-87"
+        )),
     }
 }
 

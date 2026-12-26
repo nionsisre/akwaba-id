@@ -422,11 +422,9 @@ pub fn run(args: &[String]) -> i32 {
         Ok(x) => x,
         Err(e) => return fail(1, &format!("{e}\n{USAGE}")),
     };
-    // ring keeps the build free of C toolchains beyond what ring needs. rustls 0.23.48
-    // deprecates it for lacking post-quantum key exchange; moving to a provider with
-    // X25519MLKEM768 is a recorded follow-up.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // AWS-LC offers the hybrid post-quantum key exchange X25519MLKEM768 first, so what
+    // the command line sends to the server cannot be recorded today and decrypted later.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(30)))
@@ -504,6 +502,15 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn tls_prefers_the_hybrid_post_quantum_key_exchange() {
+        let p = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            p.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 
     #[test]
