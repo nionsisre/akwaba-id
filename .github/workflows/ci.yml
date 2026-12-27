@@ -51,8 +51,9 @@ jobs:
           printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > ext
           openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
             -extfile ext -out server.crt
-          # Otherwise the container spends minutes generating its own.
-          openssl dhparam -dsaparam -out dhparam.pem 2048
+          # The RFC 7919 group; otherwise the container spends minutes generating its own.
+          openssl genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 -out dhparam.pem
+          head -1 dhparam.pem
           chmod 644 ./*
           echo "AKWABA_TEST_LDAP_CA=$d/ca.crt" >> "$GITHUB_ENV"
       - name: Start OpenLDAP and load the test entries
