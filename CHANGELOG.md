@@ -8,6 +8,8 @@ new major version.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-27
+
 ### Added
 
 - SAML 2.0 identity provider (Web Browser SSO, HTTP-Redirect and HTTP-POST bindings),
