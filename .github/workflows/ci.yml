@@ -85,3 +85,12 @@ jobs:
           docker rm -f akwaba
           start
           docker run --rm -v akwaba:/data busybox ls -l /data | tee /dev/stderr | grep -q akwaba-id.sqlite
+
+  packages:
+    name: Crates build from their published packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo publish --workspace --dry-run
