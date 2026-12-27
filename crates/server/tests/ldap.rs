@@ -67,3 +67,77 @@ async fn search_then_bind() {
     .unwrap();
     assert!(bad.check("jdoe", "jdoe directory pass").await.is_err());
 }
+
+// ---------------------------------------------------------------- TLS
+// CI starts the directory with a certificate for `localhost` only, signed by a test
+// authority (`AKWABA_TEST_LDAP_CA`): LDAPS on 636, StartTLS on 389.
+
+fn tls_dir(url: &str, starttls: bool, with_ca: bool) -> Option<Ldap> {
+    let ca = std::env::var("AKWABA_TEST_LDAP_CA").ok()?;
+    let ca_pem = if with_ca {
+        std::fs::read(ca).unwrap()
+    } else {
+        Vec::new()
+    };
+    Some(
+        Ldap::new(DirectoryConfig {
+            name: "test".into(),
+            url: url.into(),
+            starttls,
+            bind: BindName::Template("uid={login},ou=people,dc=example,dc=org".into()),
+            ca_pem,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn ldaps_with_the_directory_authority() {
+    let Some(d) = tls_dir("ldaps://localhost:636", false, true) else {
+        eprintln!("skipped: AKWABA_TEST_LDAP_CA not set");
+        return;
+    };
+    checks(&d).await;
+}
+
+#[tokio::test]
+async fn starttls_with_the_directory_authority() {
+    let Some(d) = tls_dir("ldap://localhost:389", true, true) else {
+        eprintln!("skipped: AKWABA_TEST_LDAP_CA not set");
+        return;
+    };
+    checks(&d).await;
+}
+
+#[tokio::test]
+async fn an_unknown_authority_is_refused() {
+    // Without the test authority, only the public web authorities are trusted.
+    for (url, starttls) in [
+        ("ldaps://localhost:636", false),
+        ("ldap://localhost:389", true),
+    ] {
+        let Some(d) = tls_dir(url, starttls, false) else {
+            eprintln!("skipped: AKWABA_TEST_LDAP_CA not set");
+            return;
+        };
+        let r = d.check("jdoe", "jdoe directory pass").await;
+        assert!(r.is_err(), "{url}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_name_the_certificate_does_not_cover_is_refused() {
+    // The certificate names `localhost`, not the address.
+    for (url, starttls) in [
+        ("ldaps://127.0.0.1:636", false),
+        ("ldap://127.0.0.1:389", true),
+    ] {
+        let Some(d) = tls_dir(url, starttls, true) else {
+            eprintln!("skipped: AKWABA_TEST_LDAP_CA not set");
+            return;
+        };
+        let r = d.check("jdoe", "jdoe directory pass").await;
+        assert!(r.is_err(), "{url}: {r:?}");
+    }
+}
