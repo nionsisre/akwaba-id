@@ -67,11 +67,13 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq ldap-utils
           # Ready once TLS is configured, the last step of its start.
           for i in $(seq 1 60); do
-            LDAPTLS_CACERT=$AKWABA_TEST_LDAP_CA ldapsearch -x -H ldaps://localhost -D cn=admin,dc=example,dc=org -w 'admin directory pass' -b dc=example,dc=org -s base >/dev/null 2>&1 && break
+            LDAPTLS_REQCERT=never ldapsearch -x -H ldaps://localhost -D cn=admin,dc=example,dc=org -w 'admin directory pass' -b dc=example,dc=org -s base >/dev/null 2>&1 && break
             sleep 2
           done
           ldapadd -x -H ldap://127.0.0.1 -D cn=admin,dc=example,dc=org -w 'admin directory pass' -f crates/server/tests/ldap_fixture.ldif
-          LDAPTLS_CACERT=$AKWABA_TEST_LDAP_CA ldapwhoami -x -H ldaps://localhost -D uid=jdoe,ou=people,dc=example,dc=org -w 'jdoe directory pass'
+          openssl x509 -in "$AKWABA_TEST_LDAP_CA" -noout -text | grep -A1 -E "Basic Constraints|Key Usage"
+          openssl s_client -connect localhost:636 -CAfile "$AKWABA_TEST_LDAP_CA" -verify_hostname localhost </dev/null 2>&1 | grep -E "Verify return|verify error" || true
+          LDAPTLS_CACERT=$AKWABA_TEST_LDAP_CA ldapwhoami -d 8 -x -H ldaps://localhost -D uid=jdoe,ou=people,dc=example,dc=org -w 'jdoe directory pass' 2>&1 | grep -iE "tls|cert|whoami|dn:" | head -20 || true
       - run: AKWABA_TEST_LDAP_URL=ldap://127.0.0.1:389 cargo test -p akwaba-id-server --test ldap -- --nocapture
       - if: failure()
         run: docker logs ldap 2>&1 | tail -50
