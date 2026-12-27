@@ -15,7 +15,7 @@ specified and proved in Lean 4, then checked against the running code.
 [![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](proofs/)
 [![Theorems](https://img.shields.io/badge/theorems-29%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
-[![Version](https://img.shields.io/badge/version-1.0.0-E0714C?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.1-E0714C?style=flat-square)](CHANGELOG.md)
 [![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](#status-and-roadmap)
 
 [Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Roadmap](#status-and-roadmap) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
@@ -103,6 +103,36 @@ To keep the signing key encrypted, create a vault first and seal the key in it:
 ```sh
 $B vault init vault.json < passphrase.txt
 $B gen-key signing.key --vault vault.json < passphrase.txt
+```
+
+### With Docker
+
+Each version is published as a multi-platform image (`linux/amd64`, `linux/arm64`):
+`ghcr.io/nionsisre/akwaba-id`, tagged `1.0.1`, `1.0`, `1` and `latest`. It holds the
+server only, runs as an unprivileged user, and keeps its state in `/var/lib/akwaba-id`.
+
+```sh
+I=ghcr.io/nionsisre/akwaba-id:1
+docker volume create akwaba
+docker run --rm -v akwaba:/var/lib/akwaba-id $I gen-key /var/lib/akwaba-id/signing.key
+HASH=$(printf %s 'choose a long password' | docker run --rm -i $I hash-password)
+jq --arg h "$HASH" '.bind = "0.0.0.0:8484"
+  | .signing_key = "/var/lib/akwaba-id/signing.key"
+  | .database = "/var/lib/akwaba-id/akwaba-id.sqlite"
+  | .accounts[0].password_hash = $h' examples/config.json > config.json
+
+docker run -d --name akwaba-id --read-only --restart unless-stopped \
+  -p 127.0.0.1:8484:8484 -v akwaba:/var/lib/akwaba-id \
+  -v "$PWD/config.json:/etc/akwaba-id/config.json:ro" $I
+```
+
+The console is then at <http://127.0.0.1:8484/console/>, as above. The image has no shell:
+probe `GET /health` from the orchestrator. Behind a TLS proxy, set `issuer` to the public
+`https://` address and `trusted_proxies` (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
+CI runs these same steps on every change. Each image carries its build provenance:
+
+```sh
+gh attestation verify oci://ghcr.io/nionsisre/akwaba-id:1.0.1 -R nionsisre/akwaba-id
 ```
 
 ## Architecture

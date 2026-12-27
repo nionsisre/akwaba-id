@@ -8,6 +8,20 @@ new major version.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-27
+
+### Fixed
+
+- Container image: `/var/lib/akwaba-id` now exists in the image and belongs to the
+  unprivileged user, so a new volume mounted there is writable; with 1.0.0 the server
+  could not create its database in a volume. CI now starts the image read-only with a
+  volume, restarts it and checks that the state was kept.
+
+### Added
+
+- Multi-platform image (`linux/amd64`, `linux/arm64`) published on
+  `ghcr.io/nionsisre/akwaba-id` for each version, with build provenance and SBOM.
+
 ## [1.0.0] - 2026-12-27
 
 First stable version. It passes the OpenID Foundation's conformance suite for the Basic
