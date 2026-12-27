@@ -8,6 +8,8 @@ new major version.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
 ### Added
 
 - Passwords checked by an LDAP directory (Active Directory, OpenLDAP, FreeIPA, 389 DS),
