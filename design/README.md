@@ -9,3 +9,4 @@
 - Palette "Laterite": charcoal `#1E1A17`, bone `#EFE6D8`, laterite `#C2512E` (on dark backgrounds `#E0714C`).
   WCAG contrast: laterite on white 4.66 (AA text), laterite on charcoal 3.71 (AA graphics), bone on charcoal 13.97.
 - Wordmark: IBM Plex Sans SemiBold and Bold, converted to outlines (SIL Open Font License 1.1).
+- Social preview (`out/png/social-preview.png`, 1280 by 640): dark lockup, the promise in Regular, the stack in Medium laterite; uploaded by hand in the repository settings.

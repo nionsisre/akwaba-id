@@ -98,6 +98,27 @@ def lockup(theme="clair", vertical=False):
             f'<path d="{p1}" fill="{word}"/><path d="{p2}" fill="{idc}"/></svg>')
 
 
+def social():
+    """Repository social preview, 1280 by 640: dark lockup, promise, then what it is built on."""
+    W, H = 1280, 640
+    reg = Mot(FONTS / "IBMPlexSans-Regular.ttf")
+    med = Mot(FONTS / "IBMPlexSans-Medium.ttf")
+    logo = lockup("sombre")
+    lw = float(re.search(r'viewBox="0 0 ([\d.]+) 89"', logo).group(1))
+    k = 2
+    inner = logo.split(">", 1)[1].rsplit("</svg>", 1)[0]
+    lx, ly = (W - lw * k) / 2, 160
+    lignes = []
+    for texte, police, cap, base, couleur in (
+            ("The identity provider whose authorization is proved.", reg, 30, 420, BONE),
+            ("OpenID Connect  \u00b7  Rust  \u00b7  Lean 4  \u00b7  passkeys  \u00b7  post-quantum", med, 21, 492, LATERITE_LIGHT)):
+        _, w = police.chemin(texte, 0, 0, cap)
+        d, _ = police.chemin(texte, (W - w) / 2, base, cap)
+        lignes.append(f'<path d="{d}" fill="{couleur}"/>')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}"><rect width="{W}" height="{H}" fill="{CHARCOAL}"/>'
+            f'<g transform="translate({lx:.2f} {ly}) scale({k})">{inner}</g>{"".join(lignes)}</svg>')
+
+
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 
@@ -138,6 +159,8 @@ def main():
         w, h = int(vb[0]), int(vb[1])
         png(sv / f"{n}.svg", pn / f"{n}.png", w * 4, h * 4)
     from PIL import Image
+    (sv / "social-preview.svg").write_text(social())
+    png(sv / "social-preview.svg", pn / "social-preview.png", 1280, 640)
     imgs = [Image.open(pn / f"favicon-{s}.png").convert("RGBA") for s in (16, 32, 48)]
     imgs[2].save(OUT / "favicon.ico", sizes=[(16, 16), (32, 32), (48, 48)], append_images=imgs[:2])
     (OUT / "site.webmanifest").write_text(json.dumps({
