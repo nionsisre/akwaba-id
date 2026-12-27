@@ -199,6 +199,57 @@ configuration no longer appears on the sign-in page; its links stay until unlink
 Unlinking (console, or `UnlinkIdentity` on `/admin/actions` by an administrator who
 manages the account) erases what was kept of the identity from the database.
 
+## Directories (LDAP, Active Directory)
+
+An account's password may be checked by an LDAP directory. Declare the directory, then
+give the account `"directory"` instead of `"password_hash"` (in the configuration, or
+with `/admin/credentials` and the console, "Password: checked by the directory").
+
+Active Directory, binding with the user principal name:
+
+```json
+"directories": [
+  {
+    "name": "corp",
+    "url": "ldaps://dc1.corp.example:636",
+    "user_template": "{login}@corp.example",
+    "ca_file": "/etc/akwaba-id/corp-ca.pem"
+  }
+]
+```
+
+OpenLDAP or any directory where the login is not in the DN, through a search by a
+service account with read access:
+
+```json
+"directories": [
+  {
+    "name": "ldap",
+    "url": "ldap://ldap.example.org:389",
+    "starttls": true,
+    "search": {
+      "base": "dc=example,dc=org",
+      "filter": "(&(objectClass=inetOrgPerson)(uid={login}))",
+      "bind_dn": "cn=akwaba,ou=services,dc=example,dc=org",
+      "password_file": "/etc/akwaba-id/ldap-service-password"
+    }
+  }
+]
+```
+
+- The connection is LDAPS, or LDAP with `starttls`; plain LDAP is accepted only to a
+  directory on the same machine. `ca_file` names the internal authority that signed the
+  directory's certificate; without it, the public web authorities are trusted.
+- For Active Directory, `(&(objectClass=user)(sAMAccountName={login}))` is the usual
+  search filter. A disabled, locked or expired account fails its bind, so it cannot sign
+  in; its tokens live until they expire, or until revoked (`akwaba-id admin revoke`).
+- The directory only checks passwords. Accounts, organizations, levels and roles are
+  managed here, through the model, as for any account. Passkeys and authenticator apps
+  work on top of a directory password.
+- `timeout` (seconds, 5 by default) bounds each step. When the directory cannot be
+  reached, sign-in pages say the service is unavailable and nothing is counted against
+  the account.
+
 ## Upgrades
 
 Before 1.0 the configuration format and the administration API may change between

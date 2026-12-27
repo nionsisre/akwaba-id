@@ -62,6 +62,7 @@ test these rules; Akwaba ID **proves** them.
 | **Passkeys** | WebAuthn sign-in with fingerprint, face or device PIN, user verification required, only public keys stored, counters checked against cloned authenticators, `amr` in ID tokens; added from the console with the current password |
 | **Two-step sign-in** | Authenticator apps (TOTP, RFC 6238) after the password, secrets encrypted under a vault-sealed key, each code once, ten single-use recovery codes, per-account attempt limit, `amr` `otp` and `mfa` |
 | **External providers** | Sign-in through Google, Microsoft Entra ID, GitLab, Okta, Keycloak or any OpenID Connect provider, as a client with PKCE `S256`, `nonce`, `state` bound to the browser and ID tokens checked against the provider's keys (RS256, ES256, EdDSA); an external identity opens only the account that linked it, from the console with its password; the second step still applies |
+| **Directories** | Passwords checked by Active Directory, OpenLDAP, FreeIPA or 389 DS, by a bind over LDAPS or StartTLS (rustls, AWS-LC): UPN or DN template, or search by a service account, inputs escaped (RFC 4514, 4515), empty passwords never sent; the account and its rights stay the model's |
 | **Consent** | Third-party applications ask the person before their first sign-in, scope by scope; remembered, listed and withdrawn from the console; `prompt=consent`, `consent_required`; `userinfo` releases claims by the token's scopes |
 | **Account recovery** | Address confirmation and password reset by mail (SMTP over TLS), single-use links bound to the address, same answer whether or not an account exists, signed out everywhere after a reset |
 | **Single sign-on** | Browser sessions (`__Host-` cookie, only its SHA-256 stored), `prompt=none` and `prompt=login`, `max_age`, `auth_time` and `sid` in ID tokens, RP-Initiated Logout with confirmation when the request does not prove the session, sessions ended with the account's tokens |
@@ -206,7 +207,8 @@ holder, with the link's rules proved in the model.
   requested
 - [x] stable configuration format and administration API
 - [x] sign-in through external OpenID Connect providers, the link proved in the model
-- [ ] LDAP and Active Directory as a password source
+- [x] LDAP and Active Directory as a password source
+- [ ] accounts and roles provisioned from directory groups
 - [ ] review of the eleven translations by native speakers
 - [ ] independent security review
 - [ ] OpenID certification (Basic OP, Config OP)
@@ -325,6 +327,18 @@ when the provider rotates them). The identity then opens an account only if the 
 console, after its current password and a round trip to the provider. No account is
 created from an external identity, and none is found by its address, the usual way to
 take an account over. An account with an authenticator app is still asked for its code.
+
+An account's password may be checked by an LDAP directory instead (`"directories"` in
+the configuration, then `"directory"` in the account's credentials): a bind over LDAPS
+or StartTLS, as the login turned into a name by a template (the Active Directory UPN
+`{login}@corp.example`, or a DN with the login escaped as RFC 4514 requires) or found
+by a service account's search (filter escaped as RFC 4515 requires, exactly one
+entry). The directory only answers whether the password is right: the account, its
+organization, level and roles remain the model's, so nothing in the directory can
+widen what an account may do. An empty password, which many directories accept as an
+anonymous bind, is never sent. An unreachable directory makes the sign-in say so,
+without counting a failed attempt; directory accounts change their password in the
+directory and get no reset mail.
 
 Tokens can be bound to a key with DPoP (RFC 9449). A client that sends a `DPoP` proof
 to `/token` receives an access token of type `DPoP` carrying the thumbprint of its key

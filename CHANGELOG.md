@@ -8,6 +8,19 @@ new major version.
 
 ## [Unreleased]
 
+### Added
+
+- Passwords checked by an LDAP directory (Active Directory, OpenLDAP, FreeIPA, 389 DS),
+  declared under `directories`: bind over LDAPS or StartTLS, by a template (UPN or DN)
+  or after a search by a service account, inputs escaped as RFC 4514 and 4515 require,
+  empty passwords never sent. Accounts name their directory with `directory` in the
+  configuration, `/admin/credentials` or the console.
+- The current password asked before sensitive changes (passkeys, authenticator apps,
+  linked accounts) is the directory's for those accounts; they change it in the
+  directory and get no reset mail. An unreachable directory answers 503 and counts as
+  no failed attempt.
+- CI checks the LDAP client against a real OpenLDAP server.
+
 ## [1.1.0] - 2026-12-27
 
 ### Added
