@@ -5,6 +5,15 @@ use server::directory::{BindName, Directory, DirectoryConfig, Ldap};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+/// Skipped without a directory, except where one is required (the CI job that starts it).
+fn skip(var: &str) {
+    assert!(
+        std::env::var_os("AKWABA_TEST_LDAP_REQUIRED").is_none(),
+        "{var} is not set, and a directory is required"
+    );
+    eprintln!("skipped: {var} not set");
+}
+
 fn dir(bind: BindName) -> Option<Ldap> {
     let url = std::env::var("AKWABA_TEST_LDAP_URL").ok()?;
     Some(
@@ -39,7 +48,7 @@ async fn template_bind() {
     let Some(d) = dir(BindName::Template(
         "uid={login},ou=people,dc=example,dc=org".into(),
     )) else {
-        eprintln!("skipped: AKWABA_TEST_LDAP_URL not set");
+        skip("AKWABA_TEST_LDAP_URL");
         return;
     };
     checks(&d).await;
@@ -53,7 +62,7 @@ async fn search_then_bind() {
         bind_dn: "cn=admin,dc=example,dc=org".into(),
         bind_password: Zeroizing::new("admin directory pass".into()),
     }) else {
-        eprintln!("skipped: AKWABA_TEST_LDAP_URL not set");
+        skip("AKWABA_TEST_LDAP_URL");
         return;
     };
     checks(&d).await;
@@ -95,7 +104,7 @@ fn tls_dir(url: &str, starttls: bool, with_ca: bool) -> Option<Ldap> {
 #[tokio::test]
 async fn ldaps_with_the_directory_authority() {
     let Some(d) = tls_dir("ldaps://localhost:636", false, true) else {
-        eprintln!("skipped: AKWABA_TEST_LDAP_CA not set");
+        skip("AKWABA_TEST_LDAP_CA");
         return;
     };
     checks(&d).await;
@@ -104,7 +113,7 @@ async fn ldaps_with_the_directory_authority() {
 #[tokio::test]
 async fn starttls_with_the_directory_authority() {
     let Some(d) = tls_dir("ldap://localhost:389", true, true) else {
-        eprintln!("skipped: AKWABA_TEST_LDAP_CA not set");
+        skip("AKWABA_TEST_LDAP_CA");
         return;
     };
     checks(&d).await;
@@ -118,7 +127,7 @@ async fn an_unknown_authority_is_refused() {
         ("ldap://localhost:389", true),
     ] {
         let Some(d) = tls_dir(url, starttls, false) else {
-            eprintln!("skipped: AKWABA_TEST_LDAP_CA not set");
+            skip("AKWABA_TEST_LDAP_CA");
             return;
         };
         let r = d.check("jdoe", "jdoe directory pass").await;
@@ -134,7 +143,7 @@ async fn a_name_the_certificate_does_not_cover_is_refused() {
         ("ldap://127.0.0.1:389", true),
     ] {
         let Some(d) = tls_dir(url, starttls, true) else {
-            eprintln!("skipped: AKWABA_TEST_LDAP_CA not set");
+            skip("AKWABA_TEST_LDAP_CA");
             return;
         };
         let r = d.check("jdoe", "jdoe directory pass").await;
