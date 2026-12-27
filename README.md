@@ -13,7 +13,7 @@ specified and proved in Lean 4, then checked against the running code.
 [![License](https://img.shields.io/badge/license-Apache--2.0-C2512E?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024-1E1A17?style=flat-square&logo=rust)](Cargo.toml)
 [![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](proofs/)
-[![Theorems](https://img.shields.io/badge/theorems-47%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
+[![Theorems](https://img.shields.io/badge/theorems-54%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
 [![Version](https://img.shields.io/badge/version-1.0.1-E0714C?style=flat-square)](CHANGELOG.md)
 [![crates.io](https://img.shields.io/badge/crates.io-akwaba--id--server-1E1A17?style=flat-square&logo=rust)](https://crates.io/crates/akwaba-id-server)
@@ -42,9 +42,10 @@ above the granter's own, a deleted account whose tokens still work. Identity pro
 test these rules; Akwaba ID **proves** them.
 
 - **The rules are theorems.** Who may invite, grant, revoke, delete or sign in is a
-  model written in Lean 4, with 47 theorems: no escalation, confinement of every
+  model written in Lean 4, with 54 theorems: no escalation, confinement of every
   organization, complete deletion and revocation, tokens that carry only what the model
-  grants, no account taken over through an external identity. No `sorry`, no axiom beyond Lean's standard ones.
+  grants, no account taken over through an external identity, no directory group giving
+  more than the administrator it acts for. No `sorry`, no axiom beyond Lean's standard ones.
 - **The code is the model.** The Rust authorization crate is a line by line port, compared
   with the compiled Lean model on a million random cases. Every request the server
   accepts goes through it, and the server's state is a journal of the model's steps.
@@ -62,7 +63,7 @@ test these rules; Akwaba ID **proves** them.
 | **Passkeys** | WebAuthn sign-in with fingerprint, face or device PIN, user verification required, only public keys stored, counters checked against cloned authenticators, `amr` in ID tokens; added from the console with the current password |
 | **Two-step sign-in** | Authenticator apps (TOTP, RFC 6238) after the password, secrets encrypted under a vault-sealed key, each code once, ten single-use recovery codes, per-account attempt limit, `amr` `otp` and `mfa` |
 | **External providers** | Sign-in through Google, Microsoft Entra ID, GitLab, Okta, Keycloak or any OpenID Connect provider, as a client with PKCE `S256`, `nonce`, `state` bound to the browser and ID tokens checked against the provider's keys (RS256, ES256, EdDSA); an external identity opens only the account that linked it, from the console with its password; the second step still applies |
-| **Directories** | Passwords checked by Active Directory, OpenLDAP, FreeIPA or 389 DS, by a bind over LDAPS or StartTLS (rustls, AWS-LC): UPN or DN template, or search by a service account, inputs escaped (RFC 4514, 4515), empty passwords never sent; the account and its rights stay the model's |
+| **Directories** | Passwords checked by Active Directory, OpenLDAP, FreeIPA or 389 DS, by a bind over LDAPS or StartTLS (rustls, AWS-LC): UPN or DN template, or search by a service account, inputs escaped (RFC 4514, 4515), empty passwords never sent; accounts and roles optionally provisioned from the person's groups, as requests of an administrator account the model authorizes |
 | **Consent** | Third-party applications ask the person before their first sign-in, scope by scope; remembered, listed and withdrawn from the console; `prompt=consent`, `consent_required`; `userinfo` releases claims by the token's scopes |
 | **Account recovery** | Address confirmation and password reset by mail (SMTP over TLS), single-use links bound to the address, same answer whether or not an account exists, signed out everywhere after a reset |
 | **Single sign-on** | Browser sessions (`__Host-` cookie, only its SHA-256 stored), `prompt=none` and `prompt=login`, `max_age`, `auth_time` and `sid` in ID tokens, RP-Initiated Logout with confirmation when the request does not prove the session, sessions ended with the account's tokens |
@@ -171,7 +172,7 @@ gh attestation verify oci://ghcr.io/nionsisre/akwaba-id:1.2.0 -R nionsisre/akwab
 ## Architecture
 
 ```
-proofs/            Lean 4 model and its 47 theorems, plus the differential test driver
+proofs/            Lean 4 model and its 54 theorems, plus the differential test driver
 crates/authz       the model in Rust, line by line, compared with Lean on random cases
 crates/oidc-core   authorization codes, PKCE, redirect URI rules
 crates/tokens      signed tokens, keys, client assertions and DPoP proofs
@@ -196,6 +197,11 @@ Version 1.1.0 adds sign-in through external OpenID Connect providers (Google,
 Microsoft Entra ID and any conforming provider), each identity linked by the account
 holder, with the link's rules proved in the model.
 
+The next version provisions accounts and roles from the person's directory groups,
+as requests of an administrator account the operator names: whatever the directory
+says, it can do nothing that account could not, which `proofs/Authz/Provision.lean`
+proves over the whole synchronization.
+
 Version 1.2.0 lets an LDAP directory (Active Directory, OpenLDAP, FreeIPA, 389 DS)
 check the passwords of the accounts that name it; the accounts and their rights stay
 the model's.
@@ -208,7 +214,7 @@ the model's.
 - [x] stable configuration format and administration API
 - [x] sign-in through external OpenID Connect providers, the link proved in the model
 - [x] LDAP and Active Directory as a password source
-- [ ] accounts and roles provisioned from directory groups
+- [x] accounts and roles provisioned from directory groups, bounded by proof
 - [ ] review of the eleven translations by native speakers
 - [ ] independent security review
 - [ ] OpenID certification (Basic OP, Config OP)

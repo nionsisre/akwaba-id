@@ -250,6 +250,58 @@ service account with read access:
   reached, sign-in pages say the service is unavailable and nothing is counted against
   the account.
 
+### Provisioning from groups
+
+With `provision`, a person the directory knows signs in without an account made by
+hand: their groups decide whether an account is created, where, and which roles it
+holds. Nothing is done by the directory itself. Each change is a request of the
+administrator account `acting_as` (the Invite, GrantRole, RevokeRole and RevokeTokens of
+the administration API), authorized by the model exactly as if that account made it;
+a refused request is not applied, and is logged (`provisioning_refused`). So no group
+can give more than that account may: use an organization's administrator to keep the
+directory inside that organization.
+
+```json
+"directories": [
+  {
+    "name": "corp",
+    "url": "ldaps://dc1.corp.example:636",
+    "ca_file": "/etc/akwaba-id/corp-ca.pem",
+    "search": {
+      "base": "dc=corp,dc=example",
+      "filter": "(&(objectClass=user)(sAMAccountName={login}))",
+      "bind_dn": "CN=akwaba,OU=Services,DC=corp,DC=example",
+      "password_file": "/etc/akwaba-id/ldap-service-password"
+    },
+    "provision": {
+      "acting_as": 12,
+      "accounts": [
+        { "group": "CN=Akwaba users,OU=Groups,DC=corp,DC=example", "org": 3, "level": 20 }
+      ],
+      "roles": [
+        { "group": "CN=Billing,OU=Groups,DC=corp,DC=example", "client": 4, "rank": 2 }
+      ]
+    }
+  }
+]
+```
+
+- The groups come from `groups_attribute` (`memberOf` by default), read with the
+  service account in search mode, or as the person with a DN template. A UPN template
+  cannot name the entry: use search mode to provision from Active Directory.
+- Groups are compared as the directory writes them, without case. `memberOf` lists
+  direct membership only; nested groups are not followed.
+- At each sign-in of a person the directory knows: an unknown login gets an account from
+  the first account rule whose group the person is in (next free identifier, the
+  scope and level of the rule); each role a rule names is granted or revoked so that it
+  is held exactly while the person is in a group giving it. Roles no rule names are
+  never touched.
+- A person in no account group cannot sign in; their account is kept, and its tokens
+  are revoked. Moving between account rules does not change an existing account's
+  organization or level.
+- Changes happen at sign-in: someone removed from a group keeps the role until their
+  next sign-in or until their tokens expire. Revoke their tokens for an immediate stop.
+
 ## Upgrades
 
 Before 1.0 the configuration format and the administration API may change between

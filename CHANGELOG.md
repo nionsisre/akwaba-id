@@ -8,6 +8,17 @@ new major version.
 
 ## [Unreleased]
 
+### Added
+
+- Accounts and roles provisioned from directory groups (`provision` in a directory):
+  at each sign-in, the person's groups become requests of an administrator account
+  the operator names, each authorized by the model; refused ones are not applied. A
+  person in no account group cannot sign in and is signed out everywhere.
+- Proofs: `provision_levels` and `provision_ranks` (`proofs/Authz/Provision.lean`), over
+  any sequence of one account's requests: no account created above the level it may
+  invite to, and, for an organization's administrator, no role created above the rank
+  it held before. 54 theorems.
+
 ### Tests
 
 - The LDAP client over TLS, against OpenLDAP with a test authority: LDAPS and StartTLS
