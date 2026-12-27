@@ -4,7 +4,10 @@ description = "Signed tokens (EdDSA, ES256, ML-DSA), key rotation, JWKS and Open
 edition.workspace = true
 license.workspace = true
 version.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["jwt", "jwks", "ml-dsa", "post-quantum", "openid-connect"]
+categories = ["authentication", "cryptography"]
 
 [dependencies]
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }

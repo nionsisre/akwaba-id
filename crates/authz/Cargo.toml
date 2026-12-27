@@ -4,7 +4,10 @@ description = "Authorization model of a multi-tenant OpenID Connect provider, a 
 edition.workspace = true
 license.workspace = true
 version.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["authorization", "multi-tenant", "formal-verification", "lean4", "rbac"]
+categories = ["authentication"]
 
 [features]
 # Serialization of the model's data, for storage. No effect on decisions.
