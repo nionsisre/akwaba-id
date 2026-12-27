@@ -94,6 +94,50 @@ struct FileConfig {
     /// External OpenID Connect providers, for accounts that link an identity there.
     #[serde(default)]
     providers: Vec<FileProvider>,
+    /// LDAP directories (Active Directory, OpenLDAP) that check the passwords of the
+    /// accounts naming them.
+    #[serde(default)]
+    directories: Vec<FileDirectory>,
+}
+
+/// An LDAP directory. Either `user_template` (bind as the login turned into a name) or
+/// `search` (find the entry with a service account, then bind as it).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDirectory {
+    /// Short name, in the accounts it serves.
+    name: String,
+    /// `ldaps://dc1.corp.example:636`, or `ldap://...` with `starttls`.
+    url: String,
+    #[serde(default)]
+    starttls: bool,
+    /// `{login}@corp.example` (Active Directory) or
+    /// `uid={login},ou=people,dc=example,dc=org`.
+    user_template: Option<String>,
+    search: Option<FileSearch>,
+    /// PEM file of the authorities the directory's certificate chains to (an internal
+    /// authority, typically); absent, the public web authorities.
+    ca_file: Option<String>,
+    /// Seconds per step; 5 by default.
+    #[serde(default = "d_dir_timeout")]
+    timeout: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSearch {
+    /// `dc=corp,dc=example`.
+    base: String,
+    /// `(&(objectClass=user)(sAMAccountName={login}))`.
+    filter: String,
+    /// The service account.
+    bind_dn: String,
+    /// File holding its password.
+    password_file: String,
+}
+
+fn d_dir_timeout() -> u64 {
+    5
 }
 
 /// An external OpenID Connect provider. Register this server there as a confidential
@@ -206,7 +250,12 @@ struct FileClient {
 #[serde(deny_unknown_fields)]
 struct FileAccount {
     login: String,
+    /// Output of `hash-password`; absent for an account of a directory.
+    #[serde(default)]
     password_hash: String,
+    /// The directory that checks its password, by name.
+    #[serde(default)]
+    directory: Option<String>,
     id: u64,
     /// Organization identifier, absent for operator accounts.
     org: Option<u64>,
@@ -448,8 +497,26 @@ fn load(path: &str) -> Result<(App, String), String> {
                 level: a.level,
             },
             email: a.email,
+            directory: a.directory,
         })
         .collect();
+    for a in &accounts {
+        match &a.directory {
+            Some(d) if !f.directories.iter().any(|x| &x.name == d) => {
+                return Err(format!("account {}: unknown directory {d}", a.login));
+            }
+            Some(_) if !a.password_hash.is_empty() => {
+                return Err(format!(
+                    "account {}: a directory account has no password_hash",
+                    a.login
+                ));
+            }
+            None if a.password_hash.is_empty() => {
+                return Err(format!("account {}: password_hash missing", a.login));
+            }
+            _ => {}
+        }
+    }
     let model = authz::State {
         users: accounts.iter().map(|a| a.user).collect(),
         org_apps: f.org_apps,
@@ -528,8 +595,50 @@ fn load(path: &str) -> Result<(App, String), String> {
             scope: p.scope,
         });
     }
+    let mut directories: Vec<std::sync::Arc<dyn server::directory::Directory>> = Vec::new();
+    for d in &f.directories {
+        use server::directory::{BindName, DirectoryConfig, Ldap};
+        let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
+        let bind = match (&d.user_template, &d.search) {
+            (Some(t), None) if t.contains("{login}") => BindName::Template(t.clone()),
+            (None, Some(s)) if s.filter.contains("{login}") => {
+                let pw = Zeroizing::new(
+                    String::from_utf8(read(&s.password_file)?)
+                        .map_err(|_| format!("{}: not UTF-8", s.password_file))?,
+                );
+                BindName::Search {
+                    base: s.base.clone(),
+                    filter: s.filter.clone(),
+                    bind_dn: s.bind_dn.clone(),
+                    bind_password: Zeroizing::new(pw.trim_end_matches(['\r', '\n']).to_owned()),
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "directory {}: give user_template or search, with {{login}}",
+                    d.name
+                ));
+            }
+        };
+        if f.directories.iter().filter(|x| x.name == d.name).count() > 1 {
+            return Err(format!("directory {} is configured twice", d.name));
+        }
+        let ca_pem = match &d.ca_file {
+            Some(p) => read(p)?,
+            None => Vec::new(),
+        };
+        directories.push(std::sync::Arc::new(Ldap::new(DirectoryConfig {
+            name: d.name.clone(),
+            url: d.url.clone(),
+            starttls: d.starttls,
+            bind,
+            ca_pem,
+            timeout: std::time::Duration::from_secs(d.timeout.max(1)),
+        })?));
+    }
     let cfg = Config {
         issuer: f.issuer,
+        directories,
         admin,
         clients,
         accounts,

@@ -168,24 +168,28 @@ fn config() -> Config {
                 password_hash: pw.clone(),
                 user: OPERATOR,
                 email: None,
+                directory: None,
             },
             Account {
                 login: "alice".into(),
                 password_hash: pw.clone(),
                 user: ALICE,
                 email: Some("alice@example.org".into()),
+                directory: None,
             },
             Account {
                 login: "bob".into(),
                 password_hash: pw.clone(),
                 user: BOB,
                 email: None,
+                directory: None,
             },
             Account {
                 login: "carol".into(),
                 password_hash: pw,
                 user: CAROL,
                 email: None,
+                directory: None,
             },
         ],
         access_ttl: 300,
@@ -196,6 +200,7 @@ fn config() -> Config {
         access_log: false,
         providers: vec![],
         upstream: None,
+        directories: vec![],
         outbox: None,
         totp_key: None,
         metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),
@@ -4037,5 +4042,147 @@ async fn provider_keys_rotate_and_the_second_factor_still_applies() {
         id.amr,
         vec!["otp".to_owned(), "mfa".to_owned()],
         "no password"
+    );
+}
+
+// ---------------------------------------------------------------- directories
+
+/// A fake directory: logins and their passwords, and a switch to make it unreachable.
+struct FakeDir {
+    users: HashMap<&'static str, &'static str>,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl server::directory::Directory for FakeDir {
+    fn name(&self) -> &str {
+        "corp"
+    }
+    fn check<'a>(&'a self, login: &'a str, password: &'a str) -> server::directory::Check<'a> {
+        Box::pin(async move {
+            if self.down.load(Ordering::SeqCst) {
+                return Err("unreachable".into());
+            }
+            Ok(!password.is_empty() && self.users.get(login) == Some(&password))
+        })
+    }
+}
+
+fn setup_directory() -> (T, Arc<FakeDir>) {
+    let mut t = setup();
+    let dir = Arc::new(FakeDir {
+        users: HashMap::from([("alice", "directory pass 1")]),
+        down: Default::default(),
+    });
+    let clock = t.clock.clone();
+    t.app = App::open(
+        Config {
+            outbox: Some(t.mail.clone()),
+            totp_key: Some(Arc::new(server::totp::SecretKey::new(&[9u8; 32]).unwrap())),
+            directories: vec![dir.clone()],
+            ..config()
+        },
+        server_keys(),
+        model(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        &t.db,
+    )
+    .unwrap();
+    t.router = server::router(t.app.clone());
+    (t, dir)
+}
+
+#[tokio::test]
+async fn a_directory_checks_the_password_of_its_accounts() {
+    let (t, dir) = setup_directory();
+    let cfg = get(&t, "/console/config.json").await.json();
+    assert_eq!(cfg["directories"], serde_json::json!(["corp"]));
+    let op = access_for(&t, "console", "operator").await;
+    let set = |body: &'static str| {
+        let (t, op) = (&t, op.clone());
+        async move { admin_json(t, "/admin/credentials", &op, body).await }
+    };
+    // A password, or a known directory: not both, not neither, not another directory.
+    for body in [
+        r#"{"user_id":4,"login":"alice","email":null,"directory":"corp","password":"long enough password"}"#,
+        r#"{"user_id":4,"login":"alice","email":null}"#,
+        r#"{"user_id":4,"login":"alice","email":null,"directory":"other"}"#,
+    ] {
+        assert_eq!(set(body).await.status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let r = set(r#"{"user_id":4,"login":"alice","email":null,"directory":"corp"}"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // The directory's password signs in; the one set here before no longer does.
+    assert_eq!(
+        try_password(&t, "alice", "correct horse").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        try_password(&t, "alice", "directory pass 1").await,
+        StatusCode::SEE_OTHER
+    );
+    // Unreachable: the sign-in says so, and it is not counted as a failed attempt.
+    dir.down.store(true, Ordering::SeqCst);
+    for _ in 0..8 {
+        assert_eq!(
+            try_password(&t, "alice", "directory pass 1").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    dir.down.store(false, Ordering::SeqCst);
+    let q = sign_in_with(&t, "web", "alice", "directory pass 1").await;
+    let tok = exchange(&t, &q["code"]).await.json()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The password is changed in the directory, not here.
+    let r = admin_json(
+        &t,
+        "/account/password",
+        &tok,
+        r#"{"current_password":"directory pass 1","new_password":"another long password"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(r.body.contains("managed_by_directory"));
+    // The current password asked before sensitive changes is the directory's.
+    let r = admin_json(
+        &t,
+        "/account/totp/options",
+        &tok,
+        r#"{"current_password":"directory pass 1"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    dir.down.store(true, Ordering::SeqCst);
+    let r = admin_json(
+        &t,
+        "/account/totp/options",
+        &tok,
+        r#"{"current_password":"directory pass 1"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    dir.down.store(false, Ordering::SeqCst);
+    assert_eq!(
+        bearer_get(&t, "/account/totp", &tok).await.status,
+        StatusCode::OK,
+        "an unreachable directory burns no token"
+    );
+    // The account itself is the model's, unchanged.
+    let stored = t.app.model();
+    assert!(stored.users.contains(&ALICE));
+    // Back to a password set here: the directory no longer applies.
+    let r =
+        set(r#"{"user_id":4,"login":"alice","email":null,"password":"a password set here"}"#).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        try_password(&t, "alice", "directory pass 1").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        try_password(&t, "alice", "a password set here").await,
+        StatusCode::SEE_OTHER
     );
 }

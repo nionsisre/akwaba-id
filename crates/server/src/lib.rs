@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod directory;
 pub mod i18n;
 pub mod journal;
 pub mod limits;
@@ -98,10 +99,12 @@ pub struct Client {
 #[derive(Clone, Debug)]
 pub struct Account {
     pub login: String,
-    /// Argon2 hash in PHC format.
+    /// Argon2 hash in PHC format; empty for an account of a directory.
     pub password_hash: String,
     pub user: User,
     pub email: Option<String>,
+    /// The directory that checks its password, by name.
+    pub directory: Option<String>,
 }
 
 #[derive(Default)]
@@ -132,6 +135,8 @@ pub struct Config {
     pub providers: Vec<upstream::Provider>,
     /// How the server calls them (`upstream::Http`); needed when `providers` is not empty.
     pub upstream: Option<Arc<dyn upstream::Upstream>>,
+    /// LDAP directories that check the passwords of the accounts naming them.
+    pub directories: Vec<Arc<dyn directory::Directory>>,
 }
 
 /// The administration API accepts access tokens issued to one registered client, the
@@ -458,6 +463,7 @@ fn cred_of(a: &Account) -> Cred {
         email: a.email.clone(),
         // Until the person follows the link mailed to it.
         email_verified: false,
+        directory: a.directory.clone(),
     }
 }
 
@@ -642,6 +648,57 @@ fn hasher() -> Argon2<'static> {
 fn verify_password(hash: &str, pw: &str) -> bool {
     PasswordHash::new(hash)
         .is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+}
+
+/// Whether `given` is the password of `cred` (stored under `login`): Argon2id here, off
+/// the async threads, or a bind to its directory. `None`: the directory could not tell.
+async fn password_matches(app: &App, login: &str, cred: &Cred, given: &str) -> Option<bool> {
+    match &cred.directory {
+        Some(name) => {
+            let d = app.0.cfg.directories.iter().find(|d| d.name() == name)?;
+            d.check(login, given).await.ok()
+        }
+        None => {
+            let (h, g) = (cred.password_hash.clone(), given.to_owned());
+            Some(
+                tokio::task::spawn_blocking(move || verify_password(&h, &g))
+                    .await
+                    .unwrap_or(false),
+            )
+        }
+    }
+}
+
+/// The credentials of account `uid` if `given` is its current password. A wrong one burns
+/// the token `tid`; a directory that cannot tell answers 503 and burns nothing.
+async fn current_password(
+    app: &App,
+    uid: u64,
+    tid: u64,
+    given: &str,
+) -> Result<(String, Cred), Response> {
+    let found = app
+        .lock()
+        .mem
+        .accounts
+        .iter()
+        .find(|(_, c)| c.user_id == uid)
+        .map(|(l, c)| (l.clone(), c.clone()));
+    let Some((login, cred)) = found else {
+        return Err(admin_error(StatusCode::FORBIDDEN, "forbidden"));
+    };
+    match password_matches(app, &login, &cred, given).await {
+        Some(true) => Ok((login, cred)),
+        Some(false) => {
+            let mut tx = app.tx();
+            tx.apply(Event::RevokeToken { id: tid });
+            Err(tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password")))
+        }
+        None => Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "directory_unavailable",
+        )),
+    }
 }
 
 fn random_token() -> Result<String, String> {
@@ -1052,7 +1109,10 @@ fn console_file(ctype: &'static str, bytes: &'static [u8]) -> Response {
 /// The console's client identifier, so that the same build serves any deployment.
 async fn console_config(State(app): State<App>) -> Response {
     match app.0.cfg.admin.as_ref() {
-        Some(a) => Json(json!({ "client_id": a.client_id })).into_response(),
+        Some(a) => {
+            let dirs: Vec<&str> = app.0.cfg.directories.iter().map(|d| d.name()).collect();
+            Json(json!({ "client_id": a.client_id, "directories": dirs })).into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1431,15 +1491,20 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         *page.status_mut() = StatusCode::TOO_MANY_REQUESTS;
         return page;
     }
-    // The slow hash runs without holding the lock.
+    // The slow hash (or the directory) runs without holding the lock; an unknown login
+    // costs the same hash.
     let found = app.lock().mem.accounts.get(login.as_str()).cloned();
-    let hash = found
-        .as_ref()
-        .map_or(app.0.dummy_hash.clone(), |c| c.password_hash.clone());
-    let pw = pw.clone();
-    let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &pw))
-        .await
-        .unwrap_or(false);
+    let dummy = Cred {
+        user_id: 0,
+        password_hash: app.0.dummy_hash.clone(),
+        email: None,
+        email_verified: false,
+        directory: None,
+    };
+    let Some(ok) = password_matches(&app, login, found.as_ref().unwrap_or(&dummy), pw).await else {
+        // The directory could not tell: not a failed attempt.
+        return error_page(StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
+    };
 
     let mut tx = app.tx();
     // The credentials checked must still be the stored ones (no change in between).
@@ -3175,8 +3240,13 @@ async fn hash_off_thread(pw: String) -> Result<String, Response> {
 struct CredRequest {
     login: String,
     user_id: u64,
-    password: String,
+    /// The new password, or else `directory`.
+    #[serde(default)]
+    password: Option<String>,
     email: Option<String>,
+    /// The directory that will check the password, by name.
+    #[serde(default)]
+    directory: Option<String>,
 }
 
 /// `POST /admin/credentials`: set the login, password and e-mail of an account of the
@@ -3259,17 +3329,26 @@ async fn admin_credentials(
     if !login_ok(&r.login) || r.email.as_deref().is_some_and(|e| !email_ok(e)) {
         return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    if !password_ok(&r.password) {
-        return admin_error(StatusCode::BAD_REQUEST, "weak_password");
+    match (&r.password, &r.directory) {
+        (Some(p), None) if !password_ok(p) => {
+            return admin_error(StatusCode::BAD_REQUEST, "weak_password");
+        }
+        (Some(_), None) => {}
+        (None, Some(d)) if app.0.cfg.directories.iter().any(|x| x.name() == d) => {}
+        (None, Some(_)) => return admin_error(StatusCode::BAD_REQUEST, "unknown_directory"),
+        _ => return admin_error(StatusCode::BAD_REQUEST, "invalid_request"),
     }
     let act = Action::RevokeTokens { target: r.user_id };
     // Decide before the slow hash, and again on the state it is applied to.
     if !authz::authorize(&admin.policy, &app.lock().mem.model, &actor, &act) {
         return admin_error(StatusCode::FORBIDDEN, "forbidden");
     }
-    let hash = match hash_off_thread(r.password).await {
-        Ok(h) => h,
-        Err(resp) => return resp,
+    let hash = match r.password {
+        Some(p) => match hash_off_thread(p).await {
+            Ok(h) => h,
+            Err(resp) => return resp,
+        },
+        None => String::new(),
     };
     let mut tx = app.tx();
     if !authz::authorize(&admin.policy, &tx.mem().model, &actor, &act) {
@@ -3298,6 +3377,7 @@ async fn admin_credentials(
             password_hash: hash,
             email: r.email,
             email_verified,
+            directory: r.directory,
         },
     });
     // A new address gets its confirmation link at once.
@@ -3366,25 +3446,11 @@ async fn passkey_options(
     let Ok(r) = serde_json::from_slice::<PasskeyOptionsReq>(&body) else {
         return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let found = app
-        .lock()
-        .mem
-        .accounts
-        .iter()
-        .find(|(_, c)| c.user_id == uid)
-        .map(|(l, c)| (l.clone(), c.password_hash.clone()));
-    let Some((login, h)) = found else {
-        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    let login = match current_password(&app, uid, tid, &r.current_password).await {
+        Ok((l, _)) => l,
+        Err(resp) => return resp,
     };
-    let cur = r.current_password;
-    let ok = tokio::task::spawn_blocking(move || verify_password(&h, &cur))
-        .await
-        .unwrap_or(false);
     let mut tx = app.tx();
-    if !ok {
-        tx.apply(Event::RevokeToken { id: tid });
-        return tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password"));
-    }
     let mine: Vec<&String> = tx
         .mem()
         .passkeys
@@ -4105,25 +4171,10 @@ async fn link_options(
     if !return_acceptable(&app, &c.aud, &r.return_to) {
         return admin_error(StatusCode::BAD_REQUEST, "invalid_return_to");
     }
-    let found = app
-        .lock()
-        .mem
-        .accounts
-        .values()
-        .find(|c| c.user_id == uid)
-        .map(|c| c.password_hash.clone());
-    let Some(h) = found else {
-        return admin_error(StatusCode::FORBIDDEN, "forbidden");
-    };
-    let cur = r.current_password;
-    let ok = tokio::task::spawn_blocking(move || verify_password(&h, &cur))
-        .await
-        .unwrap_or(false);
-    let mut tx = app.tx();
-    if !ok {
-        tx.apply(Event::RevokeToken { id: tid });
-        return tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password"));
+    if let Err(resp) = current_password(&app, uid, tid, &r.current_password).await {
+        return resp;
     }
+    let mut tx = app.tx();
     let Ok(ticket) = random_token() else {
         return admin_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
     };
@@ -4236,26 +4287,7 @@ async fn current_password_ok(
     tid: u64,
     given: String,
 ) -> Result<(String, Cred), Response> {
-    let found = app
-        .lock()
-        .mem
-        .accounts
-        .iter()
-        .find(|(_, c)| c.user_id == uid)
-        .map(|(l, c)| (l.clone(), c.clone()));
-    let Some((login, cred)) = found else {
-        return Err(admin_error(StatusCode::FORBIDDEN, "forbidden"));
-    };
-    let h = cred.password_hash.clone();
-    let ok = tokio::task::spawn_blocking(move || verify_password(&h, &given))
-        .await
-        .unwrap_or(false);
-    if !ok {
-        let mut tx = app.tx();
-        tx.apply(Event::RevokeToken { id: tid });
-        return Err(tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password")));
-    }
-    Ok((login, cred))
+    current_password(app, uid, tid, &given).await
 }
 
 #[derive(serde::Deserialize)]
@@ -4541,7 +4573,8 @@ async fn reset_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
                             .is_some_and(|e| e.eq_ignore_ascii_case(who))
                 })
             })
-            .filter(|c| c.email_verified)
+            // A directory account resets its password in the directory: same answer.
+            .filter(|c| c.email_verified && c.directory.is_none())
             .and_then(|c| c.email.clone().map(|e| (c.user_id, e)))
             .filter(|(uid, _)| model_user(m, *uid).is_some())
     };
@@ -4609,7 +4642,7 @@ async fn reset_new_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         .find(|(_, c)| c.user_id == tok.user_id)
         .map(|(l, c)| (l.clone(), c.clone()));
     tx.apply(Event::MailTokenDrop { key });
-    let Some((login, cred)) = found else {
+    let Some((login, cred)) = found.filter(|(_, c)| c.directory.is_none()) else {
         return tx.finish(error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid));
     };
     tx.apply(Event::AccountSet {
@@ -4730,25 +4763,20 @@ async fn account_password(
     if !password_ok(&r.new_password) {
         return admin_error(StatusCode::BAD_REQUEST, "weak_password");
     }
-    let found = app
+    // The password of a directory account is changed in the directory.
+    if app
         .lock()
         .mem
         .accounts
-        .iter()
-        .find(|(_, c)| c.user_id == uid)
-        .map(|(l, c)| (l.clone(), c.clone()));
-    let Some((login, cred)) = found else {
-        return admin_error(StatusCode::FORBIDDEN, "forbidden");
-    };
-    let (h, cur) = (cred.password_hash.clone(), r.current_password);
-    let ok = tokio::task::spawn_blocking(move || verify_password(&h, &cur))
-        .await
-        .unwrap_or(false);
-    if !ok {
-        let mut tx = app.tx();
-        tx.apply(Event::RevokeToken { id: tid });
-        return tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password"));
+        .values()
+        .any(|c| c.user_id == uid && c.directory.is_some())
+    {
+        return admin_error(StatusCode::CONFLICT, "managed_by_directory");
     }
+    let (login, cred) = match current_password(&app, uid, tid, &r.current_password).await {
+        Ok(x) => x,
+        Err(resp) => return resp,
+    };
     let hash = match hash_off_thread(r.new_password).await {
         Ok(h) => h,
         Err(resp) => return resp,

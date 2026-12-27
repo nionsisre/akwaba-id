@@ -15,6 +15,9 @@ export default {
   },
   tabs: { accounts: 'Comptes', apps: 'Applications', roles: 'Rôles', password: 'Ma sécurité' },
   accounts: {
+    sourceLabel: 'Mot de passe',
+    sourceHere: 'Défini ici',
+    sourceDirectory: 'Vérifié par l’annuaire {name}',
     id: 'Compte',
     scope: 'Périmètre',
     level: 'Niveau',
@@ -189,6 +192,8 @@ export default {
     conflict: 'Cet identifiant est déjà utilisé par un autre compte.',
     weak_password: 'Le mot de passe doit comporter au moins 12 caractères.',
     invalid: 'La demande a été refusée. Vérifiez les valeurs.',
+    directory: 'Votre mot de passe est géré par l’annuaire de votre organisation : changez-le là-bas.',
+    unavailable: 'L’annuaire est injoignable. Réessayez plus tard.',
     network: 'Le serveur est injoignable.',
   },
 }

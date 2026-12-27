@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '../Icon.vue'
 import Notice from '../Notice.vue'
-import { act, setCredentials, type Outcome, type Scope, type State } from '../api'
+import { act, directories, setCredentials, type Outcome, type Scope, type State } from '../api'
 
 const props = defineProps<{ state: State; reload: () => Promise<void> }>()
 const emit = defineEmits<{ ended: [] }>()
@@ -14,7 +14,10 @@ const busy = ref(false)
 const add = ref({ id: '', kind: 'org' as 'org' | 'central', org: '', level: '' })
 const confirming = ref<number | null>(null)
 const editing = ref<number | null>(null)
-const cred = ref({ login: '', email: '', password: '' })
+const cred = ref({ login: '', email: '', password: '', source: '' })
+// Directories that may check an account's password; '' is a password set here.
+const dirs = ref<string[]>([])
+onMounted(async () => (dirs.value = await directories()))
 
 const scopeText = (s: Scope) => (s === 'Central' ? t('app.central') : t('app.org', { n: s.Org }))
 
@@ -43,12 +46,13 @@ function remove(id: number) {
 
 function openCredentials(id: number, login: string | null) {
   editing.value = editing.value === id ? null : id
-  cred.value = { login: login ?? '', email: '', password: '' }
+  cred.value = { login: login ?? '', email: '', password: '', source: '' }
 }
 
 function saveCredentials(id: number) {
   return run(async () => {
-    const o = await setCredentials(id, cred.value.login, cred.value.password, cred.value.email || null)
+    const c = cred.value
+    const o = await setCredentials(id, c.login, c.source ? null : c.password, c.email || null, c.source || null)
     if (o === 'ok') editing.value = null
     cred.value.password = ''
     return o
@@ -105,7 +109,14 @@ function saveCredentials(id: number) {
                     <label :for="'e' + u.id">{{ t('accounts.emailLabel') }}</label>
                     <input :id="'e' + u.id" v-model="cred.email" type="email" autocomplete="off">
                   </div>
-                  <div class="field">
+                  <div v-if="dirs.length" class="field">
+                    <label :for="'s' + u.id">{{ t('accounts.sourceLabel') }}</label>
+                    <select :id="'s' + u.id" v-model="cred.source">
+                      <option value="">{{ t('accounts.sourceHere') }}</option>
+                      <option v-for="d in dirs" :key="d" :value="d">{{ t('accounts.sourceDirectory', { name: d }) }}</option>
+                    </select>
+                  </div>
+                  <div v-if="!cred.source" class="field">
                     <label :for="'p' + u.id">{{ t('accounts.passwordLabel') }}</label>
                     <input :id="'p' + u.id" v-model="cred.password" type="password" minlength="12" required autocomplete="new-password" :aria-describedby="'h' + u.id">
                     <p :id="'h' + u.id" class="help">{{ t('accounts.passwordHelp') }}</p>

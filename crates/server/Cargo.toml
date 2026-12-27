@@ -36,6 +36,10 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 hmac = "0.13"
 sha1 = "0.11"
 qrcode = { version = "0.14", default-features = false }
+# Passwords checked by an LDAP directory (OpenLDAP, Active Directory), over TLS with
+# rustls and AWS-LC.
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
+webpki-roots = "1"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname"] }
 
 [dev-dependencies]

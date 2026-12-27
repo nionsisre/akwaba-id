@@ -32,7 +32,7 @@ export interface State {
   app_roles: [number, number, number][]
 }
 
-export type Outcome = 'ok' | 'forbidden' | 'expired' | 'conflict' | 'weak_password' | 'invalid' | 'network'
+export type Outcome = 'ok' | 'forbidden' | 'expired' | 'conflict' | 'weak_password' | 'invalid' | 'network' | 'directory' | 'unavailable'
 
 async function call(path: string, body?: unknown, method?: string): Promise<{ outcome: Outcome; data?: unknown }> {
   const t = await accessToken()
@@ -51,6 +51,8 @@ async function call(path: string, body?: unknown, method?: string): Promise<{ ou
   if (r.ok) return { outcome: 'ok', data }
   const err = (data as { error?: string } | undefined)?.error
   if (r.status === 401) return { outcome: 'expired' }
+  if (err === 'managed_by_directory') return { outcome: 'directory' }
+  if (err === 'directory_unavailable') return { outcome: 'unavailable' }
   if (r.status === 403) return { outcome: 'forbidden' }
   if (r.status === 409) return { outcome: 'conflict' }
   if (err === 'weak_password') return { outcome: 'weak_password' }
@@ -72,8 +74,19 @@ export type Action =
   | { RevokeRole: { target: number; client: number; rank: number } }
 
 export const act = (a: Action) => call('/admin/actions', a).then((r) => r.outcome)
-export const setCredentials = (user_id: number, login: string, password: string, email: string | null) =>
-  call('/admin/credentials', { user_id, login, password, email }).then((r) => r.outcome)
+/** Credentials of an account: a password set here, or the directory that checks it. */
+export const setCredentials = (user_id: number, login: string, password: string | null, email: string | null, directory: string | null) =>
+  call('/admin/credentials', directory ? { user_id, login, email, directory } : { user_id, login, password, email }).then((r) => r.outcome)
+
+/** The directories of the server, by name (from the console's own configuration). */
+export async function directories(): Promise<string[]> {
+  try {
+    const c = await (await fetch(base + '/console/config.json')).json()
+    return (c as { directories?: string[] }).directories ?? []
+  } catch {
+    return []
+  }
+}
 export interface AppAnswer { outcome: Outcome; secret?: string; num?: number }
 const appAnswer = (r: { outcome: Outcome; data?: unknown }): AppAnswer => {
   const d = r.data as { client_secret?: string; num?: number } | undefined

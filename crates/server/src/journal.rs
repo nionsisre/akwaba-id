@@ -205,6 +205,10 @@ pub struct Cred {
     /// The person proved they receive mail at `email`.
     #[serde(default)]
     pub email_verified: bool,
+    /// The directory that checks the password (`directory::Directory`); `password_hash`
+    /// is then empty, and matches nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
 }
 
 /// An authenticator app of an account (TOTP): its secret, encrypted (see `totp`), the

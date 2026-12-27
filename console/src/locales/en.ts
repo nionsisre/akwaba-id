@@ -14,6 +14,9 @@ export default {
   },
   tabs: { accounts: 'Accounts', apps: 'Applications', roles: 'Roles', password: 'My security' },
   accounts: {
+    sourceLabel: 'Password',
+    sourceHere: 'Set here',
+    sourceDirectory: 'Checked by the directory {name}',
     id: 'Account',
     scope: 'Scope',
     level: 'Level',
@@ -188,6 +191,8 @@ export default {
     conflict: 'This login is already used by another account.',
     weak_password: 'The password needs at least 12 characters.',
     invalid: 'The request was refused. Check the values.',
+    directory: "Your password is managed by your organization's directory: change it there.",
+    unavailable: 'The directory cannot be reached. Try again later.',
     network: 'The server cannot be reached.',
   },
 }

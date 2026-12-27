@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, directory]
   pull_request:
 
 permissions:
@@ -34,6 +34,30 @@ jobs:
       - run: cargo test --workspace
       - name: Differential test against the Lean model
         run: AUTHZ_DIFF_CASES=1000000 cargo test --release -p akwaba-id-authz --test differential
+
+  directory:
+    name: LDAP client against OpenLDAP
+    runs-on: ubuntu-latest
+    services:
+      ldap:
+        image: osixia/openldap:1.5.0
+        env:
+          LDAP_DOMAIN: example.org
+          LDAP_ADMIN_PASSWORD: admin directory pass
+        ports: ["389:389"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Load the test entries
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ldap-utils
+          for i in $(seq 1 30); do
+            ldapsearch -x -H ldap://127.0.0.1 -D cn=admin,dc=example,dc=org -w 'admin directory pass' -b dc=example,dc=org -s base >/dev/null 2>&1 && break
+            sleep 2
+          done
+          ldapadd -x -H ldap://127.0.0.1 -D cn=admin,dc=example,dc=org -w 'admin directory pass' -f crates/server/tests/ldap_fixture.ldif
+      - run: AKWABA_TEST_LDAP_URL=ldap://127.0.0.1:389 cargo test -p akwaba-id-server --test ldap -- --nocapture
 
   dependencies:
     name: Dependency policy
