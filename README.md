@@ -13,7 +13,7 @@ specified and proved in Lean 4, then checked against the running code.
 [![License](https://img.shields.io/badge/license-Apache--2.0-C2512E?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024-1E1A17?style=flat-square&logo=rust)](Cargo.toml)
 [![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](proofs/)
-[![Theorems](https://img.shields.io/badge/theorems-29%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
+[![Theorems](https://img.shields.io/badge/theorems-47%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
 [![Version](https://img.shields.io/badge/version-1.0.1-E0714C?style=flat-square)](CHANGELOG.md)
 [![crates.io](https://img.shields.io/badge/crates.io-akwaba--id--server-1E1A17?style=flat-square&logo=rust)](https://crates.io/crates/akwaba-id-server)
@@ -42,9 +42,9 @@ above the granter's own, a deleted account whose tokens still work. Identity pro
 test these rules; Akwaba ID **proves** them.
 
 - **The rules are theorems.** Who may invite, grant, revoke, delete or sign in is a
-  model written in Lean 4, with 29 theorems: no escalation, confinement of every
+  model written in Lean 4, with 47 theorems: no escalation, confinement of every
   organization, complete deletion and revocation, tokens that carry only what the model
-  grants. No `sorry`, no axiom beyond Lean's standard ones.
+  grants, no account taken over through an external identity. No `sorry`, no axiom beyond Lean's standard ones.
 - **The code is the model.** The Rust authorization crate is a line by line port, compared
   with the compiled Lean model on a million random cases. Every request the server
   accepts goes through it, and the server's state is a journal of the model's steps.
@@ -61,6 +61,7 @@ test these rules; Akwaba ID **proves** them.
 | **Protocols** | OpenID Connect authorization code flow with PKCE `S256`, discovery, JWKS, userinfo, refresh token rotation with reuse detection, revocation (RFC 7009), `iss` in responses (RFC 9207), RFC 9700 hardening |
 | **Passkeys** | WebAuthn sign-in with fingerprint, face or device PIN, user verification required, only public keys stored, counters checked against cloned authenticators, `amr` in ID tokens; added from the console with the current password |
 | **Two-step sign-in** | Authenticator apps (TOTP, RFC 6238) after the password, secrets encrypted under a vault-sealed key, each code once, ten single-use recovery codes, per-account attempt limit, `amr` `otp` and `mfa` |
+| **External providers** | Sign-in through Google, Microsoft Entra ID, GitLab, Okta, Keycloak or any OpenID Connect provider, as a client with PKCE `S256`, `nonce`, `state` bound to the browser and ID tokens checked against the provider's keys (RS256, ES256, EdDSA); an external identity opens only the account that linked it, from the console with its password; the second step still applies |
 | **Consent** | Third-party applications ask the person before their first sign-in, scope by scope; remembered, listed and withdrawn from the console; `prompt=consent`, `consent_required`; `userinfo` releases claims by the token's scopes |
 | **Account recovery** | Address confirmation and password reset by mail (SMTP over TLS), single-use links bound to the address, same answer whether or not an account exists, signed out everywhere after a reset |
 | **Single sign-on** | Browser sessions (`__Host-` cookie, only its SHA-256 stored), `prompt=none` and `prompt=login`, `max_age`, `auth_time` and `sid` in ID tokens, RP-Initiated Logout with confirmation when the request does not prove the session, sessions ended with the account's tokens |
@@ -169,7 +170,7 @@ gh attestation verify oci://ghcr.io/nionsisre/akwaba-id:1.0.1 -R nionsisre/akwab
 ## Architecture
 
 ```
-proofs/            Lean 4 model and its 29 theorems, plus the differential test driver
+proofs/            Lean 4 model and its 47 theorems, plus the differential test driver
 crates/authz       the model in Rust, line by line, compared with Lean on random cases
 crates/oidc-core   authorization codes, PKCE, redirect URI rules
 crates/tokens      signed tokens, keys, client assertions and DPoP proofs
@@ -196,6 +197,8 @@ line change incompatibly only in a new major version. Changes are listed in
   (Basic OP: every module completes, none fails); certification itself is not yet
   requested
 - [x] stable configuration format and administration API
+- [x] sign-in through external OpenID Connect providers, the link proved in the model
+- [ ] LDAP and Active Directory as a password source
 - [ ] review of the eleven translations by native speakers
 - [ ] independent security review
 - [ ] OpenID certification (Basic OP, Config OP)
@@ -206,8 +209,9 @@ line change incompatibly only in a new major version. Changes are listed in
 
 The model covers accounts scoped to the operator or to one organization, account
 levels, application role ranks, invitations, role grants and revocations, enabling
-applications per organization, account deletion, token revocation and sign-in.
-For every role policy:
+applications per organization, account deletion, token revocation, sign-in, and
+external identity providers with the identities linked to accounts. For every role
+policy:
 
 | Theorem | Meaning |
 |---|---|
@@ -219,6 +223,11 @@ For every role policy:
 | `login_registered`, `enable_registered` | Nobody signs in to, and no organization enables, an application that is not registered |
 | `delete_complete`, `revoke_complete` | A deleted account leaves no account, role or token behind |
 | `login_sound`, `claims_sound`, `claims_gated` | A token belongs to the account that signed in and carries only ranks it holds on the requested application, none if the organization has not enabled it |
+| `link_no_takeover`, `unlink_no_takeover` | Only the account itself, or an administrator who manages it, links an external identity to it or unlinks one |
+| `link_fresh`, `links_unique_run` | An external identity already linked is never linked again: in every reachable state, each one names at most one account |
+| `external_login_one_account`, `external_login_sound` | Signing in through an external identity opens exactly the account it is linked to, and the token belongs to that account |
+| `providers_central`, `retire_provider_complete`, `delete_unlinks` | Only operator accounts register or retire external providers; a retired provider or a deleted account leaves no link behind |
+| `confinement_links` | Accounts of one organization never touch the links of accounts outside it, nor the provider registry |
 
 Lean core only (no Mathlib), no `sorry`, no warning; the theorems depend only on
 the standard axioms `propext` and `Quot.sound`. `proofs/Authz/Examples.lean` replays
@@ -296,6 +305,18 @@ issuer identifier alone, as a string, which closes the audience confusion found 
 2025; it lives at most five minutes, names its key or has only one candidate, and its
 `jti` is accepted once. The used `jti` go through the journal, so a replay is refused
 after a restart too. A JWK holding a private key is rejected at startup.
+
+External OpenID Connect providers (`"providers"` in the configuration, see the
+operations guide) make the server a client: the button on the sign-in page sends the
+person to the provider with PKCE `S256`, a `state` and a `nonce`, the verifier in a
+`__Host-` cookie of that browser only; the code comes back to `/upstream/callback`, is
+exchanged at the provider's token endpoint, and the ID token is checked against the
+provider's published keys (issuer, audience, `azp`, expiry, `nonce`; keys fetched again
+when the provider rotates them). The identity then opens an account only if the model's
+`ExternalLogin` allows it: it must have been linked, by the account itself, from the
+console, after its current password and a round trip to the provider. No account is
+created from an external identity, and none is found by its address, the usual way to
+take an account over. An account with an authenticator app is still asked for its code.
 
 Tokens can be bound to a key with DPoP (RFC 9449). A client that sends a `DPoP` proof
 to `/token` receives an access token of type `DPoP` carrying the thumbprint of its key

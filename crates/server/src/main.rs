@@ -91,6 +91,34 @@ struct FileConfig {
     admin: Option<FileAdmin>,
     /// Vault that sealed the signing keys; absent, key files are read as they are.
     vault: Option<FileVault>,
+    /// External OpenID Connect providers, for accounts that link an identity there.
+    #[serde(default)]
+    providers: Vec<FileProvider>,
+}
+
+/// An external OpenID Connect provider. Register this server there as a confidential
+/// client with the redirect address `<issuer>/upstream/callback`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileProvider {
+    /// Short name, lowercase (`google`).
+    name: String,
+    /// Identifier in the authorization model, distinct for each provider.
+    num: u64,
+    /// What the sign-in button names (`Google`).
+    label: String,
+    /// The provider's issuer, exactly as its discovery document gives it.
+    issuer: String,
+    client_id: String,
+    /// File holding the client secret; absent for a public client (PKCE alone).
+    client_secret_file: Option<String>,
+    /// Scopes asked; `openid email` by default.
+    #[serde(default = "d_scope")]
+    scope: String,
+}
+
+fn d_scope() -> String {
+    "openid email".into()
 }
 
 /// Outgoing mail, for password reset and address verification.
@@ -480,6 +508,26 @@ fn load(path: &str) -> Result<(App, String), String> {
         }
         None => None,
     };
+    let mut providers = Vec::new();
+    for p in f.providers {
+        let client_secret = match &p.client_secret_file {
+            Some(sf) => {
+                let s =
+                    Zeroizing::new(std::fs::read_to_string(sf).map_err(|e| format!("{sf}: {e}"))?);
+                Some(Zeroizing::new(s.trim_end_matches(['\r', '\n']).to_owned()))
+            }
+            None => None,
+        };
+        providers.push(server::upstream::Provider {
+            num: p.num,
+            name: p.name,
+            label: p.label,
+            issuer: p.issuer,
+            client_id: p.client_id,
+            client_secret,
+            scope: p.scope,
+        });
+    }
     let cfg = Config {
         issuer: f.issuer,
         admin,
@@ -494,6 +542,9 @@ fn load(path: &str) -> Result<(App, String), String> {
         totp_key,
         metrics_token: f.metrics_token,
         access_log: f.access_log,
+        upstream: (!providers.is_empty())
+            .then(|| std::sync::Arc::new(server::upstream::Http::new()) as _),
+        providers,
     };
     let app = match &f.database {
         Some(db) => App::open(cfg, keys, model, server::system_clock(), db)?,
@@ -585,6 +636,7 @@ async fn run() -> Result<(), String> {
     match args.get(1).map(String::as_str) {
         Some("run") if args.len() == 3 => {
             let (app, bind) = load(&args[2])?;
+            app.warm_providers();
             let listener = tokio::net::TcpListener::bind(&bind)
                 .await
                 .map_err(|e| format!("{bind}: {e}"))?;

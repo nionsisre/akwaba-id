@@ -937,6 +937,192 @@ pub fn verify_client_assertion(
     Ok(a)
 }
 
+/// A signature key of an upstream identity provider, from its JWKS. Its own `kid` is
+/// kept: providers name their keys as they wish, not by thumbprint.
+pub struct UpstreamKey {
+    kid: Option<String>,
+    key: ClientKey,
+}
+
+/// Smallest and largest accepted RSA modulus of an upstream key, in bytes.
+const UPSTREAM_RSA_MIN: usize = 256;
+const UPSTREAM_RSA_MAX: usize = 1024;
+
+impl UpstreamKey {
+    /// An Ed25519, P-256, ML-DSA or RSA (2048 to 8192 bits, for RS256) public key.
+    pub fn from_jwk(jwk: &Value) -> Result<Self, String> {
+        let field = |k: &str| jwk.get(k).and_then(Value::as_str);
+        let kid = field("kid").map(str::to_owned);
+        if field("kty") != Some("RSA") {
+            return Ok(Self {
+                kid,
+                key: ClientKey::from_jwk(jwk)?,
+            });
+        }
+        if jwk.get("d").is_some() {
+            return Err("the JWK holds a private key".into());
+        }
+        if field("use").is_some_and(|u| u != "sig") {
+            return Err("the JWK is not a signature key".into());
+        }
+        if field("alg").is_some_and(|a| a != "RS256") {
+            return Err("only RS256 is accepted for an RSA key".into());
+        }
+        let b64 = |k: &str| -> Result<Vec<u8>, String> {
+            URL_SAFE_NO_PAD
+                .decode(field(k).ok_or(format!("JWK member {k} missing"))?)
+                .map_err(|_| format!("JWK member {k} is not base64url"))
+        };
+        let (n, e) = (b64("n")?, b64("e")?);
+        let n_len = n.len() - n.iter().take_while(|b| **b == 0).count();
+        if !(UPSTREAM_RSA_MIN..=UPSTREAM_RSA_MAX).contains(&n_len) {
+            return Err("RSA key of unaccepted size".into());
+        }
+        if e.is_empty() || e.len() > 8 || e.iter().all(|b| *b == 0) {
+            return Err("invalid RSA exponent".into());
+        }
+        let (n, e) = (URL_SAFE_NO_PAD.encode(n), URL_SAFE_NO_PAD.encode(e));
+        Ok(Self {
+            kid,
+            key: ClientKey {
+                alg: Alg::RS256,
+                kid: rsa_thumbprint(&n, &e),
+                public: Public::Rsa { n, e },
+            },
+        })
+    }
+
+    pub fn kid(&self) -> Option<&str> {
+        self.kid.as_deref()
+    }
+}
+
+/// The keys of a JWKS document (`{"keys": [...]}`) this server can verify with; the
+/// others (encryption keys, unsupported algorithms) are skipped.
+pub fn upstream_keys(jwks: &Value) -> Vec<UpstreamKey> {
+    jwks.get("keys")
+        .and_then(Value::as_array)
+        .map(|ks| {
+            ks.iter()
+                .filter_map(|k| UpstreamKey::from_jwk(k).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Tolerated clock difference with an upstream provider.
+pub const UPSTREAM_SKEW: u64 = 60;
+/// Oldest accepted `iat` of an upstream ID token: it was issued for this sign-in.
+pub const UPSTREAM_MAX_AGE: u64 = 600;
+
+/// The account of a person at an upstream provider, from a verified ID token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamIdentity {
+    pub sub: String,
+    /// The address, only if the provider says it verified it; for display.
+    pub email: Option<String>,
+}
+
+/// Why an upstream ID token was refused: no key of the JWKS matches its header (the
+/// caller may fetch the JWKS again, the provider having rotated), or anything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpstreamError {
+    UnknownKey,
+    Invalid(String),
+}
+
+/// Verify an ID token of the upstream provider `issuer`, for this server registered there
+/// as `client_id`, at time `now` (OpenID Connect Core 3.1.3.7): signature by one of
+/// `keys` (chosen by `kid`, or the only key of the header's algorithm), algorithm pinned
+/// to that key, `iss` = `issuer`, `client_id` among `aud` and equal to `azp` when present
+/// (required with several audiences), unexpired, issued recently, `nonce` = `nonce`,
+/// and a `sub` of at most 255 characters.
+pub fn verify_upstream_id_token(
+    jwt: &str,
+    keys: &[UpstreamKey],
+    issuer: &str,
+    client_id: &str,
+    nonce: &str,
+    now: u64,
+) -> Result<UpstreamIdentity, UpstreamError> {
+    use UpstreamError::{Invalid, UnknownKey};
+    let bad = |m: &str| Invalid(m.to_owned());
+    let header = header_of(jwt).map_err(Invalid)?;
+    let text = |k: &str| header.get(k).and_then(Value::as_str);
+    if text("typ").is_some_and(|t| !t.eq_ignore_ascii_case("JWT")) {
+        return Err(bad("unexpected token type"));
+    }
+    let alg = text("alg")
+        .and_then(Alg::parse)
+        .ok_or_else(|| bad("unsupported algorithm"))?;
+    let key = match text("kid") {
+        Some(kid) => keys.iter().find(|k| k.kid.as_deref() == Some(kid)),
+        None => {
+            let mut same = keys.iter().filter(|k| k.key.alg == alg);
+            match (same.next(), same.next()) {
+                (Some(k), None) => Some(k),
+                _ => None,
+            }
+        }
+    }
+    .ok_or(UnknownKey)?;
+    if alg != key.key.alg {
+        return Err(bad("unexpected algorithm"));
+    }
+    let mut v = Validation::new(key.key.alg.jwt());
+    v.set_issuer(&[issuer]);
+    v.set_audience(&[client_id]);
+    v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    v.validate_exp = false; // checked below against `now`
+    v.validate_nbf = false;
+    let (c, _) = key.key.decode::<Value>(jwt, &v).map_err(Invalid)?;
+    // Checked here for every algorithm (`jsonwebtoken` does not see ML-DSA tokens).
+    let s = |k: &str| c.get(k).and_then(Value::as_str);
+    let n = |k: &str| c.get(k).and_then(Value::as_u64);
+    if s("iss") != Some(issuer) {
+        return Err(bad("token of another issuer"));
+    }
+    let aud: Vec<&str> = match c.get("aud") {
+        Some(Value::String(a)) => vec![a.as_str()],
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+        _ => vec![],
+    };
+    if !aud.contains(&client_id) {
+        return Err(bad("token for another client"));
+    }
+    match s("azp") {
+        Some(azp) if azp != client_id => return Err(bad("token authorized for another client")),
+        None if aud.len() > 1 => return Err(bad("several audiences without azp")),
+        _ => {}
+    }
+    let exp = n("exp").ok_or_else(|| bad("no exp"))?;
+    if exp + UPSTREAM_SKEW <= now {
+        return Err(bad("expired token"));
+    }
+    let iat = n("iat").ok_or_else(|| bad("no iat"))?;
+    if iat > now + UPSTREAM_SKEW || iat + UPSTREAM_MAX_AGE < now {
+        return Err(bad("token not issued for this sign-in"));
+    }
+    if n("nbf").is_some_and(|t| t > now + UPSTREAM_SKEW) {
+        return Err(bad("token not yet valid"));
+    }
+    if s("nonce") != Some(nonce) {
+        return Err(bad("nonce mismatch"));
+    }
+    let sub = s("sub").filter(|x| !x.is_empty() && x.len() <= 255);
+    let sub = sub.ok_or_else(|| bad("no usable sub"))?.to_owned();
+    let verified = match c.get("email_verified") {
+        Some(Value::Bool(b)) => *b,
+        // Some providers send it as a string.
+        Some(Value::String(x)) => x == "true",
+        _ => false,
+    };
+    let email = s("email")
+        .filter(|e| verified && e.len() <= 254)
+        .map(str::to_owned);
+    Ok(UpstreamIdentity { sub, email })
+}
+
 /// How long after its `iat` a DPoP proof is accepted; its `jti` is remembered as long.
 pub const DPOP_WINDOW: u64 = 60;
 
@@ -1836,5 +2022,110 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    /// An ID token of an upstream provider, verified from its published JWKS alone.
+    #[test]
+    fn upstream_id_tokens() {
+        const UP: &str = "https://upstream.example";
+        let rsa = SignKey::from_rsa_pkcs8(&rsa_pkcs8().unwrap()).unwrap();
+        let mut ks = KeySet::new(SignKey::generate(Alg::ES256).unwrap());
+        ks.add_id_token_key(rsa).unwrap();
+        // Providers name keys as they wish: the JWKS's own kid is what tokens carry.
+        let keys = upstream_keys(&ks.jwks());
+        assert_eq!(keys.len(), 2);
+        let t = now();
+        let base = json!({"iss": UP, "sub": "248289761001", "aud": "akwaba", "exp": t + 300,
+            "iat": t, "nonce": "n-0S6", "email": "jane@example.com", "email_verified": true});
+        let sign = |c: &Value, alg| ks.sign_with(alg, c).unwrap();
+        let check = |tok: &str| verify_upstream_id_token(tok, &keys, UP, "akwaba", "n-0S6", t);
+        for alg in [Alg::RS256, Alg::ES256] {
+            assert_eq!(
+                check(&sign(&base, alg)),
+                Ok(UpstreamIdentity {
+                    sub: "248289761001".into(),
+                    email: Some("jane@example.com".into())
+                })
+            );
+        }
+        let with = |k: &str, v: Value| {
+            let mut c = base.clone();
+            c[k] = v;
+            sign(&c, Alg::RS256)
+        };
+        // An address the provider did not verify is not kept.
+        assert_eq!(
+            check(&with("email_verified", json!(false))).unwrap().email,
+            None
+        );
+        assert_eq!(
+            check(&with("email_verified", json!("true")))
+                .unwrap()
+                .email
+                .as_deref(),
+            Some("jane@example.com")
+        );
+        assert!(check(&with("aud", json!(["akwaba", "other"]))).is_err());
+        let mut c = base.clone();
+        c["aud"] = json!(["akwaba", "other"]);
+        c["azp"] = json!("akwaba");
+        assert!(check(&sign(&c, Alg::RS256)).is_ok());
+        for (k, v) in [
+            ("nonce", json!("other")),
+            ("aud", json!("other")),
+            ("azp", json!("other")),
+            ("iss", json!("https://evil.example")),
+            ("exp", json!(t - 120)),
+            ("iat", json!(t - 3600)),
+            ("iat", json!(t + 3600)),
+            ("nbf", json!(t + 3600)),
+            ("sub", json!("")),
+            ("sub", json!("x".repeat(256))),
+        ] {
+            assert!(
+                matches!(check(&with(k, v.clone())), Err(UpstreamError::Invalid(_))),
+                "{k} {v}"
+            );
+        }
+        let mut c = base.clone();
+        c.as_object_mut().unwrap().remove("nonce");
+        assert!(check(&sign(&c, Alg::RS256)).is_err());
+        // A key the JWKS does not hold (rotated): the caller may fetch the JWKS again.
+        let other = KeySet::new(SignKey::generate(Alg::ES256).unwrap());
+        assert_eq!(
+            check(&other.sign(&base).unwrap()),
+            Err(UpstreamError::UnknownKey)
+        );
+        // The algorithm is the key's: an RS256 key named by an ES256 header fails.
+        let tok = sign(&base, Alg::RS256);
+        let mut parts: Vec<String> = tok.split('.').map(str::to_owned).collect();
+        let mut h = header_of(&tok).unwrap();
+        h["alg"] = json!("ES256");
+        parts[0] = URL_SAFE_NO_PAD.encode(h.to_string());
+        assert!(matches!(
+            check(&parts.join(".")),
+            Err(UpstreamError::Invalid(_))
+        ));
+        // Private, undersized and non-signature keys are refused.
+        let jwk = ks.jwks()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["kty"] == "RSA")
+            .unwrap()
+            .clone();
+        let mut bad = jwk.clone();
+        bad["d"] = json!("AQAB");
+        assert!(UpstreamKey::from_jwk(&bad).is_err());
+        let mut bad = jwk.clone();
+        bad["use"] = json!("enc");
+        assert!(UpstreamKey::from_jwk(&bad).is_err());
+        let mut bad = jwk.clone();
+        bad["n"] = json!(URL_SAFE_NO_PAD.encode([0xC5u8; 128]));
+        assert!(UpstreamKey::from_jwk(&bad).is_err());
+        assert_eq!(
+            UpstreamKey::from_jwk(&jwk).unwrap().kid(),
+            jwk["kid"].as_str()
+        );
     }
 }

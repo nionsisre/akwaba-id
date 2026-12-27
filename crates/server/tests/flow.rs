@@ -194,6 +194,8 @@ fn config() -> Config {
         session_ttl: 28800,
         trusted_proxies: vec![],
         access_log: false,
+        providers: vec![],
+        upstream: None,
         outbox: None,
         totp_key: None,
         metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),
@@ -3610,5 +3612,430 @@ async fn an_administrator_resets_lost_factors() {
         r.status,
         StatusCode::FORBIDDEN,
         "carol cannot act on the operator"
+    );
+}
+
+// ---------------------------------------------------------------- external providers
+
+const UP: &str = "https://upstream.example";
+
+/// A fake external provider: its discovery document, keys and token endpoint, answered
+/// without a network. The test plays the browser at its authorization endpoint.
+struct FakeUp {
+    keys: std::sync::Mutex<KeySet>,
+    /// Codes issued: (nonce, PKCE challenge, sub).
+    codes: std::sync::Mutex<HashMap<String, (String, String, String)>>,
+    calls: std::sync::Mutex<Vec<String>>,
+    clock: Arc<AtomicU64>,
+    /// Sign ID tokens with another nonce than the one asked.
+    wrong_nonce: std::sync::atomic::AtomicBool,
+}
+
+impl server::upstream::Upstream for FakeUp {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        self.calls.lock().unwrap().push(url.to_owned());
+        if url == format!("{UP}/.well-known/openid-configuration") {
+            Ok(serde_json::json!({
+                "issuer": UP,
+                "authorization_endpoint": format!("{UP}/auth"),
+                "token_endpoint": format!("{UP}/token"),
+                "jwks_uri": format!("{UP}/jwks"),
+            }))
+        } else if url == format!("{UP}/jwks") {
+            Ok(self.keys.lock().unwrap().jwks())
+        } else {
+            Err("not found".into())
+        }
+    }
+
+    fn post_form(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+        basic: Option<(&str, &str)>,
+    ) -> Result<Value, String> {
+        assert_eq!(url, format!("{UP}/token"));
+        assert_eq!(
+            basic,
+            Some(("akwaba", "up%2Bsecret")),
+            "form-encoded secret"
+        );
+        let f: HashMap<&str, &str> = form.iter().copied().collect();
+        assert_eq!(f["grant_type"], "authorization_code");
+        assert_eq!(f["redirect_uri"], format!("{ISS}/upstream/callback"));
+        let (nonce, challenge, sub) = self
+            .codes
+            .lock()
+            .unwrap()
+            .remove(f["code"])
+            .ok_or("invalid_grant")?;
+        if server::upstream::challenge(f["code_verifier"]) != challenge {
+            return Err("invalid_grant".into());
+        }
+        let now = self.clock.load(Ordering::SeqCst);
+        let nonce = if self.wrong_nonce.load(Ordering::SeqCst) {
+            "another".into()
+        } else {
+            nonce
+        };
+        let id = self
+            .keys
+            .lock()
+            .unwrap()
+            .sign_with(
+                tokens::Alg::RS256,
+                &serde_json::json!({"iss": UP, "sub": sub, "aud": "akwaba", "exp": now + 300,
+                    "iat": now, "nonce": nonce, "email": format!("{sub}@upstream.example"),
+                    "email_verified": true}),
+            )
+            .unwrap();
+        Ok(serde_json::json!({"id_token": id, "access_token": "opaque", "token_type": "Bearer"}))
+    }
+}
+
+fn fake_keys() -> KeySet {
+    let mut k = KeySet::new(SignKey::generate(tokens::Alg::ES256).unwrap());
+    k.add_id_token_key(SignKey::from_rsa_pkcs8(&RSA_DER).unwrap())
+        .unwrap();
+    k
+}
+
+fn open_social(db: &str, clock: Arc<AtomicU64>, mail: Arc<Mailbox>, up: Arc<FakeUp>) -> App {
+    App::open(
+        Config {
+            outbox: Some(mail),
+            totp_key: Some(Arc::new(server::totp::SecretKey::new(&[9u8; 32]).unwrap())),
+            providers: vec![server::upstream::Provider {
+                num: 50,
+                name: "upstream".into(),
+                label: "Upstream".into(),
+                issuer: UP.into(),
+                client_id: "akwaba".into(),
+                client_secret: Some(zeroize::Zeroizing::new("up+secret".into())),
+                scope: "openid email".into(),
+            }],
+            upstream: Some(up),
+            ..config()
+        },
+        server_keys(),
+        model(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        db,
+    )
+    .unwrap()
+}
+
+fn setup_social() -> (T, Arc<FakeUp>) {
+    let mut t = setup();
+    let up = Arc::new(FakeUp {
+        keys: std::sync::Mutex::new(fake_keys()),
+        codes: Default::default(),
+        calls: Default::default(),
+        clock: t.clock.clone(),
+        wrong_nonce: Default::default(),
+    });
+    t.app = open_social(&t.db, t.clock.clone(), t.mail.clone(), up.clone());
+    t.router = server::router(t.app.clone());
+    (t, up)
+}
+
+/// The flow cookie the server set.
+fn upstream_cookie(r: &Resp) -> String {
+    r.headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with("__Host-akwaba-upstream="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// The person at the provider, as `sub`, allows the request the server sent it to:
+/// the provider's answer, as the address the browser comes back to.
+fn at_provider(up: &FakeUp, location: &str, sub: &str) -> String {
+    assert!(location.starts_with(&format!("{UP}/auth?")), "{location}");
+    let q = query(location);
+    assert_eq!(q["client_id"], "akwaba");
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert_eq!(q["redirect_uri"], format!("{ISS}/upstream/callback"));
+    assert_eq!(q["scope"], "openid email");
+    let mut codes = up.codes.lock().unwrap();
+    let code = format!("up-code-{}", codes.len() + 1);
+    codes.insert(
+        code.clone(),
+        (q["nonce"].clone(), q["code_challenge"].clone(), sub.into()),
+    );
+    format!("/upstream/callback?code={code}&state={}", q["state"])
+}
+
+async fn get_cookie(t: &T, uri: &str, cookie: &str) -> Resp {
+    let b = Request::get(uri).header(header::COOKIE, cookie);
+    send(t, b.body(Body::empty()).unwrap()).await
+}
+
+/// Click the provider's button on a new sign-in page: the server's redirect.
+async fn external_button(t: &T) -> (String, Resp) {
+    let page = get(t, &authorize_uri("web", &[])).await;
+    assert!(
+        page.body
+            .contains("value=\"upstream\">Sign in with Upstream</button>")
+    );
+    let id = request_id(&page.body);
+    let r = post(
+        t,
+        "/authorize",
+        &[("request", &id), ("provider", "upstream")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    (id, r)
+}
+
+/// Sign in through the provider as `sub`: the server's answer at the callback.
+async fn external_sign_in(t: &T, up: &FakeUp, sub: &str) -> Resp {
+    let (_, r) = external_button(t).await;
+    let back = at_provider(up, &r.location().unwrap(), sub);
+    get_cookie(t, &back, &upstream_cookie(&r)).await
+}
+
+/// Link `sub` at the provider to the account of `token`, through the console's flow.
+async fn link(t: &T, up: &FakeUp, token: &str, sub: &str) -> String {
+    let r = admin_json(
+        t,
+        "/account/links/options",
+        token,
+        r#"{"provider":"upstream","current_password":"correct horse","return_to":"https://app.example/account"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let url = r.json()["url"].as_str().unwrap().to_owned();
+    let path = url.strip_prefix(ISS).unwrap().to_owned();
+    let r = get(t, &path).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    // The ticket is used once.
+    assert_eq!(get(t, &path).await.status, StatusCode::BAD_REQUEST);
+    let back = at_provider(up, &r.location().unwrap(), sub);
+    let r = get_cookie(t, &back, &upstream_cookie(&r)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let loc = r.location().unwrap();
+    assert!(
+        loc.starts_with("https://app.example/account?linked="),
+        "{loc}"
+    );
+    query(&loc)["linked"].clone()
+}
+
+#[tokio::test]
+async fn an_external_identity_signs_in_only_to_the_account_that_linked_it() {
+    let (t, up) = setup_social();
+    // The provider is registered in the model from the configuration.
+    assert_eq!(t.app.model().providers, vec![50]);
+    // Not linked: the provider's word alone opens nothing.
+    let page = get(&t, &authorize_uri("web", &[])).await;
+    let csp = page.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(
+        csp.contains("form-action 'self' https://app.example https://upstream.example;"),
+        "{csp}"
+    );
+    let r = external_sign_in(&t, &up, "ext-alice").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    assert!(
+        r.body
+            .contains("This Upstream account is not linked to an account here.")
+    );
+    assert!(
+        r.headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+
+    // Linking asks for the current password; a wrong one burns the token.
+    let tok = access_for(&t, "console", "alice").await;
+    let r = admin_json(
+        &t,
+        "/account/links/options",
+        &tok,
+        r#"{"provider":"upstream","current_password":"wrong","return_to":"https://app.example/account"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        bearer_get(&t, "/account/links", &tok).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let tok = access_for(&t, "console", "alice").await;
+    // Back only to the application's own origin.
+    let r = admin_json(
+        &t,
+        "/account/links/options",
+        &tok,
+        r#"{"provider":"upstream","current_password":"correct horse","return_to":"https://evil.example/"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(link(&t, &up, &tok, "ext-alice").await, "ok");
+    let l = bearer_get(&t, "/account/links", &tok).await.json();
+    assert_eq!(l["links"].as_array().unwrap().len(), 1);
+    assert_eq!(l["links"][0]["label"], "Upstream");
+    assert_eq!(l["links"][0]["email"], "ext-alice@upstream.example");
+    assert_eq!(l["providers"][0]["provider"], "upstream");
+    let subject = l["links"][0]["subject"].as_u64().unwrap();
+    assert_eq!(
+        t.app.model().links,
+        vec![authz::Link {
+            provider: 50,
+            subject,
+            user: 4
+        }]
+    );
+
+    // Now the external identity signs in to that account, and that account only.
+    let r = external_sign_in(&t, &up, "ext-alice").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let q = query(&r.location().unwrap());
+    let tokens = exchange(&t, &q["code"]).await.json();
+    let id: IdClaims = t
+        .verify_keys
+        .verify(tokens["id_token"].as_str().unwrap(), ISS, "web")
+        .unwrap();
+    assert_eq!(id.sub, "4");
+
+    // Carol cannot take it over: an identity is linked once.
+    let carol = access_for(&t, "console", "carol").await;
+    assert_eq!(link(&t, &up, &carol, "ext-alice").await, "taken");
+    assert_eq!(t.app.model().links.len(), 1);
+
+    // Unlinked, it opens nothing again, and what was kept of it is erased.
+    let del = Request::delete(format!("/account/links/{subject}"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    let r = send(&t, del.body(Body::empty()).unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(t.app.model().links.is_empty());
+    assert!(!db_text(&t).contains("ext-alice"));
+    let r = external_sign_in(&t, &up, "ext-alice").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_flow_is_bound_to_its_browser_and_used_once() {
+    let (t, up) = setup_social();
+    let tok = access_for(&t, "console", "alice").await;
+    assert_eq!(link(&t, &up, &tok, "ext-alice").await, "ok");
+    let (_, r) = external_button(&t).await;
+    let cookie = upstream_cookie(&r);
+    let back = at_provider(&up, &r.location().unwrap(), "ext-alice");
+    // Another browser (no cookie, or the cookie of another flow) cannot finish it.
+    assert_eq!(get(&t, &back).await.status, StatusCode::BAD_REQUEST);
+    let (_, other) = external_button(&t).await;
+    // The first try spent the flow: even the right browser cannot finish it now.
+    assert_eq!(
+        get_cookie(&t, &back, &cookie).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let back = at_provider(&up, &other.location().unwrap(), "ext-alice");
+    assert_eq!(
+        get_cookie(&t, &back, &cookie).await.status,
+        StatusCode::BAD_REQUEST,
+        "a cookie of another flow"
+    );
+    // Declined at the provider: back to the sign-in page.
+    let (_, r) = external_button(&t).await;
+    let state = query(&r.location().unwrap())["state"].clone();
+    let r = get_cookie(
+        &t,
+        &format!("/upstream/callback?error=access_denied&state={state}"),
+        &upstream_cookie(&r),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.body.contains("Signing in with Upstream did not succeed."));
+    // An ID token answering another request (wrong nonce) is refused.
+    up.wrong_nonce.store(true, Ordering::SeqCst);
+    let r = external_sign_in(&t, &up, "ext-alice").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    up.wrong_nonce.store(false, Ordering::SeqCst);
+    // Expired flows are refused.
+    let (_, r) = external_button(&t).await;
+    let back = at_provider(&up, &r.location().unwrap(), "ext-alice");
+    t.clock
+        .fetch_add(server::UPSTREAM_TTL + 1, Ordering::SeqCst);
+    assert_eq!(
+        get_cookie(&t, &back, &upstream_cookie(&r)).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn provider_keys_rotate_and_the_second_factor_still_applies() {
+    let (t, up) = setup_social();
+    let tok = access_for(&t, "console", "alice").await;
+    assert_eq!(link(&t, &up, &tok, "ext-alice").await, "ok");
+    // The provider rotates its keys: the server fetches them again on the unknown kid.
+    let mut k = KeySet::new(SignKey::generate(tokens::Alg::ES256).unwrap());
+    k.add_id_token_key(SignKey::from_rsa_pkcs8(&tokens::rsa_pkcs8().unwrap()).unwrap())
+        .unwrap();
+    *up.keys.lock().unwrap() = k;
+    let r = external_sign_in(&t, &up, "ext-alice").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let jwks = up
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|u| u.ends_with("/jwks"))
+        .count();
+    assert_eq!(jwks, 2, "fetched again after the rotation");
+
+    // With an authenticator app, the provider is the first step only.
+    let st = admin_json(
+        &t,
+        "/account/totp/options",
+        &tok,
+        r#"{"current_password":"correct horse"}"#,
+    )
+    .await
+    .json();
+    let secret = unbase32(st["secret"].as_str().unwrap());
+    let r = admin_json(
+        &t,
+        "/account/totp",
+        &tok,
+        &format!(r#"{{"code":"{}"}}"#, otp_at(&secret, &t)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    t.clock.fetch_add(server::totp::STEP, Ordering::SeqCst);
+    let (id, r) = external_button(&t).await;
+    let back = at_provider(&up, &r.location().unwrap(), "ext-alice");
+    let r = get_cookie(&t, &back, &upstream_cookie(&r)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("authenticator app"));
+    let r = post(
+        &t,
+        "/authorize",
+        &[("request", &id), ("otp", &otp_at(&secret, &t))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let q = query(&r.location().unwrap());
+    let tokens = exchange(&t, &q["code"]).await.json();
+    let id: IdClaims = t
+        .verify_keys
+        .verify(tokens["id_token"].as_str().unwrap(), ISS, "web")
+        .unwrap();
+    assert_eq!(id.sub, "4");
+    assert_eq!(
+        id.amr,
+        vec!["otp".to_owned(), "mfa".to_owned()],
+        "no password"
     );
 }

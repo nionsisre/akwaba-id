@@ -31,6 +31,7 @@ pub mod mail;
 pub mod store;
 pub mod totp;
 mod ui;
+pub mod upstream;
 pub mod vault;
 
 use argon2::Argon2;
@@ -47,8 +48,8 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use i18n::{Lang, Msg};
 use journal::{
-    AppRec, Challenge, CodeMeta, Cred, Event, Issued, MailToken, Mem, Pending, Purpose, Refresh,
-    Session,
+    AppRec, Challenge, CodeMeta, Cred, Event, Issued, LinkTicket, MailToken, Mem, Pending, Purpose,
+    Refresh, Session, SubjectInfo, UpstreamPending, UpstreamPurpose,
 };
 use oidc_core::RedeemError;
 use serde_json::{Value, json};
@@ -126,6 +127,11 @@ pub struct Config {
     pub totp_key: Option<std::sync::Arc<totp::SecretKey>>,
     /// Administration API; `None` leaves `/admin` unrouted.
     pub admin: Option<AdminConfig>,
+    /// External OpenID Connect providers, offered on the sign-in page to the accounts that
+    /// linked an identity there.
+    pub providers: Vec<upstream::Provider>,
+    /// How the server calls them (`upstream::Http`); needed when `providers` is not empty.
+    pub upstream: Option<Arc<dyn upstream::Upstream>>,
 }
 
 /// The administration API accepts access tokens issued to one registered client, the
@@ -191,6 +197,7 @@ struct Shared {
     dummy_hash: String,
     limits: limits::Limits,
     counters: Counters,
+    upstream_meta: upstream::Cache,
     inner: Mutex<Inner>,
 }
 
@@ -330,6 +337,40 @@ impl App {
         store: Option<Store>,
     ) -> Result<Self, String> {
         let dummy_hash = hash_password("not a password")?;
+        let mut mem = mem;
+        let mut store = store;
+        if !cfg.providers.is_empty() && cfg.upstream.is_none() {
+            return Err("external providers need an upstream client".into());
+        }
+        for (i, p) in cfg.providers.iter().enumerate() {
+            if !upstream::name_acceptable(&p.name) {
+                return Err(format!("provider name {:?} is not acceptable", p.name));
+            }
+            if cfg.providers[..i]
+                .iter()
+                .any(|q| q.name == p.name || q.num == p.num)
+            {
+                return Err(format!("provider {} is configured twice", p.name));
+            }
+            if !p.scope.split(' ').any(|s| s == "openid") {
+                return Err(format!("provider {}: the scope lacks openid", p.name));
+            }
+        }
+        // Providers of the configuration not yet in the model are registered at each
+        // start (the configuration is the operator's own setup, like `Seed`).
+        let new: Vec<u64> = cfg
+            .providers
+            .iter()
+            .map(|p| p.num)
+            .filter(|n| !mem.model.providers.contains(n))
+            .collect();
+        if !new.is_empty() {
+            let ev = Event::ProvidersConfigured(new);
+            if let Some(s) = store.as_mut() {
+                s.append(std::slice::from_ref(&ev))?;
+            }
+            journal::apply(&mut mem, &ev);
+        }
         Ok(App(Arc::new(Shared {
             cfg,
             keys,
@@ -337,6 +378,7 @@ impl App {
             dummy_hash,
             limits: limits::Limits::default(),
             counters: Counters::default(),
+            upstream_meta: upstream::Cache::default(),
             inner: Mutex::new(Inner { mem, store }),
         })))
     }
@@ -709,6 +751,14 @@ pub fn router(app: App) -> Router {
             get(totp_state).post(totp_confirm).delete(totp_remove),
         )
         .route("/account/totp/options", axum::routing::post(totp_options))
+        .route("/account/links", get(links_list))
+        .route("/account/links/options", axum::routing::post(link_options))
+        .route(
+            "/account/links/{subject}",
+            axum::routing::delete(link_remove),
+        )
+        .route("/upstream/link", get(upstream_link))
+        .route("/upstream/callback", get(upstream_callback))
         .route("/reset", get(reset_get).post(reset_post))
         .route("/reset/new", get(reset_new_get).post(reset_new_post))
         .route("/verify-email", get(verify_get).post(verify_post))
@@ -1061,15 +1111,34 @@ fn login_form(
         .map(|((rp_id, _), ch)| (ch.to_owned(), rp_id));
     let pk = pk.as_ref().map(|(c, r)| (c.as_str(), r.as_str()));
     let reset = app.0.cfg.outbox.is_some();
-    let r = Html(ui::login(lang, request, &pend.client_id, failed, pk, reset)).into_response();
-    with_form_csp(r, "script-src 'self'; ", &pend.redirect_uri)
+    let providers = offered_providers(app);
+    let r = Html(ui::login(
+        lang,
+        request,
+        &pend.client_id,
+        failed,
+        pk,
+        reset,
+        &providers,
+    ))
+    .into_response();
+    let targets = provider_form_targets(app);
+    let mut target = form_target(&pend.redirect_uri);
+    if !targets.is_empty() {
+        target = format!("{target} {targets}");
+    }
+    with_form_csp_targets(r, "script-src 'self'; ", &target)
 }
 
 /// The page's own policy: its forms post to this server only, and the answer may then
 /// redirect to the application's registered address (browsers apply `form-action` to
 /// the redirect after a form too).
-fn with_form_csp(mut r: Response, script: &str, redirect_uri: &str) -> Response {
-    let target = form_target(redirect_uri);
+fn with_form_csp(r: Response, script: &str, redirect_uri: &str) -> Response {
+    with_form_csp_targets(r, script, &form_target(redirect_uri))
+}
+
+/// `with_form_csp` with the `form-action` sources given (space separated).
+fn with_form_csp_targets(mut r: Response, script: &str, target: &str) -> Response {
     let csp = format!(
         "default-src 'none'; {script}style-src 'unsafe-inline'; img-src 'self'; \
          form-action 'self' {target}; frame-ancestors 'none'; base-uri 'none'"
@@ -1258,6 +1327,7 @@ fn authorization_request(app: &App, headers: &HeaderMap, p: HashMap<String, Stri
         force_consent: prompt.contains(&"consent"),
         consent_sid: None,
         second_factor_for: None,
+        first_factor_external: false,
     };
     // Single sign-on: a live session of an account the model still holds, recent
     // enough for `max_age`, signs in without the form unless `prompt=login`.
@@ -1333,6 +1403,19 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
     if p.contains_key("credential") {
         return passkey_sign_in(&app, &headers, lang, req, &key, &pend, &p, now);
     }
+    if let Some(name) = p.get("provider") {
+        if p.len() > 3 {
+            return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        }
+        let Some(prov) = provider_named(&app, name) else {
+            return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        };
+        let purpose = UpstreamPurpose::SignIn {
+            request_key: key,
+            lang: lang.code().to_owned(),
+        };
+        return upstream_start(&app, prov, purpose, req, lang).await;
+    }
     let (Some(login), Some(pw)) = (p.get("login"), p.get("password")) else {
         // The language switch: the same form again, in the chosen language; nothing else changes.
         if p.contains_key("lang") && !p.contains_key("login") && !p.contains_key("password") {
@@ -1378,6 +1461,7 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         tx.apply(Event::PendingSecondFactor {
             key: key.clone(),
             user_id: u.id,
+            external: false,
         });
         return tx.finish(Html(ui::second_factor(lang, req, false)).into_response());
     }
@@ -1482,6 +1566,11 @@ fn second_factor(
         return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
     };
     let mut amr = None;
+    // After an external provider, the password was not the first factor.
+    let first: Vec<String> = match tx.mem().pending.get(key) {
+        Some(p) if p.first_factor_external => vec![],
+        _ => vec!["pwd".into()],
+    };
     if app.0.limits.login_wait(&limit, now) == 0 {
         let secret = URL_SAFE_NO_PAD
             .decode(&t.sealed)
@@ -1489,7 +1578,7 @@ fn second_factor(
             .and_then(|s| k.open(uid, &s));
         if let Some(step) = secret.and_then(|s| totp::check(&s, code, now, Some(t.last_step))) {
             tx.apply(Event::TotpUsed { user_id: uid, step });
-            amr = Some(vec!["pwd".into(), "otp".into(), "mfa".into()]);
+            amr = Some([&first[..], &["otp".into(), "mfa".into()]].concat());
         } else {
             let d = recovery_digest(code);
             if code.len() >= 10 && t.recovery.contains(&d) {
@@ -1497,7 +1586,7 @@ fn second_factor(
                     user_id: uid,
                     digest: d,
                 });
-                amr = Some(vec!["pwd".into(), "mfa".into()]);
+                amr = Some([&first[..], &["mfa".into()]].concat());
             }
         }
     }
@@ -2789,7 +2878,10 @@ async fn admin_action(
     }
     tx.apply(Event::Model { actor, act });
     let ok = Json(json!({ "applied": true })).into_response();
-    if matches!(act, Action::DeleteUser { .. }) {
+    if matches!(
+        act,
+        Action::DeleteUser { .. } | Action::UnlinkIdentity { .. }
+    ) {
         tx.finish_erasing(ok)
     } else {
         tx.finish(ok)
@@ -3515,6 +3607,619 @@ async fn passkey_remove(
     }
     tx.apply(Event::PasskeyDrop { id });
     tx.finish(Json(json!({ "applied": true })).into_response())
+}
+
+// ---------------------------------------------------------------- external providers
+
+/// Lifetime of a sign-in or linking at an external provider.
+pub const UPSTREAM_TTL: u64 = 600;
+/// Lifetime of a ticket that starts a linking.
+pub const LINK_TICKET_TTL: u64 = 120;
+
+/// Holds the PKCE verifier and, for a sign-in, the sign-in request, in the browser that
+/// started: whoever finishes at the provider must be that browser.
+const UPSTREAM_COOKIE: &str = "__Host-akwaba-upstream";
+
+/// A provider of the configuration that the model registers, by short name or number.
+fn provider_by(app: &App, f: impl Fn(&upstream::Provider) -> bool) -> Option<upstream::Provider> {
+    let p = app.0.cfg.providers.iter().find(|p| f(p))?;
+    app.lock()
+        .mem
+        .model
+        .providers
+        .contains(&p.num)
+        .then(|| p.clone())
+}
+
+fn provider_named(app: &App, name: &str) -> Option<upstream::Provider> {
+    provider_by(app, |p| p.name == name)
+}
+
+fn provider_num(app: &App, num: u64) -> Option<upstream::Provider> {
+    provider_by(app, |p| p.num == num)
+}
+
+/// Where providers send the person back.
+fn upstream_redirect_uri(app: &App) -> String {
+    format!("{}/upstream/callback", app.issuer())
+}
+
+/// The providers offered on the sign-in page: `(short name, label)`.
+fn offered_providers(app: &App) -> Vec<(String, String)> {
+    let g = app.lock();
+    app.0
+        .cfg
+        .providers
+        .iter()
+        .filter(|p| g.mem.model.providers.contains(&p.num))
+        .map(|p| (p.name.clone(), p.label.clone()))
+        .collect()
+}
+
+/// Origins the sign-in page's form may lead to through a provider button (browsers apply
+/// `form-action` to the redirect after a form): each provider's issuer and, once known,
+/// its authorization endpoint.
+fn provider_form_targets(app: &App) -> String {
+    let mut v: Vec<String> = Vec::new();
+    for p in &app.0.cfg.providers {
+        v.push(form_target(&p.issuer));
+        if let Some(e) = app.0.upstream_meta.authorization_endpoint(p.num) {
+            v.push(form_target(&e));
+        }
+    }
+    v.retain(|t| !t.is_empty() && !t.contains(['\'', ';', ' ', '"', ',']));
+    v.sort();
+    v.dedup();
+    v.join(" ")
+}
+
+impl App {
+    /// Fetch every provider's discovery document and keys now, in the background, so
+    /// that the first sign-in page already allows its authorization endpoint.
+    pub fn warm_providers(&self) {
+        let Some(up) = self.0.cfg.upstream.clone() else {
+            return;
+        };
+        let app = self.clone();
+        tokio::task::spawn_blocking(move || {
+            for p in &app.0.cfg.providers {
+                let _ = app.0.upstream_meta.meta(&*up, p, app.now(), false);
+            }
+        });
+    }
+}
+
+/// Send the browser to the provider, the flow recorded under its `state`.
+async fn upstream_start(
+    app: &App,
+    prov: upstream::Provider,
+    purpose: UpstreamPurpose,
+    req: &str,
+    lang: Lang,
+) -> Response {
+    let now = app.now();
+    let Some(up) = app.0.cfg.upstream.clone() else {
+        return error_page(StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
+    };
+    let (a, p) = (app.clone(), prov.clone());
+    let meta =
+        tokio::task::spawn_blocking(move || a.0.upstream_meta.meta(&*up, &p, now, false)).await;
+    let Ok(Ok(meta)) = meta else {
+        return error_page(StatusCode::BAD_GATEWAY, lang, Msg::Unavailable);
+    };
+    let (Ok(state), Ok(verifier)) = (random_token(), random_token()) else {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+    };
+    // Base64url values: no `.`, nothing a cookie refuses.
+    let cookie = format!(
+        "{UPSTREAM_COOKIE}={verifier}.{req}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={UPSTREAM_TTL}"
+    );
+    let Ok(cookie) = HeaderValue::from_str(&cookie) else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+    };
+    let mut tx = app.tx();
+    tx.apply(Event::Purge { now });
+    tx.apply(Event::UpstreamNew {
+        key: key_of(&state),
+        u: UpstreamPending {
+            provider: prov.num,
+            challenge: upstream::challenge(&verifier),
+            expires_at: now + UPSTREAM_TTL,
+            purpose,
+        },
+    });
+    let url =
+        upstream::authorization_url(&prov, &meta, &upstream_redirect_uri(app), &state, &verifier);
+    let mut r = Redirect::to(&url).into_response();
+    r.headers_mut().append(header::SET_COOKIE, cookie);
+    tx.finish(r)
+}
+
+/// The value of the flow cookie: `(verifier, sign-in request)`.
+fn upstream_cookie(headers: &HeaderMap) -> Option<(String, String)> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(n, _)| *n == UPSTREAM_COOKIE)
+        .and_then(|(_, v)| v.split_once('.'))
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+}
+
+/// `GET /upstream/callback`: the provider sends the person back with a code (or an
+/// error). The flow is used once, whatever the outcome.
+async fn upstream_callback(
+    State(app): State<App>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let p = params(q.unwrap_or_default().as_bytes()).unwrap_or_default();
+    let lang = Lang::negotiate(None, accept_language(&headers));
+    let now = app.now();
+    let Some(state) = p.get("state") else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+    };
+    let key = key_of(state);
+    let u = {
+        let mut tx = app.tx();
+        let Some(u) = tx
+            .mem()
+            .upstream
+            .get(&key)
+            .filter(|u| u.expires_at > now)
+            .cloned()
+        else {
+            return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+        };
+        tx.apply(Event::UpstreamDrop { key });
+        if tx.flush().is_err() {
+            return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        }
+        u
+    };
+    let mut r = upstream_outcome(&app, &headers, &p, u, now).await;
+    let clear = format!("{UPSTREAM_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0");
+    if let Ok(v) = HeaderValue::from_str(&clear) {
+        r.headers_mut().append(header::SET_COOKIE, v);
+    }
+    r
+}
+
+async fn upstream_outcome(
+    app: &App,
+    headers: &HeaderMap,
+    p: &HashMap<String, String>,
+    u: UpstreamPending,
+    now: u64,
+) -> Response {
+    let lang = match &u.purpose {
+        UpstreamPurpose::SignIn { lang, .. } => Lang::from_code(lang),
+        UpstreamPurpose::Link { .. } => None,
+    }
+    .unwrap_or_else(|| Lang::negotiate(None, accept_language(headers)));
+    // Only the browser that started may finish: it holds the verifier.
+    let Some((verifier, req)) = upstream_cookie(headers).filter(|(v, _)| {
+        bool::from(
+            upstream::challenge(v)
+                .as_bytes()
+                .ct_eq(u.challenge.as_bytes()),
+        )
+    }) else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+    };
+    let Some(prov) = provider_num(app, u.provider) else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Unavailable);
+    };
+    // The person declined, or the provider failed: no identity.
+    let identity = match (p.get("code"), p.get("error"), app.0.cfg.upstream.clone()) {
+        (Some(code), None, Some(up)) => {
+            let (a, pr, code) = (app.clone(), prov.clone(), code.clone());
+            let redirect = upstream_redirect_uri(app);
+            tokio::task::spawn_blocking(move || {
+                upstream::finish(
+                    &*up,
+                    &a.0.upstream_meta,
+                    &pr,
+                    &code,
+                    &verifier,
+                    &redirect,
+                    now,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+        }
+        _ => None,
+    };
+    match u.purpose {
+        UpstreamPurpose::SignIn { request_key, .. } => {
+            upstream_sign_in(app, headers, lang, &prov, &req, &request_key, identity, now)
+        }
+        UpstreamPurpose::Link { user_id, return_to } => {
+            let outcome = match identity {
+                Some(id) => link_identity(app, &prov, user_id, &id, now),
+                None => "failed",
+            };
+            Redirect::to(&with_query(&return_to, &[("linked", outcome)])).into_response()
+        }
+    }
+}
+
+/// The account linked to `(provider, sub)` and the identity's number, if any.
+fn linked_account(m: &Mem, provider: u64, sub: &str) -> Option<(u64, User)> {
+    let n = *m.subjects.get(&upstream::identity_key(provider, sub))?;
+    let mut it = m
+        .model
+        .links
+        .iter()
+        .filter(|l| l.provider == provider && l.subject == n);
+    match (it.next(), it.next()) {
+        (Some(l), None) => model_user(m, l.user).map(|u| (n, u)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upstream_sign_in(
+    app: &App,
+    headers: &HeaderMap,
+    lang: Lang,
+    prov: &upstream::Provider,
+    req: &str,
+    request_key: &str,
+    identity: Option<tokens::UpstreamIdentity>,
+    now: u64,
+) -> Response {
+    if key_of(req) != request_key {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+    }
+    let mut tx = app.tx();
+    let Some(pend) = tx
+        .mem()
+        .pending
+        .get(request_key)
+        .filter(|x| x.expires_at > now)
+        .cloned()
+    else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+    };
+    if pend.consent_sid.is_some() || pend.second_factor_for.is_some() {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+    }
+    let Some(id) = identity else {
+        let mut r = login_form(
+            app,
+            lang,
+            &pend,
+            req,
+            Some(ui::Failed::Upstream(&prov.label)),
+        );
+        *r.status_mut() = StatusCode::UNAUTHORIZED;
+        return r;
+    };
+    let Some((n, u)) = linked_account(tx.mem(), prov.num, &id.sub) else {
+        bump(&app.0.counters.sign_in_failed);
+        let mut r = login_form(
+            app,
+            lang,
+            &pend,
+            req,
+            Some(ui::Failed::NotLinked(&prov.label)),
+        );
+        *r.status_mut() = StatusCode::UNAUTHORIZED;
+        return r;
+    };
+    // The model decides (`ExternalLogin`, which is `Login` plus the link): refused, the
+    // sign-in answers `access_denied` as it does after a password.
+    let user = client_in(tx.mem(), &pend.client_id).and_then(|c| {
+        let m = &tx.mem().model;
+        let fresh = m.tokens.iter().map(|t| t.id).max().map_or(0, |t| t + 1);
+        let act = Action::ExternalLogin {
+            provider: prov.num,
+            subject: n,
+            client: c.num,
+            token_id: fresh,
+        };
+        authz::authorize(&deny_all, m, &u, &act).then_some(u)
+    });
+    if let Some(u) = &user {
+        bump(&app.0.counters.sign_in_ok);
+        if app.0.cfg.totp_key.is_some() && tx.mem().totp.contains_key(&u.id) {
+            tx.apply(Event::PendingSecondFactor {
+                key: request_key.to_owned(),
+                user_id: u.id,
+                external: true,
+            });
+            return tx.finish(Html(ui::second_factor(lang, req, false)).into_response());
+        }
+    } else {
+        let Some(pend) = tx.mem().pending.get(request_key).cloned() else {
+            return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+        };
+        tx.apply(Event::PendingDrop {
+            key: request_key.to_owned(),
+        });
+        let r = redirect_error(
+            app,
+            &pend.redirect_uri,
+            pend.state.as_deref(),
+            "access_denied",
+        );
+        return tx.finish(r);
+    }
+    let previous = session_of(tx.mem(), headers).map(|(k, _)| k);
+    let r = authorize_decide(
+        app,
+        &mut tx,
+        lang,
+        Form {
+            req,
+            key: request_key,
+            failed: ui::Failed::NotLinked(&prov.label),
+            previous,
+            amr: vec![],
+        },
+        user,
+        now,
+    );
+    tx.finish(r)
+}
+
+/// Link the verified identity to account `uid`, through the model (`LinkIdentity`).
+/// The outcome is what the console is told: `ok`, `taken` (linked to an account, not
+/// named) or `failed`.
+fn link_identity(
+    app: &App,
+    prov: &upstream::Provider,
+    uid: u64,
+    id: &tokens::UpstreamIdentity,
+    now: u64,
+) -> &'static str {
+    let mut tx = app.tx();
+    let k = upstream::identity_key(prov.num, &id.sub);
+    if tx.mem().subjects.contains_key(&k) {
+        return "taken";
+    }
+    let m = tx.mem();
+    let Some(actor) = model_user(m, uid) else {
+        return "failed";
+    };
+    let num = m
+        .subjects
+        .values()
+        .copied()
+        .chain(m.model.links.iter().map(|l| l.subject))
+        .max()
+        .map_or(1, |n| n + 1);
+    let act = Action::LinkIdentity {
+        provider: prov.num,
+        subject: num,
+        target: uid,
+    };
+    if !authz::authorize(&deny_all, &m.model, &actor, &act) {
+        return "failed";
+    }
+    tx.apply(Event::SubjectNew {
+        key: k,
+        num,
+        info: SubjectInfo {
+            provider: prov.num,
+            email: id.email.clone(),
+            linked_at: now,
+        },
+    });
+    tx.apply(Event::Model { actor, act });
+    match tx.flush() {
+        Ok(()) => "ok",
+        Err(_) => "failed",
+    }
+}
+
+/// An address the account's application may be sent back to after linking: the origin
+/// of one of its registered redirect addresses.
+fn return_acceptable(app: &App, client_id: &str, u: &str) -> bool {
+    let Some(c) = app.client(client_id) else {
+        return false;
+    };
+    (u.starts_with("https://") || u.starts_with("http://"))
+        && u.len() <= 2048
+        && !u.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '#')
+        && c.redirect_uris
+            .iter()
+            .any(|r| r.starts_with("http") && form_target(r) == form_target(u))
+}
+
+/// `GET /account/links`: the account's linked identities, and the providers it may link.
+async fn links_list(State(app): State<App>, method: Method, headers: HeaderMap) -> Response {
+    let (uid, _) = match account_of(&app, &headers, &method, "/account/links") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let g = app.lock();
+    let m = &g.mem;
+    let prov = |n: u64| app.0.cfg.providers.iter().find(|p| p.num == n);
+    let links: Vec<Value> = m
+        .model
+        .links
+        .iter()
+        .filter(|l| l.user == uid)
+        .map(|l| {
+            let info = m.subject_info.get(&l.subject);
+            json!({
+                "subject": l.subject,
+                "provider": prov(l.provider).map(|p| p.name.as_str()),
+                "label": prov(l.provider).map(|p| p.label.as_str()),
+                "email": info.and_then(|i| i.email.as_deref()),
+                "linked_at": info.map(|i| i.linked_at),
+            })
+        })
+        .collect();
+    let providers: Vec<Value> = app
+        .0
+        .cfg
+        .providers
+        .iter()
+        .filter(|p| m.model.providers.contains(&p.num))
+        .map(|p| json!({ "provider": p.name, "label": p.label }))
+        .collect();
+    Json(json!({ "links": links, "providers": providers })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkOptionsReq {
+    provider: String,
+    current_password: String,
+    return_to: String,
+}
+
+/// `POST /account/links/options`: a one-time address that starts linking an identity of
+/// `provider` to the account, then comes back to `return_to`. The current password is
+/// required, so that a stolen access token alone cannot plant a way in; a wrong one burns
+/// the token.
+async fn link_options(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (c, _) = match presented_access(&app, &headers, &method, "/account/links/options") {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (Ok(uid), Ok(tid)) = (c.sub.parse::<u64>(), c.jti.parse::<u64>()) else {
+        return bearer_error("invalid_token");
+    };
+    if !is_json(&headers) {
+        return admin_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request");
+    }
+    let Ok(r) = serde_json::from_slice::<LinkOptionsReq>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(prov) = provider_named(&app, &r.provider) else {
+        return admin_error(StatusCode::NOT_FOUND, "unknown_provider");
+    };
+    if !return_acceptable(&app, &c.aud, &r.return_to) {
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_return_to");
+    }
+    let found = app
+        .lock()
+        .mem
+        .accounts
+        .values()
+        .find(|c| c.user_id == uid)
+        .map(|c| c.password_hash.clone());
+    let Some(h) = found else {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    };
+    let cur = r.current_password;
+    let ok = tokio::task::spawn_blocking(move || verify_password(&h, &cur))
+        .await
+        .unwrap_or(false);
+    let mut tx = app.tx();
+    if !ok {
+        tx.apply(Event::RevokeToken { id: tid });
+        return tx.finish(admin_error(StatusCode::FORBIDDEN, "invalid_password"));
+    }
+    let Ok(ticket) = random_token() else {
+        return admin_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+    };
+    let now = app.now();
+    tx.apply(Event::Purge { now });
+    tx.apply(Event::LinkTicketNew {
+        key: key_of(&ticket),
+        t: LinkTicket {
+            user_id: uid,
+            provider: prov.num,
+            return_to: r.return_to,
+            expires_at: now + LINK_TICKET_TTL,
+        },
+    });
+    let url = with_query(
+        &format!("{}/upstream/link", app.issuer()),
+        &[("ticket", &ticket)],
+    );
+    tx.finish(Json(json!({ "url": url })).into_response())
+}
+
+/// `GET /upstream/link?ticket=`: the console's browser starts the linking at the
+/// provider. The ticket is used once.
+async fn upstream_link(
+    State(app): State<App>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let p = params(q.unwrap_or_default().as_bytes()).unwrap_or_default();
+    let lang = Lang::negotiate(None, accept_language(&headers));
+    let now = app.now();
+    let Some(ticket) = p.get("ticket") else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+    };
+    let key = key_of(ticket);
+    let t = {
+        let mut tx = app.tx();
+        let Some(t) = tx
+            .mem()
+            .link_tickets
+            .get(&key)
+            .filter(|t| t.expires_at > now)
+            .cloned()
+        else {
+            return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+        };
+        tx.apply(Event::LinkTicketDrop { key });
+        if tx.flush().is_err() {
+            return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        }
+        t
+    };
+    let Some(prov) = provider_num(&app, t.provider) else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Unavailable);
+    };
+    let purpose = UpstreamPurpose::Link {
+        user_id: t.user_id,
+        return_to: t.return_to,
+    };
+    upstream_start(&app, prov, purpose, "", lang).await
+}
+
+/// `DELETE /account/links/{subject}`: unlink one of the account's identities, through the
+/// model (`UnlinkIdentity`); what was kept of it is erased.
+async fn link_remove(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    axum::extract::Path(subject): axum::extract::Path<u64>,
+) -> Response {
+    let path = format!("/account/links/{subject}");
+    let (uid, _) = match account_of(&app, &headers, &method, &path) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let mut tx = app.tx();
+    let m = tx.mem();
+    let found = m
+        .model
+        .links
+        .iter()
+        .find(|l| l.subject == subject && l.user == uid)
+        .copied();
+    let (Some(l), Some(actor)) = (found, model_user(m, uid)) else {
+        return admin_error(StatusCode::NOT_FOUND, "unknown_link");
+    };
+    let act = Action::UnlinkIdentity {
+        provider: l.provider,
+        subject: l.subject,
+        target: uid,
+    };
+    if !authz::authorize(&deny_all, &m.model, &actor, &act) {
+        return admin_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    tx.apply(Event::Model { actor, act });
+    tx.finish_erasing(Json(json!({ "applied": true })).into_response())
 }
 
 // ---------------------------------------------------------------- authenticator apps

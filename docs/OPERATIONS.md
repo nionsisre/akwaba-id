@@ -163,6 +163,42 @@ akwaba-id vault remove-passphrase vault.json <old slot>
 
 The sealed keys do not change; only the slot holding the data key does.
 
+## External providers
+
+Accounts may sign in through an external OpenID Connect provider once they linked an
+identity there (console, "Linked accounts"). Register the server at the provider as a
+web application (confidential client) with the redirect address
+`<issuer>/upstream/callback`, then declare it:
+
+```json
+"providers": [
+  {
+    "name": "google",
+    "num": 1,
+    "label": "Google",
+    "issuer": "https://accounts.google.com",
+    "client_id": "1234567890-abc.apps.googleusercontent.com",
+    "client_secret_file": "/etc/akwaba-id/google-secret"
+  }
+]
+```
+
+- `name` is lowercase letters, digits and dashes; `num` identifies the provider in the
+  authorization model and must not be reused for another provider.
+- `issuer` must be exactly the `issuer` of the provider's discovery document. For
+  Microsoft Entra ID, use the tenant's own issuer
+  (`https://login.microsoftonline.com/<tenant id>/v2.0`); the multi-tenant `common`
+  endpoint is not accepted, its ID tokens naming each tenant as issuer.
+- `scope` is `openid email` by default; the address is only shown to the account, when
+  the provider says it verified it. It is never used to find an account.
+- Without `client_secret_file` the server is a public client and relies on PKCE alone.
+
+The server fetches each provider's discovery document and keys at startup and every hour,
+and again when an ID token names a key it does not hold. A provider removed from the
+configuration no longer appears on the sign-in page; its links stay until unlinked.
+Unlinking (console, or `UnlinkIdentity` on `/admin/actions` by an administrator who
+manages the account) erases what was kept of the identity from the database.
+
 ## Upgrades
 
 Before 1.0 the configuration format and the administration API may change between

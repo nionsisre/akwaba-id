@@ -192,6 +192,8 @@ fn config() -> Config {
         session_ttl: 28800,
         trusted_proxies: vec![],
         access_log: false,
+        providers: vec![],
+        upstream: None,
         outbox: None,
         totp_key: None,
         metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),

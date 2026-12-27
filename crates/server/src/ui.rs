@@ -113,6 +113,36 @@ pub enum Failed<'a> {
     Passkey,
     /// Too many failed passwords for this login for now.
     Throttled(&'a str),
+    /// The identity at this provider (its label) is linked to no account.
+    NotLinked(&'a str),
+    /// Signing in at this provider did not succeed (declined, or refused).
+    Upstream(&'a str),
+}
+
+/// One button per external provider, each its own form (the request and the
+/// language go with it).
+fn external_buttons(lang: Lang, r: &str, providers: &[(String, String)]) -> String {
+    if providers.is_empty() {
+        return String::new();
+    }
+    let t = lang.txt();
+    let buttons: String = providers
+        .iter()
+        .map(|(name, label)| {
+            format!(
+                "<form class=\"external\" method=\"post\" action=\"authorize\">\
+<input type=\"hidden\" name=\"request\" value=\"{r}\"><input type=\"hidden\" name=\"lang\" value=\"{code}\">\
+<button type=\"submit\" class=\"secondary\" name=\"provider\" value=\"{name}\">{text}</button></form>",
+                code = lang.code(),
+                name = html_escape(name),
+                text = html_escape(&t.provider_button.replace("{provider}", label)),
+            )
+        })
+        .collect();
+    format!(
+        "<p class=\"or\"><span>{}</span></p>{buttons}",
+        html_escape(t.or)
+    )
 }
 
 /// The sign-in form. `passkey`: the page's WebAuthn challenge and relying party, when
@@ -124,6 +154,7 @@ pub fn login(
     failed: Option<Failed<'_>>,
     passkey: Option<(&str, &str)>,
     reset: bool,
+    providers: &[(String, String)],
 ) -> String {
     let t = lang.txt();
     let r = html_escape(request);
@@ -155,17 +186,28 @@ pub fn login(
             "",
             " autofocus",
         ),
-        None if matches!(failed, Some(Failed::Passkey)) => (
-            format!(
-                "<p class=\"alert\" id=\"err\" role=\"alert\">{}<span>{}</span></p>",
-                icon(ICON_ALERT),
-                html_escape(t.passkey_failed)
-            ),
-            "",
-            String::new(),
-            " autofocus",
-            "",
-        ),
+        None if matches!(
+            failed,
+            Some(Failed::Passkey | Failed::NotLinked(_) | Failed::Upstream(_))
+        ) =>
+        {
+            let m = match failed {
+                Some(Failed::NotLinked(p)) => t.not_linked.replace("{provider}", p),
+                Some(Failed::Upstream(p)) => t.upstream_failed.replace("{provider}", p),
+                _ => t.passkey_failed.to_owned(),
+            };
+            (
+                format!(
+                    "<p class=\"alert\" id=\"err\" role=\"alert\">{}<span>{}</span></p>",
+                    icon(ICON_ALERT),
+                    html_escape(&m)
+                ),
+                "",
+                String::new(),
+                " autofocus",
+                "",
+            )
+        }
         None => (String::new(), "", String::new(), " autofocus", ""),
     };
     // Hidden until the script finds WebAuthn in the browser: without it, the page is the
@@ -198,12 +240,13 @@ data-challenge=\"{ch}\" data-rp=\"{rp}\"><input type=\"hidden\" name=\"request\"
 autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required{login_value}{invalid}{focus_login}></div>\
 <div class=\"field\"><label for=\"password\">{password}</label><input id=\"password\" name=\"password\" type=\"password\" \
 autocomplete=\"current-password\" required{invalid}{focus_pw}></div>{forgot}\
-<button class=\"primary\" type=\"submit\">{submit}</button></form>{passkey}",
+<button class=\"primary\" type=\"submit\">{submit}</button></form>{passkey}{external}",
         title = html_escape(t.title),
         code = lang.code(),
         login = html_escape(t.login),
         password = html_escape(t.password),
         submit = html_escape(t.submit),
+        external = external_buttons(lang, &r, providers),
     );
     let options: String = Lang::ALL
         .iter()
@@ -449,6 +492,7 @@ mod tests {
             Some(Failed::Password("a\"b")),
             None,
             false,
+            &[],
         );
         assert!(p.contains("lang=\"ar\" dir=\"rtl\""));
         assert!(p.contains("name=\"request\" value=\"r&quot;&lt;\""));
@@ -464,6 +508,7 @@ mod tests {
             Some(Failed::Passkey),
             Some(("c\"h", "id<x")),
             true,
+            &[],
         );
         assert!(p.contains("<script src=\"passkey.js\" defer></script>"));
         assert!(p.contains("data-challenge=\"c&quot;h\" data-rp=\"id&lt;x\""));
@@ -472,6 +517,32 @@ mod tests {
         ));
         assert!(p.contains("The passkey could not be used"));
         assert!(p.contains("<a href=\"reset?lang=en\">Forgot your password?</a>"));
+        // External providers: one button each, the request with it, names escaped.
+        let ps = [("google".to_owned(), "Go<o>gle".to_owned())];
+        let p = login(
+            Lang::Fr,
+            "r",
+            "app",
+            Some(Failed::NotLinked("Go<o>gle")),
+            None,
+            false,
+            &ps,
+        );
+        assert!(p.contains(
+            "name=\"provider\" value=\"google\">Se connecter avec Go&lt;o&gt;gle</button>"
+        ));
+        assert!(p.contains("Ce compte Go&lt;o&gt;gle n’est lié à aucun compte ici."));
+        assert_eq!(p.matches("name=\"request\" value=\"r\"").count(), 2);
+        let p = login(
+            Lang::En,
+            "r",
+            "app",
+            Some(Failed::Upstream("Google")),
+            None,
+            false,
+            &ps,
+        );
+        assert!(p.contains("Signing in with Google did not succeed."));
         let e = error(Lang::Fr, Msg::Expired);
         assert!(e.contains("lang=\"fr\" dir=\"ltr\"") && e.contains("a expiré"));
     }

@@ -185,3 +185,33 @@ export async function totpConfirm(code: string): Promise<{ outcome: Outcome; cod
 }
 export const totpRemove = (current_password: string) =>
   call('/account/totp', { current_password }, 'DELETE').then((r) => r.outcome)
+
+export interface LinkInfo { subject: number; provider: string | null; label: string | null; email: string | null; linked_at: number | null }
+export interface ProviderInfo { provider: string; label: string }
+export async function listLinks(): Promise<{ outcome: Outcome; links?: LinkInfo[]; providers?: ProviderInfo[] }> {
+  const r = await call('/account/links')
+  const d = r.data as { links: LinkInfo[]; providers: ProviderInfo[] } | undefined
+  return { outcome: r.outcome, links: d?.links, providers: d?.providers }
+}
+export const unlink = (subject: number) =>
+  call('/account/links/' + subject, undefined, 'DELETE').then((r) => r.outcome)
+
+/** Start linking an identity of `provider` (current password required): the browser goes
+ *  to the provider, then comes back to the console with `?linked=`. */
+export async function startLink(provider: string, current_password: string): Promise<Outcome> {
+  const return_to = location.origin + location.pathname
+  const r = await call('/account/links/options', { provider, current_password, return_to })
+  const url = (r.data as { url?: string } | undefined)?.url
+  if (r.outcome !== 'ok' || !url) return r.outcome
+  location.assign(url)
+  return 'ok'
+}
+
+/** The outcome of the last linking, `ok`, `taken` or `failed`, kept across the console's
+ *  own sign-in (see `main.ts`), read once. */
+export const LINKED = 'akwaba-linked'
+export function takeLinked(): string | null {
+  const v = sessionStorage.getItem(LINKED)
+  sessionStorage.removeItem(LINKED)
+  return v
+}

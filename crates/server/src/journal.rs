@@ -33,12 +33,53 @@ pub struct Pending {
     /// The password was right; the account's authenticator app code is awaited.
     #[serde(default)]
     pub second_factor_for: Option<u64>,
+    /// That first factor was an external provider.
+    #[serde(default)]
+    pub first_factor_external: bool,
     /// `prompt=consent`: ask even if the scopes were allowed before.
     #[serde(default)]
     pub force_consent: bool,
     /// Awaiting consent: the session (`sid`) that signed in, which alone may answer.
     #[serde(default)]
     pub consent_sid: Option<String>,
+}
+
+/// A sign-in or linking at an external provider, under way. Keyed by the SHA-256 of
+/// its `state`; the PKCE verifier stays in the browser's cookie, only its challenge here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamPending {
+    pub provider: u64,
+    /// `S256` challenge of the verifier held by the browser that started.
+    pub challenge: String,
+    pub expires_at: u64,
+    pub purpose: UpstreamPurpose,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpstreamPurpose {
+    /// Signing in to answer the sign-in request of this key.
+    SignIn { request_key: String, lang: String },
+    /// Linking the identity to this account, which then goes back to `return_to`.
+    Link { user_id: u64, return_to: String },
+}
+
+/// A one-time ticket that starts the linking of an external identity to `user_id`,
+/// given after its current password. Keyed by its SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkTicket {
+    pub user_id: u64,
+    pub provider: u64,
+    pub return_to: String,
+    pub expires_at: u64,
+}
+
+/// What is shown of a linked external identity to its account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectInfo {
+    pub provider: u64,
+    /// Its address, when the provider verified it.
+    pub email: Option<String>,
+    pub linked_at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +284,17 @@ pub struct Mem {
     pub totp: HashMap<u64, Totp>,
     #[serde(default)]
     pub totp_enroll: HashMap<u64, TotpEnroll>,
+    /// Sign-ins and linkings at external providers under way.
+    #[serde(default)]
+    pub upstream: HashMap<String, UpstreamPending>,
+    #[serde(default)]
+    pub link_tickets: HashMap<String, LinkTicket>,
+    /// Numbers of the linked external identities (`authz::Subject`), by
+    /// `upstream::identity_key`. Kept only while linked.
+    #[serde(default)]
+    pub subjects: HashMap<String, u64>,
+    #[serde(default)]
+    pub subject_info: HashMap<u64, SubjectInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +304,29 @@ pub enum Event {
     /// Applications of the configuration, registered in the model at startup if they
     /// are not yet (configuration, like `Seed`, is the operator's own setup).
     AppsConfigured(Vec<u64>),
+    /// External providers of the configuration, registered likewise.
+    ProvidersConfigured(Vec<u64>),
+    UpstreamNew {
+        key: String,
+        u: UpstreamPending,
+    },
+    UpstreamDrop {
+        key: String,
+    },
+    LinkTicketNew {
+        key: String,
+        t: LinkTicket,
+    },
+    LinkTicketDrop {
+        key: String,
+    },
+    /// A number for an external identity about to be linked (the `LinkIdentity` step
+    /// follows in the same transaction).
+    SubjectNew {
+        key: String,
+        num: u64,
+        info: SubjectInfo,
+    },
     /// A step of the model, recorded only after `authz::authorize` accepted it.
     Model {
         actor: User,
@@ -377,6 +452,9 @@ pub enum Event {
     PendingSecondFactor {
         key: String,
         user_id: u64,
+        /// The first factor was an external provider, not the password.
+        #[serde(default)]
+        external: bool,
     },
     TotpEnrollNew {
         user_id: u64,
@@ -425,8 +503,40 @@ pub fn apply(m: &mut Mem, ev: &Event) {
                 }
             }
         }
+        Event::ProvidersConfigured(ps) => {
+            for p in ps {
+                if !m.model.providers.contains(p) {
+                    m.model.providers.insert(0, *p);
+                }
+            }
+        }
+        Event::UpstreamNew { key, u } => {
+            m.upstream.insert(key.clone(), u.clone());
+        }
+        Event::UpstreamDrop { key } => {
+            m.upstream.remove(key);
+        }
+        Event::LinkTicketNew { key, t } => {
+            m.link_tickets.insert(key.clone(), t.clone());
+        }
+        Event::LinkTicketDrop { key } => {
+            m.link_tickets.remove(key);
+        }
+        Event::SubjectNew { key, num, info } => {
+            m.subjects.insert(key.clone(), *num);
+            m.subject_info.insert(*num, info.clone());
+        }
         Event::Model { actor, act } => {
             m.model = authz::step(&m.model, actor, act);
+            // An identity no longer linked (unlinked, provider retired, account deleted)
+            // leaves nothing behind.
+            if !m.subjects.is_empty() {
+                let links = &m.model.links;
+                m.subjects
+                    .retain(|_, n| links.iter().any(|l| l.subject == *n));
+                m.subject_info
+                    .retain(|n, _| links.iter().any(|l| l.subject == *n));
+            }
             // The model removed the account's tokens; its refresh tokens go with them.
             if let Action::DeleteUser { target } | Action::RevokeTokens { target } = act {
                 m.refresh.retain(|_, r| r.user_id != *target);
@@ -435,6 +545,10 @@ pub fn apply(m: &mut Mem, ev: &Event) {
             // A deleted account keeps no way to sign in: no password, no passkey.
             if let Action::DeleteUser { target } = act {
                 m.accounts.retain(|_, c| c.user_id != *target);
+                m.link_tickets.retain(|_, t| t.user_id != *target);
+                m.upstream.retain(|_, u| {
+                    !matches!(&u.purpose, UpstreamPurpose::Link { user_id, .. } if user_id == target)
+                });
                 m.passkeys.retain(|_, p| p.user_id != *target);
                 let prefix = format!("{target} ");
                 m.grants.retain(|k, _| !k.starts_with(&prefix));
@@ -558,9 +672,14 @@ pub fn apply(m: &mut Mem, ev: &Event) {
         Event::MailTokenDrop { key } => {
             m.mail_tokens.remove(key);
         }
-        Event::PendingSecondFactor { key, user_id } => {
+        Event::PendingSecondFactor {
+            key,
+            user_id,
+            external,
+        } => {
             if let Some(p) = m.pending.get_mut(key) {
                 p.second_factor_for = Some(*user_id);
+                p.first_factor_external = *external;
             }
         }
         Event::TotpEnrollNew { user_id, e } => {
@@ -647,6 +766,8 @@ fn purge(m: &mut Mem, now: u64) {
     m.challenges.retain(|_, c| c.expires_at > now);
     m.mail_tokens.retain(|_, t| t.expires_at > now);
     m.totp_enroll.retain(|_, e| e.expires_at > now);
+    m.upstream.retain(|_, u| u.expires_at > now);
+    m.link_tickets.retain(|_, t| t.expires_at > now);
     // Kept past the expiry by the tolerated skew, while the assertion could still pass.
     m.assertions
         .retain(|_, exp| *exp + tokens::ASSERTION_SKEW > now);

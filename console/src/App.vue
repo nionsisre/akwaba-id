@@ -12,6 +12,7 @@ import Roles from './views/Roles.vue'
 import Password from './views/Password.vue'
 import Passkeys from './views/Passkeys.vue'
 import Consents from './views/Consents.vue'
+import Links from './views/Links.vue'
 import Email from './views/Email.vue'
 import Totp from './views/Totp.vue'
 
@@ -117,7 +118,7 @@ function ended() {
         <Accounts v-if="tab === 'accounts'" :state="state" :reload="reload" @ended="ended" />
         <Apps v-else-if="tab === 'apps'" :state="state" :reload="reload" @ended="ended" />
         <Roles v-else-if="tab === 'roles'" :state="state" :reload="reload" @ended="ended" />
-        <template v-else><Password @ended="ended" /><Email @ended="ended" /><Passkeys @ended="ended" /><Totp @ended="ended" /><Consents @ended="ended" /></template>
+        <template v-else><Password @ended="ended" /><Email @ended="ended" /><Passkeys @ended="ended" /><Links @ended="ended" /><Totp @ended="ended" /><Consents @ended="ended" /></template>
       </template>
       <p class="proof">{{ t('app.proof') }}</p>
     </template>

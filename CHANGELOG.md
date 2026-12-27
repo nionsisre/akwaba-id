@@ -8,6 +8,21 @@ new major version.
 
 ## [Unreleased]
 
+### Added
+
+- Sign-in through external OpenID Connect providers (Google, Microsoft Entra ID, GitLab,
+  Okta, Keycloak and any conforming provider), declared under `providers` in the
+  configuration. The server is then a client with PKCE `S256`, `nonce` and a `state`
+  bound to the browser, and checks ID tokens against the provider's keys, RSA included.
+- Linked accounts: an account links an identity of a provider from the console, after its
+  current password, and may then sign in with it; it may unlink it. An authenticator app
+  is still asked after the provider. No account is created or found by address.
+- The model and its proofs: providers, links and `ExternalLogin` in `proofs/Authz`,
+  18 new theorems (no takeover, one account per identity in every reachable state,
+  sound external sign-in, confinement of links), mirrored in `crates/authz` and covered
+  by the differential test.
+- Administration API: `UnlinkIdentity` for an administrator who manages the account.
+
 ## [1.0.1] - 2026-12-27
 
 ### Fixed
