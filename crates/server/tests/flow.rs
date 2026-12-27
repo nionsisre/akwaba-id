@@ -229,6 +229,8 @@ fn model() -> authz::State {
         app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3), (5, 1, 5)],
         tokens: vec![],
         apps: vec![],
+        providers: vec![],
+        links: vec![],
     }
 }
 
@@ -1473,6 +1475,12 @@ async fn malformed_or_non_administrative_actions_are_refused() {
         "not json",
         r#"{"Login":{"client":1,"token_id":77}}"#,
         r#"{"GrantRole":{"target":4}}"#,
+        // Social sign-in: sign-in, provider settings and the creation of a link (which
+        // needs the person's proof) are not administration either.
+        r#"{"ExternalLogin":{"provider":1,"subject":1,"client":1,"token_id":78}}"#,
+        r#"{"RegisterProvider":{"provider":1}}"#,
+        r#"{"RetireProvider":{"provider":1}}"#,
+        r#"{"LinkIdentity":{"provider":1,"subject":1,"target":4}}"#,
     ] {
         let r = admin_post(&t, &op, body).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");

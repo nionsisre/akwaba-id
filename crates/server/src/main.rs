@@ -428,6 +428,8 @@ fn load(path: &str) -> Result<(App, String), String> {
         app_roles: f.app_roles,
         tokens: Vec::new(),
         apps: Vec::new(),
+        providers: Vec::new(),
+        links: Vec::new(),
     };
     let admin = match f.admin {
         Some(a) => {

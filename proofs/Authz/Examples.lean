@@ -178,4 +178,55 @@ example :
     authorize policy (step s0 operator (.retireApp 100)) employee (.login 100 2) = false := by
   decide
 
+
+/-! ## Social sign-in: account takeover attempts, all refused
+
+Provider 50 (say, Google) is registered. Subject 7001 is the operator's Google account,
+already linked to account 1; subject 7002 is not linked yet. -/
+
+def s1 : State := { s0 with providers := [50], links := [⟨50, 7001, 1⟩] }
+
+/-- An organization administrator links its own Google account to the operator's
+account, to sign in as the operator. -/
+example : authorize policy s1 orgAdmin (.linkIdentity 50 7002 1) = false := by decide
+
+/-- It links a Google account to an account of another tenant. -/
+example : authorize policy s1 orgAdmin (.linkIdentity 50 7002 3) = false := by decide
+
+/-- An employee links a Google account to its administrator's account. -/
+example : authorize policy s1 employee (.linkIdentity 50 7002 2) = false := by decide
+
+/-- Anyone links the operator's Google account a second time, to another account. -/
+example : authorize policy s1 employee (.linkIdentity 50 7001 4) = false := by decide
+
+/-- It removes the operator's link. -/
+example : authorize policy s1 orgAdmin (.unlinkIdentity 50 7001 1) = false := by decide
+
+/-- It signs in through the operator's Google account. -/
+example : authorize policy s1 orgAdmin (.externalLogin 50 7001 100 1) = false := by decide
+
+/-- It registers a provider of its own (operator only). -/
+example : authorize policy s1 orgAdmin (.registerProvider 51) = false := by decide
+
+/-- It links through a provider that is not registered. -/
+example : authorize policy s1 employee (.linkIdentity 51 7002 4) = false := by decide
+
+/-! ## Social sign-in: legitimate requests, accepted -/
+
+/-- An employee links its own Google account, then signs in with it: the token is its own. -/
+example : authorize policy s1 employee (.linkIdentity 50 7002 4) = true := by decide
+example :
+    let s := step s1 employee (.linkIdentity 50 7002 4)
+    authorize policy s employee (.externalLogin 50 7002 100 1) = true ∧
+    (step s employee (.externalLogin 50 7002 100 1)).tokens = [⟨1, 4, 100, [1]⟩] := by decide
+
+/-- Its administrator may also link one for it, inside its organization. -/
+example : authorize policy s1 orgAdmin (.linkIdentity 50 7002 4) = true := by decide
+
+/-- Deleting the account removes its link; retiring the provider removes every link. -/
+example :
+    (step (step s1 employee (.linkIdentity 50 7002 4)) orgAdmin (.deleteUser 4)).links
+      = [⟨50, 7001, 1⟩] ∧
+    (step s1 operator (.retireProvider 50)).links = [] := by decide
+
 end Authz.Examples

@@ -11,9 +11,11 @@ applications 0, 1 and 2. The text format is shared with `crates/authz/tests/diff
 Case: t_users t_orgApps t_roles t_apps  state  actor  action
   policy     level ≤ t_x grants permission x
   state      nU (id tag org level)*  nA (org client)*  nR (user client rank)*
-             nT (id user client nRanks rank*)*  nP (client)*
+             nT (id user client nRanks rank*)*  nP (client)*  nV (provider)*
+             nL (provider subject user)*
   actor      id tag org level        (tag 0 central, 1 org)
   action     0 id tag org level | 1 org c | 2 org c | 3 t c r | 4 t c r | 5 t | 6 t | 7 c tid | 8 c | 9 c | 10 c
+             | 11 p | 12 p | 13 p sub t | 14 p sub t | 15 p sub c tid
 -/
 open Authz
 
@@ -55,7 +57,10 @@ def state : Parser State := do
   let rs ← many (← nat) (do let u ← nat; let c ← nat; let r ← nat; pure (u, c, r))
   let ts ← many (← nat) token
   let ps ← many (← nat) nat
-  pure { users := us, orgApps := as, appRoles := rs, tokens := ts, apps := ps }
+  let vs ← many (← nat) nat
+  let ls ← many (← nat) (do let p ← nat; let sub ← nat; let u ← nat; pure (⟨p, sub, u⟩ : Link))
+  pure { users := us, orgApps := as, appRoles := rs, tokens := ts, apps := ps,
+         providers := vs, links := ls }
 
 def action : Parser Action := do
   match (← nat) with
@@ -70,6 +75,11 @@ def action : Parser Action := do
   | 8 => do pure (.registerApp (← nat))
   | 9 => do pure (.retireApp (← nat))
   | 10 => do pure (.updateApp (← nat))
+  | 11 => do pure (.registerProvider (← nat))
+  | 12 => do pure (.retireProvider (← nat))
+  | 13 => do let p ← nat; let sub ← nat; let t ← nat; pure (.linkIdentity p sub t)
+  | 14 => do let p ← nat; let sub ← nat; let t ← nat; pure (.unlinkIdentity p sub t)
+  | 15 => do let p ← nat; let sub ← nat; let c ← nat; let tid ← nat; pure (.externalLogin p sub c tid)
   | k => throw s!"unknown action {k}"
 
 def policyOf (tu to tr tp : Nat) : Policy
@@ -88,6 +98,8 @@ def serState (s : State) : List Nat :=
   ++ [s.appRoles.length] ++ (s.appRoles.flatMap fun x => [x.1, x.2.1, x.2.2])
   ++ [s.tokens.length] ++ (s.tokens.flatMap fun k => [k.id, k.user, k.client, k.ranks.length] ++ k.ranks)
   ++ [s.apps.length] ++ s.apps
+  ++ [s.providers.length] ++ s.providers
+  ++ [s.links.length] ++ (s.links.flatMap fun l => [l.provider, l.subject, l.user])
 
 def oneCase : Parser String := do
   let tu ← nat

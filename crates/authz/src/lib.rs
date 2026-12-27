@@ -15,6 +15,9 @@
 pub type OrgId = u64;
 pub type UserId = u64;
 pub type ClientId = u64;
+pub type ProviderId = u64;
+/// A subject at an external provider. The server numbers each `(provider, sub)` it sees.
+pub type Subject = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -49,6 +52,15 @@ pub struct Token {
     pub ranks: Vec<u64>,
 }
 
+/// External identity `(provider, subject)` linked to account `user`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Link {
+    pub provider: ProviderId,
+    pub subject: Subject,
+    pub user: UserId,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct State {
@@ -61,6 +73,12 @@ pub struct State {
     /// Registered applications.
     #[cfg_attr(feature = "serde", serde(default))]
     pub apps: Vec<ClientId>,
+    /// Registered external identity providers.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub providers: Vec<ProviderId>,
+    /// Linked external identities.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub links: Vec<Link>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +127,32 @@ pub enum Action {
     UpdateApp {
         client: ClientId,
     },
+    RegisterProvider {
+        provider: ProviderId,
+    },
+    /// Retire a provider: its links go with it.
+    RetireProvider {
+        provider: ProviderId,
+    },
+    /// Link `(provider, subject)` to account `target`. The proof that the person controls
+    /// the external identity (a verified ID token) is the server's, outside the model.
+    LinkIdentity {
+        provider: ProviderId,
+        subject: Subject,
+        target: UserId,
+    },
+    UnlinkIdentity {
+        provider: ProviderId,
+        subject: Subject,
+        target: UserId,
+    },
+    /// The acting account signs in to `client` through its linked identity.
+    ExternalLogin {
+        provider: ProviderId,
+        subject: Subject,
+        client: ClientId,
+        token_id: u64,
+    },
 }
 
 /// Which account levels hold which permission. Every proved property holds for every policy.
@@ -129,10 +173,15 @@ pub fn required(act: &Action) -> Option<Perm> {
         }
         Action::EnableApp { .. } | Action::DisableApp { .. } => Some(Perm::ManageOrgApps),
         Action::GrantRole { .. } | Action::RevokeRole { .. } => Some(Perm::ManageAppRoles),
-        Action::Login { .. } => None,
-        Action::RegisterApp { .. } | Action::RetireApp { .. } | Action::UpdateApp { .. } => {
-            Some(Perm::ManageApps)
-        }
+        Action::Login { .. }
+        | Action::LinkIdentity { .. }
+        | Action::UnlinkIdentity { .. }
+        | Action::ExternalLogin { .. } => None,
+        Action::RegisterApp { .. }
+        | Action::RetireApp { .. }
+        | Action::UpdateApp { .. }
+        | Action::RegisterProvider { .. }
+        | Action::RetireProvider { .. } => Some(Perm::ManageApps),
     }
 }
 
@@ -177,6 +226,26 @@ fn manages_all(s: &State, a: &User, t: UserId) -> bool {
     s.users
         .iter()
         .all(|v| v.id != t || (covers(a, v.scope) && a.level <= v.level))
+}
+
+fn provider_ok(s: &State, p: ProviderId) -> bool {
+    s.providers.contains(&p)
+}
+
+/// Some account carries `(p, sub)`.
+fn linked(s: &State, p: ProviderId, sub: Subject) -> bool {
+    s.links.iter().any(|l| l.provider == p && l.subject == sub)
+}
+
+/// `a` may act on the external identities of account `t`: itself, or an account it
+/// manages when it manages users.
+fn may_link(p: &impl Policy, s: &State, a: &User, t: UserId) -> bool {
+    t == a.id || (p.allows(a.level, Perm::ManageUsers) && manages_all(s, a, t))
+}
+
+/// The acting account is a real, consistent account.
+fn present(s: &State, a: &User) -> bool {
+    s.users.contains(a) && s.users.iter().all(|v| v.id != a.id || v == a)
 }
 
 fn exists(s: &State, t: UserId) -> bool {
@@ -258,6 +327,54 @@ pub fn authorize(p: &impl Policy, s: &State, a: &User, act: &Action) -> bool {
         Action::RetireApp { client } | Action::UpdateApp { client } => {
             p.allows(a.level, Perm::ManageApps) && is_central(a) && registered(s, client)
         }
+        Action::RegisterProvider { provider } => {
+            p.allows(a.level, Perm::ManageApps) && is_central(a) && !provider_ok(s, provider)
+        }
+        Action::RetireProvider { provider } => {
+            p.allows(a.level, Perm::ManageApps) && is_central(a) && provider_ok(s, provider)
+        }
+        Action::LinkIdentity {
+            provider,
+            subject,
+            target,
+        } => {
+            present(s, a)
+                && provider_ok(s, provider)
+                && !linked(s, provider, subject)
+                && exists(s, target)
+                && may_link(p, s, a, target)
+        }
+        Action::UnlinkIdentity {
+            provider,
+            subject,
+            target,
+        } => {
+            present(s, a)
+                && s.links.contains(&Link {
+                    provider,
+                    subject,
+                    user: target,
+                })
+                && may_link(p, s, a, target)
+        }
+        Action::ExternalLogin {
+            provider,
+            subject,
+            client,
+            token_id,
+        } => {
+            s.users.contains(a)
+                && s.users.iter().all(|v| v.id != a.id || v == a)
+                && client_ok(s, a, client)
+                && s.tokens.iter().all(|k| k.id != token_id)
+                && registered(s, client)
+                && provider_ok(s, provider)
+                && s.links.contains(&Link {
+                    provider,
+                    subject,
+                    user: a.id,
+                })
+        }
     }
 }
 
@@ -282,6 +399,7 @@ pub fn step(s: &State, a: &User, act: &Action) -> State {
             n.users.retain(|v| v.id != target);
             n.app_roles.retain(|x| x.0 != target);
             n.tokens.retain(|k| k.user != target);
+            n.links.retain(|l| l.user != target);
         }
         Action::RevokeTokens { target } => n.tokens.retain(|k| k.user != target),
         Action::Login { client, token_id } => n.tokens.insert(
@@ -301,6 +419,46 @@ pub fn step(s: &State, a: &User, act: &Action) -> State {
             n.tokens.retain(|k| k.client != client);
         }
         Action::UpdateApp { .. } => {}
+        Action::RegisterProvider { provider } => n.providers.insert(0, provider),
+        Action::RetireProvider { provider } => {
+            n.providers.retain(|x| *x != provider);
+            n.links.retain(|l| l.provider != provider);
+        }
+        Action::LinkIdentity {
+            provider,
+            subject,
+            target,
+        } => n.links.insert(
+            0,
+            Link {
+                provider,
+                subject,
+                user: target,
+            },
+        ),
+        Action::UnlinkIdentity {
+            provider,
+            subject,
+            target,
+        } => {
+            let k = Link {
+                provider,
+                subject,
+                user: target,
+            };
+            n.links.retain(|l| *l != k)
+        }
+        Action::ExternalLogin {
+            client, token_id, ..
+        } => n.tokens.insert(
+            0,
+            Token {
+                id: token_id,
+                user: a.id,
+                client,
+                ranks: claims(s, a, client),
+            },
+        ),
     }
     n
 }
@@ -358,6 +516,8 @@ mod tests {
             app_roles: vec![(2, 100, 3), (4, 100, 1), (3, 100, 2)],
             tokens: vec![],
             apps: vec![100, 101],
+            providers: vec![],
+            links: vec![],
         }
     }
 
@@ -679,5 +839,90 @@ mod tests {
         let s3 = step(&s1, &ORG_ADMIN, &RevokeTokens { target: 4 });
         assert!(s3.tokens.is_empty());
         assert!(s3.users.contains(&EMPLOYEE));
+    }
+
+    /// The social sign-in examples of `proofs/Authz/Examples.lean`.
+    #[test]
+    fn social_sign_in() {
+        let s1 = State {
+            providers: vec![50],
+            links: vec![Link {
+                provider: 50,
+                subject: 7001,
+                user: 1,
+            }],
+            ..s0()
+        };
+        let link = |subject, target| LinkIdentity {
+            provider: 50,
+            subject,
+            target,
+        };
+        for (a, act) in [
+            (ORG_ADMIN, link(7002, 1)),
+            (ORG_ADMIN, link(7002, 3)),
+            (EMPLOYEE, link(7002, 2)),
+            (EMPLOYEE, link(7001, 4)),
+            (
+                ORG_ADMIN,
+                UnlinkIdentity {
+                    provider: 50,
+                    subject: 7001,
+                    target: 1,
+                },
+            ),
+            (
+                ORG_ADMIN,
+                ExternalLogin {
+                    provider: 50,
+                    subject: 7001,
+                    client: 100,
+                    token_id: 1,
+                },
+            ),
+            (ORG_ADMIN, RegisterProvider { provider: 51 }),
+            (
+                EMPLOYEE,
+                LinkIdentity {
+                    provider: 51,
+                    subject: 7002,
+                    target: 4,
+                },
+            ),
+        ] {
+            assert!(!authorize(&policy, &s1, &a, &act), "{a:?} {act:?}");
+        }
+        assert!(authorize(&policy, &s1, &EMPLOYEE, &link(7002, 4)));
+        assert!(authorize(&policy, &s1, &ORG_ADMIN, &link(7002, 4)));
+        let s = step(&s1, &EMPLOYEE, &link(7002, 4));
+        let login = ExternalLogin {
+            provider: 50,
+            subject: 7002,
+            client: 100,
+            token_id: 1,
+        };
+        assert!(authorize(&policy, &s, &EMPLOYEE, &login));
+        assert_eq!(
+            step(&s, &EMPLOYEE, &login).tokens,
+            vec![Token {
+                id: 1,
+                user: 4,
+                client: 100,
+                ranks: vec![1]
+            }]
+        );
+        assert_eq!(
+            step(&s, &ORG_ADMIN, &DeleteUser { target: 4 }).links,
+            vec![Link {
+                provider: 50,
+                subject: 7001,
+                user: 1
+            }]
+        );
+        assert!(
+            step(&s1, &OPERATOR, &RetireProvider { provider: 50 })
+                .links
+                .is_empty()
+        );
     }
 }

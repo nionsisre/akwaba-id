@@ -56,6 +56,8 @@ theorem default_deny (P : Policy) (s : State) (a : User) (act : Action) (p : Per
   · exact h.1.1
   · exact h.1.1
   · exact h.1.1
+  · exact h.1.1
+  · exact h.1.1
 
 theorem invite_confined {P : Policy} {s : State} {a : User} {o : OrgId}
     {id : UserId} {sc : Scope} {lvl : Nat} (h : a.scope = .org o)
@@ -141,6 +143,19 @@ theorem login_spec {P : Policy} {s : State} {a : User} {c : ClientId} {tid : Nat
   refine ⟨of_decide_eq_true hA.1.1.1.1, ?_, hA.1.1.2⟩
   intro v hv hvid
   have hx := (List.all_eq_true.mp hA.1.1.1.2) v hv
+  rw [Bool.or_eq_true] at hx
+  rcases hx with hx | hx
+  · simp [hvid] at hx
+  · exact of_decide_eq_true hx
+
+theorem externalLogin_spec {P : Policy} {s : State} {a : User} {p : ProviderId} {sub : Subject}
+    {c : ClientId} {tid : Nat} (hA : authorize P s a (.externalLogin p sub c tid) = true) :
+    a ∈ s.users ∧ (∀ v ∈ s.users, v.id = a.id → v = a) ∧ clientOk s a c = true ∧
+      (⟨p, sub, a.id⟩ : Link) ∈ s.links := by
+  simp only [authorize, Bool.and_eq_true] at hA
+  refine ⟨of_decide_eq_true hA.1.1.1.1.1.1, ?_, hA.1.1.1.1.2, of_decide_eq_true hA.2⟩
+  intro v hv hvid
+  have hx := (List.all_eq_true.mp hA.1.1.1.1.1.2) v hv
   rw [Bool.or_eq_true] at hx
   rcases hx with hx | hx
   · simp [hvid] at hx
@@ -326,6 +341,12 @@ theorem tokens_step {P : Policy} {s : State} {a : User} {o : OrgId} {act : Actio
     have ha : a.id ≠ u.id := by
       intro e
       have := (login_spec hA).2.1 u hu e.symm
+      exact hne (this ▸ h)
+    simp [step, ha]
+  | externalLogin p sub c tid =>
+    have ha : a.id ≠ u.id := by
+      intro e
+      have := (externalLogin_spec hA).2.1 u hu e.symm
       exact hne (this ▸ h)
     simp [step, ha]
   | registerApp c => simp [authorize, isCentral_org h] at hA

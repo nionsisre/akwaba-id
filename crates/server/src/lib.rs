@@ -2767,13 +2767,19 @@ async fn admin_action(
     let Ok(act) = serde_json::from_slice::<Action>(&body) else {
         return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    // Sign-in is not administration; applications carry settings, see `/admin/apps`.
+    // Sign-in is not administration; applications and providers carry settings, see
+    // `/admin/apps`; an external identity is linked only by the sign-in flow, where the
+    // person proves that they control it.
     if matches!(
         act,
         Action::Login { .. }
+            | Action::ExternalLogin { .. }
             | Action::RegisterApp { .. }
             | Action::RetireApp { .. }
             | Action::UpdateApp { .. }
+            | Action::RegisterProvider { .. }
+            | Action::RetireProvider { .. }
+            | Action::LinkIdentity { .. }
     ) {
         return admin_error(StatusCode::BAD_REQUEST, "invalid_request");
     }

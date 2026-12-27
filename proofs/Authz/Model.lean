@@ -14,12 +14,19 @@ Conventions
   holds for every policy.
 * Applications are registered by the operator (`apps`); an organization enables
   registered ones, and accounts sign in only to registered ones.
+* External identity providers (social sign-in) are registered by the operator
+  (`providers`). An external identity, a subject at a provider, is linked to at most
+  one account (`links`), by that account itself or by an administrator who manages
+  it; signing in through a provider opens only the linked account.
 -/
 namespace Authz
 
 abbrev OrgId := Nat
 abbrev UserId := Nat
 abbrev ClientId := Nat
+abbrev ProviderId := Nat
+/-- A subject identifier at an external provider (the provider's `sub`). -/
+abbrev Subject := Nat
 
 inductive Scope where
   | central
@@ -49,6 +56,13 @@ structure Token where
   ranks  : List Nat
   deriving DecidableEq, Repr
 
+/-- External identity `(provider, subject)` linked to account `user`. -/
+structure Link where
+  provider : ProviderId
+  subject  : Subject
+  user     : UserId
+  deriving DecidableEq, Repr
+
 structure State where
   users    : List User
   /-- `(o, c)`: application `c` is enabled for organization `o`. -/
@@ -59,6 +73,10 @@ structure State where
   tokens   : List Token := []
   /-- Registered applications. -/
   apps     : List ClientId := []
+  /-- Registered external identity providers. -/
+  providers : List ProviderId := []
+  /-- Linked external identities. -/
+  links    : List Link := []
 
 inductive Action where
   | invite     (id : UserId) (scope : Scope) (level : Nat)
@@ -79,6 +97,17 @@ inductive Action where
   /-- Change a registered application's settings (addresses, credentials), which live
   outside the model: the model only decides who may. -/
   | updateApp (c : ClientId)
+  /-- Register an external identity provider. -/
+  | registerProvider (p : ProviderId)
+  /-- Retire a provider: its links go with it. -/
+  | retireProvider (p : ProviderId)
+  /-- Link the external identity `(p, sub)` to account `target`. The proof that the
+  person controls `(p, sub)` (a verified ID token) lives outside the model. -/
+  | linkIdentity (p : ProviderId) (sub : Subject) (target : UserId)
+  /-- Remove the link of `(p, sub)` to account `target`. -/
+  | unlinkIdentity (p : ProviderId) (sub : Subject) (target : UserId)
+  /-- The acting account signs in to `c` through its linked identity `(p, sub)`. -/
+  | externalLogin (p : ProviderId) (sub : Subject) (c : ClientId) (tid : Nat)
 
 /-- The administrative permission an action requires (`none`: signing in, which needs
 no administrative permission but has its own conditions). -/
@@ -94,6 +123,11 @@ def required : Action → Option Perm
   | .registerApp ..  => some .manageApps
   | .retireApp ..    => some .manageApps
   | .updateApp ..    => some .manageApps
+  | .registerProvider .. => some .manageApps
+  | .retireProvider ..   => some .manageApps
+  | .linkIdentity ..     => none
+  | .unlinkIdentity ..   => none
+  | .externalLogin ..    => none
 
 def isCentral (a : User) : Bool :=
   match a.scope with
@@ -122,9 +156,25 @@ def clientOk (s : State) (v : User) (c : ClientId) : Bool :=
 def maxRank (s : State) (uid : UserId) (c : ClientId) : Nat :=
   s.appRoles.foldr (fun r m => if r.1 = uid ∧ r.2.1 = c then max r.2.2 m else m) 0
 
+def providerOk (s : State) (p : ProviderId) : Bool :=
+  decide (p ∈ s.providers)
+
+/-- Some account carries `(p, sub)`. -/
+def linked (s : State) (p : ProviderId) (sub : Subject) : Bool :=
+  s.links.any (fun l => l.provider == p && l.subject == sub)
+
 /-- Every account carrying identifier `t` is covered by `a` and not more powerful than `a`. -/
 def managesAll (s : State) (a : User) (t : UserId) : Bool :=
   s.users.all (fun v => v.id != t || (covers a v.scope && decide (a.level ≤ v.level)))
+
+/-- `a` may act on the external identities of account `t`: `t` is `a` itself, or `a`
+manages users and manages every account carrying `t`. -/
+def mayLink (P : Policy) (s : State) (a : User) (t : UserId) : Bool :=
+  decide (t = a.id) || (P a.level .manageUsers && managesAll s a t)
+
+/-- The acting account is a real, consistent account (as for `login`). -/
+def present (s : State) (a : User) : Bool :=
+  decide (a ∈ s.users) && s.users.all (fun v => v.id != a.id || decide (v = a))
 
 /-- Role ranks put in a token issued to account `u` for application `c`. -/
 def claims (s : State) (u : User) (c : ClientId) : List Nat :=
@@ -156,12 +206,25 @@ def authorize (P : Policy) (s : State) (a : User) : Action → Bool
   | .login c tid =>
       decide (a ∈ s.users) && s.users.all (fun v => v.id != a.id || decide (v = a))
         && clientOk s a c && s.tokens.all (fun k => k.id != tid) && registered s c
+  | .externalLogin p sub c tid =>
+      decide (a ∈ s.users) && s.users.all (fun v => v.id != a.id || decide (v = a))
+        && clientOk s a c && s.tokens.all (fun k => k.id != tid) && registered s c
+        && providerOk s p && decide (⟨p, sub, a.id⟩ ∈ s.links)
   | .registerApp c =>
       P a.level .manageApps && isCentral a && !registered s c
   | .retireApp c =>
       P a.level .manageApps && isCentral a && registered s c
   | .updateApp c =>
       P a.level .manageApps && isCentral a && registered s c
+  | .registerProvider p =>
+      P a.level .manageApps && isCentral a && !providerOk s p
+  | .retireProvider p =>
+      P a.level .manageApps && isCentral a && providerOk s p
+  | .linkIdentity p sub t =>
+      present s a && providerOk s p && !linked s p sub
+        && s.users.any (fun v => v.id == t) && mayLink P s a t
+  | .unlinkIdentity p sub t =>
+      present s a && decide (⟨p, sub, t⟩ ∈ s.links) && mayLink P s a t
 
 def step (s : State) (a : User) : Action → State
   | .invite id sc lvl => { s with users := ⟨id, sc, lvl⟩ :: s.users }
@@ -171,7 +234,8 @@ def step (s : State) (a : User) : Action → State
   | .revokeRole t c r => { s with appRoles := s.appRoles.filter (fun x => x != (t, c, r)) }
   | .deleteUser t     => { s with users    := s.users.filter (fun v => v.id != t),
                                   appRoles := s.appRoles.filter (fun x => x.1 != t),
-                                  tokens   := s.tokens.filter (fun k => k.user != t) }
+                                  tokens   := s.tokens.filter (fun k => k.user != t),
+                                  links    := s.links.filter (fun l => l.user != t) }
   | .revokeTokens t   => { s with tokens := s.tokens.filter (fun k => k.user != t) }
   | .login c tid      => { s with tokens := ⟨tid, a.id, c, claims s a c⟩ :: s.tokens }
   | .registerApp c    => { s with apps := c :: s.apps }
@@ -180,6 +244,12 @@ def step (s : State) (a : User) : Action → State
                                   appRoles := s.appRoles.filter (fun x => x.2.1 != c),
                                   tokens   := s.tokens.filter (fun k => k.client != c) }
   | .updateApp _      => s
+  | .registerProvider p => { s with providers := p :: s.providers }
+  | .retireProvider p   => { s with providers := s.providers.filter (fun x => x != p),
+                                    links     := s.links.filter (fun l => l.provider != p) }
+  | .linkIdentity p sub t => { s with links := ⟨p, sub, t⟩ :: s.links }
+  | .unlinkIdentity p sub t => { s with links := s.links.filter (fun l => l != ⟨p, sub, t⟩) }
+  | .externalLogin _ _ c tid => { s with tokens := ⟨tid, a.id, c, claims s a c⟩ :: s.tokens }
 
 /-- Run a trace of requests; stop at the first refusal. -/
 def run (P : Policy) : State → List (User × Action) → Option State

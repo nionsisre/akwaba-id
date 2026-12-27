@@ -76,12 +76,30 @@ fn gen_case(r: &mut Rng) -> ([u64; 4], State, User, Action) {
     } else {
         (0..r.below(3)).map(|_| r.below(3)).collect()
     };
+    // Providers 0 and 1 registered in most cases; links on small subjects, so that a
+    // linked identity, a free one and the actor's own links all come up.
+    let providers = if r.below(10) < 7 {
+        vec![0, 1]
+    } else {
+        (0..r.below(3)).map(|_| r.below(3)).collect()
+    };
     let actor = if !users.is_empty() && r.below(10) < 7 {
         users[r.below(users.len() as u64) as usize]
     } else {
         user(r)
     };
-    let act = match r.below(11) {
+    let links = (0..r.below(4))
+        .map(|_| Link {
+            provider: r.below(3),
+            subject: r.below(3),
+            user: if r.below(2) == 0 {
+                actor.id
+            } else {
+                r.below(6)
+            },
+        })
+        .collect();
+    let act = match r.below(16) {
         0 => Action::Invite {
             id: r.below(7),
             scope: scope(r),
@@ -113,7 +131,37 @@ fn gen_case(r: &mut Rng) -> ([u64; 4], State, User, Action) {
         },
         8 => Action::RegisterApp { client: r.below(4) },
         9 => Action::RetireApp { client: r.below(4) },
-        _ => Action::UpdateApp { client: r.below(4) },
+        10 => Action::UpdateApp { client: r.below(4) },
+        11 => Action::RegisterProvider {
+            provider: r.below(3),
+        },
+        12 => Action::RetireProvider {
+            provider: r.below(3),
+        },
+        13 => Action::LinkIdentity {
+            provider: r.below(3),
+            subject: r.below(3),
+            target: if r.below(2) == 0 {
+                actor.id
+            } else {
+                r.below(6)
+            },
+        },
+        14 => Action::UnlinkIdentity {
+            provider: r.below(3),
+            subject: r.below(3),
+            target: if r.below(2) == 0 {
+                actor.id
+            } else {
+                r.below(6)
+            },
+        },
+        _ => Action::ExternalLogin {
+            provider: r.below(3),
+            subject: r.below(3),
+            client: r.below(3),
+            token_id: r.below(5),
+        },
     };
     (
         thr,
@@ -123,6 +171,8 @@ fn gen_case(r: &mut Rng) -> ([u64; 4], State, User, Action) {
             app_roles,
             tokens,
             apps,
+            providers,
+            links,
         },
         actor,
         act,
@@ -156,6 +206,12 @@ fn ser_state(s: &State, o: &mut Vec<u64>) {
     }
     o.push(s.apps.len() as u64);
     o.extend(&s.apps);
+    o.push(s.providers.len() as u64);
+    o.extend(&s.providers);
+    o.push(s.links.len() as u64);
+    s.links
+        .iter()
+        .for_each(|l| o.extend([l.provider, l.subject, l.user]));
 }
 
 fn ser_action(a: &Action, o: &mut Vec<u64>) {
@@ -183,6 +239,24 @@ fn ser_action(a: &Action, o: &mut Vec<u64>) {
         Action::RegisterApp { client } => o.extend([8, client]),
         Action::RetireApp { client } => o.extend([9, client]),
         Action::UpdateApp { client } => o.extend([10, client]),
+        Action::RegisterProvider { provider } => o.extend([11, provider]),
+        Action::RetireProvider { provider } => o.extend([12, provider]),
+        Action::LinkIdentity {
+            provider,
+            subject,
+            target,
+        } => o.extend([13, provider, subject, target]),
+        Action::UnlinkIdentity {
+            provider,
+            subject,
+            target,
+        } => o.extend([14, provider, subject, target]),
+        Action::ExternalLogin {
+            provider,
+            subject,
+            client,
+            token_id,
+        } => o.extend([15, provider, subject, client, token_id]),
     }
 }
 
