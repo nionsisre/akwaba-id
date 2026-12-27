@@ -3644,14 +3644,14 @@ fn upstream_redirect_uri(app: &App) -> String {
     format!("{}/upstream/callback", app.issuer())
 }
 
-/// The providers offered on the sign-in page: `(short name, label)`.
+/// The providers offered on the sign-in page: `(short name, label)`. From the
+/// configuration alone, whose providers are all registered at startup: the page is
+/// also drawn while a transaction holds the state's lock.
 fn offered_providers(app: &App) -> Vec<(String, String)> {
-    let g = app.lock();
     app.0
         .cfg
         .providers
         .iter()
-        .filter(|p| g.mem.model.providers.contains(&p.num))
         .map(|p| (p.name.clone(), p.label.clone()))
         .collect()
 }
