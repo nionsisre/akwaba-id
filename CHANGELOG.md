@@ -8,6 +8,12 @@ new major version.
 
 ## [Unreleased]
 
+### Tests
+
+- The LDAP client over TLS, against OpenLDAP with a test authority: LDAPS and StartTLS
+  work; an unknown authority, or an address the certificate does not name, is an error,
+  never an accepted password.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added
