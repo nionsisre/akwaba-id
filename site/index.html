@@ -127,11 +127,11 @@ footer a { color: var(--ink-2); }
       <a class="btn ghost" href="https://github.com/nionsisre/akwaba-id">Source on GitHub</a>
     </div>
     <ul class="facts">
-      <li><b>29</b> theorems, no <code>sorry</code></li>
+      <li><b>47</b> theorems, no <code>sorry</code></li>
       <li><b>OpenID</b> conformance: Basic and Config OP</li>
       <li><b>One</b> binary, one SQLite file</li>
       <li><b>Apache</b> 2.0</li>
-      <li><b>crates.io</b> and <b>ghcr.io</b> 1.0.1</li>
+      <li><b>crates.io</b> and <b>ghcr.io</b> 1.1.0</li>
     </ul>
   </div>
 </div>
@@ -181,7 +181,7 @@ footer a { color: var(--ink-2); }
       <div class="card"><h3>Two-step sign-in</h3><p>Authenticator apps (TOTP) with secrets encrypted under a vault-sealed key, single-use codes and recovery codes.</p></div>
       <div class="card"><h3>Multi-tenancy</h3><p>Organizations, account levels, per-application role ranks and applications enabled per organization, all decided by the model.</p></div>
       <div class="card"><h3>Post-quantum ready</h3><p>Sign with EdDSA, ES256, RS256 or ML-DSA (FIPS 204); hybrid X25519MLKEM768 key exchange for outgoing connections.</p></div>
-      <div class="card"><h3>Single sign-on</h3><p>Browser sessions, <code>prompt</code> and <code>max_age</code>, RP-initiated logout, consent remembered and withdrawable per application.</p></div>
+      <div class="card"><h3>Single sign-on</h3><p>Sign-in through Google, Microsoft or any OpenID Connect provider, linked by the account holder and proved free of takeover; browser sessions, <code>prompt</code> and <code>max_age</code>, RP-initiated logout, consent remembered and withdrawable per application.</p></div>
       <div class="card"><h3>Secrets at rest</h3><p>A built-in vault: XChaCha20-Poly1305 envelopes, Argon2id passphrase slots, keys bound to their purpose.</p></div>
       <div class="card"><h3>Operations</h3><p><code>/health</code>, Prometheus metrics, JSON access logs without identifiers, rate limits, online verified backups.</p></div>
     </div>
@@ -212,7 +212,7 @@ akwaba-id gen-key signing.key
 printf %s 'choose a long password' \
   | akwaba-id hash-password
 curl -fsSLO https://raw.githubusercontent.com/\
-nionsisre/akwaba-id/v1.0.1/examples/config.json
+nionsisre/akwaba-id/v1.1.0/examples/config.json
 <span class="c"># paste the hash into "password_hash"</span>
 akwaba-id run config.json</code></pre>
       </div>

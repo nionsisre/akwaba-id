@@ -8,6 +8,8 @@ new major version.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-27
+
 ### Added
 
 - Sign-in through external OpenID Connect providers (Google, Microsoft Entra ID, GitLab,

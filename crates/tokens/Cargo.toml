@@ -1,6 +1,6 @@
 [package]
 name = "akwaba-id-tokens"
-description = "Signed tokens (EdDSA, ES256, ML-DSA), key rotation, JWKS and OpenID discovery document"
+description = "Signed tokens (EdDSA, ES256, RS256, ML-DSA), key rotation, JWKS, OpenID discovery document, verification of external providers' ID tokens"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

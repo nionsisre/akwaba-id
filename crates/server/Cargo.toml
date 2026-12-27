@@ -1,6 +1,6 @@
 [package]
 name = "akwaba-id-server"
-description = "HTTP server of the OpenID Connect provider: authorization code flow with PKCE, token endpoint with refresh token rotation, userinfo, revocation, JWKS and discovery"
+description = "HTTP server of the OpenID Connect provider: authorization code flow with PKCE, token endpoint with refresh token rotation, userinfo, revocation, JWKS and discovery, sign-in through linked external OpenID Connect providers"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -11,9 +11,9 @@ categories = ["authentication", "web-programming::http-server", "command-line-ut
 readme = "../../README.md"
 
 [dependencies]
-akwaba-id-authz = { path = "../authz", version = "1.0.1", features = ["serde"] }
-akwaba-id-oidc = { path = "../oidc-core", version = "1.0.1" }
-akwaba-id-tokens = { path = "../tokens", version = "1.0.1" }
+akwaba-id-authz = { path = "../authz", version = "1.1.0", features = ["serde"] }
+akwaba-id-oidc = { path = "../oidc-core", version = "1.1.0" }
+akwaba-id-tokens = { path = "../tokens", version = "1.1.0" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 argon2 = "0.6"
@@ -39,7 +39,7 @@ qrcode = { version = "0.14", default-features = false }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname"] }
 
 [dev-dependencies]
-akwaba-id-tokens = { path = "../tokens", version = "1.0.1", features = ["soft-authenticator"] }
+akwaba-id-tokens = { path = "../tokens", version = "1.1.0", features = ["soft-authenticator"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 getrandom = "0.4"

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, social-login]
+    branches: [main]
   pull_request:
 
 permissions:
