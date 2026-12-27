@@ -51,6 +51,8 @@ jobs:
           printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > ext
           openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
             -extfile ext -out server.crt
+          # Otherwise the container spends minutes generating its own.
+          openssl dhparam -dsaparam -out dhparam.pem 2048
           chmod 644 ./*
           echo "AKWABA_TEST_LDAP_CA=$d/ca.crt" >> "$GITHUB_ENV"
       - name: Start OpenLDAP and load the test entries
@@ -62,8 +64,9 @@ jobs:
             -v "$RUNNER_TEMP/ldap-certs:/container/service/slapd/assets/certs" \
             osixia/openldap:1.5.0 --copy-service
           sudo apt-get update -qq && sudo apt-get install -y -qq ldap-utils
-          for i in $(seq 1 30); do
-            ldapsearch -x -H ldap://127.0.0.1 -D cn=admin,dc=example,dc=org -w 'admin directory pass' -b dc=example,dc=org -s base >/dev/null 2>&1 && break
+          # Ready once TLS is configured, the last step of its start.
+          for i in $(seq 1 60); do
+            LDAPTLS_CACERT=$AKWABA_TEST_LDAP_CA ldapsearch -x -H ldaps://localhost -D cn=admin,dc=example,dc=org -w 'admin directory pass' -b dc=example,dc=org -s base >/dev/null 2>&1 && break
             sleep 2
           done
           ldapadd -x -H ldap://127.0.0.1 -D cn=admin,dc=example,dc=org -w 'admin directory pass' -f crates/server/tests/ldap_fixture.ldif
