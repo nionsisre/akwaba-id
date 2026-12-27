@@ -56,3 +56,32 @@ jobs:
         run: npm ci && npm run build
       - name: Committed assets match the build
         run: git diff --exit-code -- crates/server/assets/console
+
+  container:
+    name: Container image starts and keeps its state
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/Dockerfile -t akwaba-id .
+      - name: Key, password and configuration, as in the README
+        run: |
+          docker volume create akwaba
+          docker run --rm -v akwaba:/var/lib/akwaba-id akwaba-id gen-key /var/lib/akwaba-id/signing.key
+          HASH=$(printf %s 'a long password for the smoke test' | docker run --rm -i akwaba-id hash-password)
+          jq --arg h "$HASH" '.bind = "0.0.0.0:8484"
+            | .signing_key = "/var/lib/akwaba-id/signing.key"
+            | .database = "/var/lib/akwaba-id/akwaba-id.sqlite"
+            | .accounts[0].password_hash = $h' examples/config.json > config.json
+      - name: Start read-only, answer, restart with the same state
+        run: |
+          start() {
+            docker run -d --name akwaba --read-only -p 8484:8484 -v akwaba:/var/lib/akwaba-id \
+              -v "$PWD/config.json:/etc/akwaba-id/config.json:ro" akwaba-id
+            for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8484/health && return 0; sleep 1; done
+            docker logs akwaba; return 1
+          }
+          start
+          curl -fsS http://127.0.0.1:8484/.well-known/openid-configuration | jq -e '.issuer == "http://127.0.0.1:8484"'
+          docker rm -f akwaba
+          start
+          docker run --rm -v akwaba:/data busybox ls -l /data | tee /dev/stderr | grep -q akwaba-id.sqlite
