@@ -14,14 +14,14 @@ dependencies = [
 
 [[package]]
 name = "akwaba-id-authz"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "akwaba-id-oidc"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "akwaba-id-server"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "akwaba-id-authz",
  "akwaba-id-oidc",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "akwaba-id-tokens"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64",

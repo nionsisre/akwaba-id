@@ -2,10 +2,16 @@
 
 All notable changes to Akwaba ID are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
-[Semantic Versioning](https://semver.org/). Until 1.0, the configuration format and the
-administration API may change between versions.
+[Semantic Versioning](https://semver.org/). From 1.0, the configuration format, the
+administration API, the stored state and the command line change incompatibly only in a
+new major version.
 
 ## [Unreleased]
+
+## [1.0.0] - 2026-12-27
+
+First stable version. It passes the OpenID Foundation's conformance suite for the Basic
+OP and Config OP certification profiles.
 
 ### Added
 
