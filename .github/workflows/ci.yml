@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, saml]
   pull_request:
 
 permissions:
@@ -32,6 +32,19 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: SAML signature checked by xmlsec1
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xmlsec1
+          d=$RUNNER_TEMP/saml && mkdir -p "$d"
+          AKWABA_SAML_OUT=$d cargo test -p akwaba-id-server --test flow saml_sign_in
+          test -s "$d/response.xml"
+          xmlsec1 --verify --id-attr:ID urn:oasis:names:tc:SAML:2.0:assertion:Assertion \
+            --pubkey-cert-pem "$d/cert.pem" "$d/response.xml"
+          # Changed by one character, it must fail.
+          sed 's#>4</saml:NameID>#>5</saml:NameID>#' "$d/response.xml" > "$d/tampered.xml"
+          ! cmp -s "$d/response.xml" "$d/tampered.xml"
+          ! xmlsec1 --verify --id-attr:ID urn:oasis:names:tc:SAML:2.0:assertion:Assertion \
+            --pubkey-cert-pem "$d/cert.pem" "$d/tampered.xml"
       - name: Differential test against the Lean model
         run: AUTHZ_DIFF_CASES=1000000 cargo test --release -p akwaba-id-authz --test differential
 

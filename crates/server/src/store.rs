@@ -256,6 +256,7 @@ mod tests {
                 consent_sid: None,
                 second_factor_for: None,
                 first_factor_external: false,
+                saml: None,
             },
         }
     }

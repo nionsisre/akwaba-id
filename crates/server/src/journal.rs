@@ -42,6 +42,17 @@ pub struct Pending {
     /// Awaiting consent: the session (`sid`) that signed in, which alone may answer.
     #[serde(default)]
     pub consent_sid: Option<String>,
+    /// A SAML request: `client_id` is then the service provider's entity ID and
+    /// `redirect_uri` its Assertion Consumer Service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saml: Option<SamlPending>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamlPending {
+    /// The `ID` of the `AuthnRequest`, answered as `InResponseTo`.
+    pub request_id: String,
+    pub relay_state: Option<String>,
 }
 
 /// A sign-in or linking at an external provider, under way. Keyed by the SHA-256 of

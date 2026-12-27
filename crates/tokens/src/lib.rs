@@ -527,6 +527,38 @@ impl KeySet {
     }
 
     /// Sign with the key of algorithm `alg`: the active key, or one added for ID tokens.
+    /// RSASSA-PKCS1-v1_5 with SHA-256 over `msg` by the RS256 key (`rsa-sha256` of XML
+    /// Signature, for SAML assertions).
+    pub fn rsa_sha256_sign(&self, msg: &[u8]) -> Result<Vec<u8>, String> {
+        let k = self.rsa_key().ok_or("no RS256 key is configured")?;
+        let Signer::Rsa(kp) = &k.signer else {
+            return Err("no RS256 key is configured".into());
+        };
+        let mut sig = vec![0u8; kp.public_modulus_len()];
+        kp.sign(
+            &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+            &aws_lc_rs::rand::SystemRandom::new(),
+            msg,
+            &mut sig,
+        )
+        .map_err(|_| "RSA signing failed".to_owned())?;
+        Ok(sig)
+    }
+
+    /// The RS256 key's modulus (big endian, without leading zero), to match a certificate.
+    pub fn rsa_modulus(&self) -> Option<Vec<u8>> {
+        match &self.rsa_key()?.public {
+            Public::Rsa { n, .. } => URL_SAFE_NO_PAD.decode(n).ok(),
+            _ => None,
+        }
+    }
+
+    fn rsa_key(&self) -> Option<&SignKey> {
+        std::iter::once(&self.active)
+            .chain(self.id_token_keys.iter())
+            .find(|k| k.alg == Alg::RS256)
+    }
+
     pub fn sign_with<C: Serialize>(&self, alg: Alg, claims: &C) -> Result<String, String> {
         let k = std::iter::once(&self.active)
             .chain(self.id_token_keys.iter())

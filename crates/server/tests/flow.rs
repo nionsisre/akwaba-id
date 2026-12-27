@@ -202,6 +202,7 @@ fn config() -> Config {
         upstream: None,
         directories: vec![],
         provision: vec![],
+        saml: None,
         outbox: None,
         totp_key: None,
         metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),
@@ -4515,4 +4516,227 @@ async fn a_github_account_signs_in_only_to_the_account_that_linked_it() {
         github_sign_in(&t, &gh, 4242, true).await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+// ---------------------------------------------------------------- SAML
+
+const SP: &str = "https://sp.example/metadata";
+const ACS: &str = "https://sp.example/acs";
+
+/// A self-signed certificate of the RS256 key of the tests.
+fn saml_cert() -> Vec<u8> {
+    use rcgen::{CertificateParams, KeyPair, PKCS_RSA_SHA256};
+    let der = rustls::pki_types::PrivatePkcs8KeyDer::from(RSA_DER.clone());
+    let kp = KeyPair::from_pkcs8_der_and_sign_algo(&der, &PKCS_RSA_SHA256).unwrap();
+    let cert = CertificateParams::new(vec!["akwaba-test".into()])
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    cert.der().to_vec()
+}
+
+fn setup_saml() -> T {
+    let mut t = setup();
+    let clock = t.clock.clone();
+    let mut m = model();
+    // Organization 7 enabled the SAML application 20.
+    m.org_apps.push((7, 20));
+    t.app = App::open(
+        Config {
+            saml: Some(server::saml::Idp {
+                certificate: saml_cert(),
+                sps: vec![server::saml::Sp {
+                    entity_id: SP.into(),
+                    acs_url: ACS.into(),
+                    num: 20,
+                    name_id: server::saml::NameId::Persistent,
+                }],
+            }),
+            ..config()
+        },
+        server_keys(),
+        m,
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        &t.db,
+    )
+    .unwrap();
+    t.router = server::router(t.app.clone());
+    t
+}
+
+fn authn_request(id: &str, issuer: &str, extra: &str) -> String {
+    format!(
+        r#"<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" Version="2.0" IssueInstant="2030-03-17T17:46:40Z" AssertionConsumerServiceURL="{ACS}"{extra}><saml:Issuer>{issuer}</saml:Issuer></samlp:AuthnRequest>"#
+    )
+}
+
+/// The HTTP-Redirect binding's address for `xml`.
+fn saml_redirect(xml: &str, relay: &str) -> String {
+    use base64::Engine;
+    let raw = miniz_oxide::deflate::compress_to_vec(xml.as_bytes(), 6);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+    let q: String = form_urlencoded::Serializer::new(String::new())
+        .append_pair("SAMLRequest", &b64)
+        .append_pair("RelayState", relay)
+        .finish();
+    format!("/saml/sso?{q}")
+}
+
+/// The `SAMLResponse` of the auto-posting page, decoded.
+fn saml_response_of(r: &Resp) -> String {
+    use base64::Engine;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body
+            .contains(&format!("<form method=\"post\" action=\"{ACS}\">")),
+        "{}",
+        r.body
+    );
+    let v = r
+        .body
+        .split("name=\"SAMLResponse\" value=\"")
+        .nth(1)
+        .unwrap();
+    let v = &v[..v.find('"').unwrap()];
+    String::from_utf8(base64::engine::general_purpose::STANDARD.decode(v).unwrap()).unwrap()
+}
+
+fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
+    let i = s.find(a).unwrap() + a.len();
+    &s[i..i + s[i..].find(b).unwrap()]
+}
+
+#[tokio::test]
+async fn saml_sign_in_answers_a_signed_assertion_to_the_registered_provider_only() {
+    use base64::Engine;
+    let t = setup_saml();
+    // The application is registered in the model from the configuration.
+    assert!(t.app.model().apps.contains(&20));
+    let md = get(&t, "/saml/metadata").await;
+    assert_eq!(md.status, StatusCode::OK);
+    assert!(
+        md.body
+            .contains(&format!("entityID=\"{ISS}/saml/metadata\""))
+    );
+    assert!(md.body.contains(&format!("Location=\"{ISS}/saml/sso\"")));
+
+    // A request of the provider: the sign-in page, then the signed response.
+    let page = get(
+        &t,
+        &saml_redirect(&authn_request("_req1", SP, ""), "back-to-x"),
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let rid = request_id(&page.body);
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &rid),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    let csp = r.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        csp.contains("script-src 'sha256-")
+            && csp.contains("form-action 'self' https://sp.example;"),
+        "{csp}"
+    );
+    assert!(r.body.contains("name=\"RelayState\" value=\"back-to-x\""));
+    let cookie = r
+        .headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with("__Host-akwaba-session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let xml = saml_response_of(&r);
+    assert!(xml.contains("InResponseTo=\"_req1\""));
+    assert!(xml.contains(&format!("Destination=\"{ACS}\"")));
+    assert!(xml.contains(&format!("<saml:Audience>{SP}</saml:Audience>")));
+    assert!(xml.contains(&format!(">{}</saml:NameID>", ALICE.id)));
+    assert!(xml.contains(&format!("Recipient=\"{ACS}\"")));
+
+    // The digest is of the assertion without its signature, as sent.
+    let a0 = xml.find("<saml:Assertion ").unwrap();
+    let a1 = xml.find("</saml:Assertion>").unwrap() + "</saml:Assertion>".len();
+    let assertion = &xml[a0..a1];
+    let s0 = assertion.find("<ds:Signature ").unwrap();
+    let s1 = assertion.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+    let unsigned = format!("{}{}", &assertion[..s0], &assertion[s1..]);
+    let digest = base64::engine::general_purpose::STANDARD.encode(sha2_digest(&unsigned));
+    assert_eq!(between(&xml, "<ds:DigestValue>", "<"), digest);
+    // An independent check of the whole signature (xmlsec1, in CI).
+    if let Ok(dir) = std::env::var("AKWABA_SAML_OUT") {
+        std::fs::write(format!("{dir}/response.xml"), &xml).unwrap();
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(saml_cert())
+        );
+        std::fs::write(format!("{dir}/cert.pem"), pem).unwrap();
+    }
+
+    // Single sign-on: the session answers the next request without a page.
+    let r = get_cookie(
+        &t,
+        &saml_redirect(&authn_request("_req2", SP, ""), "r"),
+        &cookie,
+    )
+    .await;
+    assert!(saml_response_of(&r).contains("InResponseTo=\"_req2\""));
+    // ForceAuthn: the sign-in page again.
+    let r = get_cookie(
+        &t,
+        &saml_redirect(&authn_request("_req3", SP, " ForceAuthn=\"true\""), "r"),
+        &cookie,
+    )
+    .await;
+    assert!(r.body.contains("name=\"password\""), "{}", r.body);
+
+    // Never to another address, never for another provider, never a DTD.
+    let other = authn_request("_req4", SP, "").replace(ACS, "https://evil.example/acs");
+    assert_eq!(
+        get(&t, &saml_redirect(&other, "r")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let unknown = authn_request("_req5", "https://other.example/metadata", "");
+    assert_eq!(
+        get(&t, &saml_redirect(&unknown, "r")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let dtd = format!(
+        "<!DOCTYPE x [<!ENTITY e \"y\">]>{}",
+        authn_request("_req6", SP, "")
+    );
+    assert_eq!(
+        get(&t, &saml_redirect(&dtd, "r")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // The model decides: Bob's organization did not enable the application.
+    let page = get(&t, &saml_redirect(&authn_request("_req7", SP, ""), "r")).await;
+    let rid = request_id(&page.body);
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &rid),
+            ("login", "bob"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(!r.body.contains("SAMLResponse"));
 }

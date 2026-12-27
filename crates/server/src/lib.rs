@@ -30,6 +30,7 @@ pub mod journal;
 pub mod limits;
 pub mod mail;
 pub mod provision;
+pub mod saml;
 pub mod store;
 pub mod totp;
 mod ui;
@@ -140,6 +141,8 @@ pub struct Config {
     pub directories: Vec<Arc<dyn directory::Directory>>,
     /// Accounts and roles created from the groups of those directories.
     pub provision: Vec<provision::Provision>,
+    /// SAML 2.0 identity provider, for the service providers it lists.
+    pub saml: Option<saml::Idp>,
 }
 
 /// The administration API accepts access tokens issued to one registered client, the
@@ -347,6 +350,24 @@ impl App {
         let dummy_hash = hash_password("not a password")?;
         let mut mem = mem;
         let mut store = store;
+        let mut saml_new: Vec<u64> = Vec::new();
+        if let Some(idp) = &cfg.saml {
+            idp.check(&keys)?;
+            for sp in &idp.sps {
+                if mem.apps.values().any(|r| r.num == sp.num)
+                    || cfg.clients.iter().any(|c| c.num == sp.num)
+                {
+                    return Err(format!(
+                        "SAML provider {}: application {} is an OpenID Connect client",
+                        sp.entity_id, sp.num
+                    ));
+                }
+                // Registered in the model at each start, like external providers.
+                if !mem.model.apps.contains(&sp.num) {
+                    saml_new.push(sp.num);
+                }
+            }
+        }
         if !cfg.providers.is_empty() && cfg.upstream.is_none() {
             return Err("external providers need an upstream client".into());
         }
@@ -383,6 +404,13 @@ impl App {
             .collect();
         if !new.is_empty() {
             let ev = Event::ProvidersConfigured(new);
+            if let Some(s) = store.as_mut() {
+                s.append(std::slice::from_ref(&ev))?;
+            }
+            journal::apply(&mut mem, &ev);
+        }
+        if !saml_new.is_empty() {
+            let ev = Event::AppsConfigured(saml_new);
             if let Some(s) = store.as_mut() {
                 s.append(std::slice::from_ref(&ev))?;
             }
@@ -828,6 +856,8 @@ pub fn router(app: App) -> Router {
         )
         .route("/upstream/link", get(upstream_link))
         .route("/upstream/callback", get(upstream_callback))
+        .route("/saml/metadata", get(saml_metadata))
+        .route("/saml/sso", get(saml_sso_get).post(saml_sso_post))
         .route("/reset", get(reset_get).post(reset_post))
         .route("/reset/new", get(reset_new_get).post(reset_new_post))
         .route("/verify-email", get(verify_get).post(verify_post))
@@ -1400,6 +1430,7 @@ fn authorization_request(app: &App, headers: &HeaderMap, p: HashMap<String, Stri
         consent_sid: None,
         second_factor_for: None,
         first_factor_external: false,
+        saml: None,
     };
     // Single sign-on: a live session of an account the model still holds, recent
     // enough for `max_age`, signs in without the form unless `prompt=login`.
@@ -1897,11 +1928,14 @@ fn authorize_decide(
     tx.apply(Event::PendingDrop {
         key: key.to_owned(),
     });
-    let Some(client) = client_in(tx.mem(), &pend.client_id) else {
+    let Some(num) = pending_num(app, tx.mem(), &pend) else {
         return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
     // The model decides: deleted account, application not enabled for the organization.
-    if !login_allowed(&tx.mem().model, &user, client.num) {
+    if !login_allowed(&tx.mem().model, &user, num) {
+        if pend.saml.is_some() {
+            return error_page(StatusCode::FORBIDDEN, lang, Msg::Denied);
+        }
         return redirect_error(
             app,
             &pend.redirect_uri,
@@ -1955,6 +1989,9 @@ fn code_response(
     now: u64,
     consent: Ask,
 ) -> Response {
+    if let Some(sp) = &pend.saml {
+        return saml_respond(app, tx, lang, pend, sp, user, s, now);
+    }
     let Some(client) = client_in(tx.mem(), &pend.client_id) else {
         return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
@@ -2153,6 +2190,191 @@ fn logout(
     };
     clear_session_cookie(&mut r);
     tx.finish(r)
+}
+
+/// The application of a pending sign-in: an OpenID Connect client, or a SAML service
+/// provider.
+fn pending_num(app: &App, m: &Mem, pend: &Pending) -> Option<ClientId> {
+    match &pend.saml {
+        Some(_) => app.0.cfg.saml.as_ref()?.sp(&pend.client_id).map(|s| s.num),
+        None => client_in(m, &pend.client_id).map(|c| c.num),
+    }
+}
+
+// ---------------------------------------------------------------- SAML
+
+/// `GET /saml/metadata`: the identity provider's metadata (its entity ID is this address).
+async fn saml_metadata(State(app): State<App>) -> Response {
+    let Some(idp) = app.0.cfg.saml.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let iss = app.issuer();
+    let xml = saml::metadata(
+        &format!("{iss}/saml/metadata"),
+        &format!("{iss}/saml/sso"),
+        &idp.certificate,
+    );
+    (
+        [(header::CONTENT_TYPE, "application/samlmetadata+xml")],
+        xml,
+    )
+        .into_response()
+}
+
+async fn saml_sso_get(
+    State(app): State<App>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let p = params(q.unwrap_or_default().as_bytes()).unwrap_or_default();
+    saml_sso(&app, &headers, &p, true)
+}
+
+async fn saml_sso_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let p = params(&body).unwrap_or_default();
+    saml_sso(&app, &headers, &p, false)
+}
+
+/// An `AuthnRequest` (HTTP-Redirect: `redirect`, else HTTP-POST): from a service
+/// provider of the configuration, answered at its registered address only.
+fn saml_sso(
+    app: &App,
+    headers: &HeaderMap,
+    p: &HashMap<String, String>,
+    redirect: bool,
+) -> Response {
+    let lang = Lang::negotiate(None, accept_language(headers));
+    let bad = |m| error_page(StatusCode::BAD_REQUEST, lang, m);
+    let Some(idp) = app.0.cfg.saml.as_ref() else {
+        return error_page(StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
+    };
+    let Some(raw) = p.get("SAMLRequest") else {
+        return bad(Msg::InvalidRequest);
+    };
+    let parsed = if redirect {
+        saml::parse_redirect(raw)
+    } else {
+        saml::parse_post(raw)
+    };
+    let Ok(req) = parsed else {
+        return bad(Msg::InvalidRequest);
+    };
+    let Some(sp) = idp.sp(&req.issuer) else {
+        return bad(Msg::UnknownApp);
+    };
+    if req.acs.as_deref().is_some_and(|a| a != sp.acs_url) {
+        return bad(Msg::BadRedirect);
+    }
+    let relay = p.get("RelayState").filter(|r| r.len() <= 1024).cloned();
+    let (Ok(id), now) = (random_token(), app.now()) else {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+    };
+    let mut pk = [0u8; 32];
+    if getrandom::fill(&mut pk).is_err() {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+    }
+    let mut tx = app.tx();
+    tx.apply(Event::Purge { now });
+    let pend = Pending {
+        client_id: sp.entity_id.clone(),
+        redirect_uri: sp.acs_url.clone(),
+        state: None,
+        nonce: None,
+        challenge: None,
+        scope: "openid".into(),
+        expires_at: now + PENDING_TTL,
+        attempts: 0,
+        passkey_challenge: Some(URL_SAFE_NO_PAD.encode(pk)),
+        force_consent: false,
+        consent_sid: None,
+        second_factor_for: None,
+        first_factor_external: false,
+        saml: Some(journal::SamlPending {
+            request_id: req.id,
+            relay_state: relay,
+        }),
+    };
+    // Single sign-on, unless the provider asks for a new sign-in (`ForceAuthn`).
+    let live = session_of(tx.mem(), headers)
+        .and_then(|(_, s)| model_user(tx.mem(), s.user_id).map(|u| (u, s)));
+    if let Some((user, s)) = live.filter(|_| !req.force_authn) {
+        let r = code_response(app, &mut tx, lang, &pend, user, &s, now, Ask::Page);
+        return tx.finish(r);
+    }
+    if req.is_passive {
+        return tx.finish(bad(Msg::Expired));
+    }
+    let page = login_form(app, lang, &pend, &id, None);
+    tx.apply(Event::PendingNew {
+        key: key_of(&id),
+        p: pend,
+    });
+    tx.finish(page)
+}
+
+/// The signed response for `user`, posted to the provider's registered address.
+#[allow(clippy::too_many_arguments)]
+fn saml_respond(
+    app: &App,
+    tx: &mut Tx,
+    lang: Lang,
+    pend: &Pending,
+    sp_req: &journal::SamlPending,
+    user: User,
+    s: &Session,
+    now: u64,
+) -> Response {
+    let Some((idp, sp)) = app
+        .0
+        .cfg
+        .saml
+        .as_ref()
+        .and_then(|i| i.sp(&pend.client_id).map(|sp| (i, sp)))
+    else {
+        return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
+    };
+    // The model decides, as for any sign-in.
+    if !login_allowed(&tx.mem().model, &user, sp.num) {
+        return error_page(StatusCode::FORBIDDEN, lang, Msg::Denied);
+    }
+    let email = tx
+        .mem()
+        .accounts
+        .values()
+        .find(|c| c.user_id == user.id && c.email_verified)
+        .and_then(|c| c.email.clone());
+    let name_id = match sp.name_id {
+        saml::NameId::Persistent => user.id.to_string(),
+        saml::NameId::Email => match &email {
+            Some(e) => e.clone(),
+            None => return error_page(StatusCode::FORBIDDEN, lang, Msg::Denied),
+        },
+    };
+    let entity = format!("{}/saml/metadata", app.issuer());
+    let a = saml::Assertion {
+        idp: &entity,
+        sp,
+        in_response_to: &sp_req.request_id,
+        name_id: &name_id,
+        email: email.as_deref(),
+        session: &s.sid,
+        auth_time: s.auth_time,
+        now,
+    };
+    let Ok(xml) = saml::response(&app.0.keys, &idp.certificate, &a) else {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+    };
+    let page = saml::post_page(
+        &sp.acs_url,
+        &STANDARD.encode(xml),
+        sp_req.relay_state.as_deref(),
+        lang.txt().saml_continue,
+    );
+    with_form_csp_targets(
+        Html(page).into_response(),
+        &saml::post_script_src(),
+        &form_target(&sp.acs_url),
+    )
 }
 
 fn login_allowed(model: &authz::State, u: &User, c: ClientId) -> bool {
@@ -4045,13 +4267,13 @@ fn upstream_sign_in(
     };
     // The model decides (`ExternalLogin`, which is `Login` plus the link): refused, the
     // sign-in answers `access_denied` as it does after a password.
-    let user = client_in(tx.mem(), &pend.client_id).and_then(|c| {
+    let user = pending_num(app, tx.mem(), &pend).and_then(|c| {
         let m = &tx.mem().model;
         let fresh = m.tokens.iter().map(|t| t.id).max().map_or(0, |t| t + 1);
         let act = Action::ExternalLogin {
             provider: prov.num,
             subject: n,
-            client: c.num,
+            client: c,
             token_id: fresh,
         };
         authz::authorize(&deny_all, m, &u, &act).then_some(u)

@@ -98,6 +98,32 @@ struct FileConfig {
     /// accounts naming them.
     #[serde(default)]
     directories: Vec<FileDirectory>,
+    /// SAML 2.0 identity provider for the service providers listed.
+    saml: Option<FileSaml>,
+}
+
+/// The identity provider signs with the RS256 key (`id_token_keys`); its certificate is
+/// published in `/saml/metadata`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSaml {
+    /// PEM certificate of the RS256 key (`openssl req -x509 -key ...`).
+    certificate_file: String,
+    service_providers: Vec<FileSp>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSp {
+    /// Its entity ID, the `Issuer` of its requests.
+    entity_id: String,
+    /// Its Assertion Consumer Service (HTTP-POST binding).
+    acs_url: String,
+    /// Its application in the authorization model, distinct from every client's.
+    num: u64,
+    /// `persistent` (the account's identifier, by default) or `email`.
+    #[serde(default)]
+    name_id: server::saml::NameId,
 }
 
 /// An LDAP directory. Either `user_template` (bind as the login turned into a name) or
@@ -647,6 +673,32 @@ fn load(path: &str) -> Result<(App, String), String> {
     }
     let mut directories: Vec<std::sync::Arc<dyn server::directory::Directory>> = Vec::new();
     let mut provision = Vec::new();
+    let saml = match &f.saml {
+        None => None,
+        Some(s) => {
+            use rustls::pki_types::CertificateDer;
+            use rustls::pki_types::pem::PemObject;
+            let pem = std::fs::read(&s.certificate_file)
+                .map_err(|e| format!("{}: {e}", s.certificate_file))?;
+            let cert = CertificateDer::pem_slice_iter(&pem)
+                .next()
+                .ok_or_else(|| format!("{}: no certificate", s.certificate_file))?
+                .map_err(|e| format!("{}: {e}", s.certificate_file))?;
+            Some(server::saml::Idp {
+                certificate: cert.to_vec(),
+                sps: s
+                    .service_providers
+                    .iter()
+                    .map(|p| server::saml::Sp {
+                        entity_id: p.entity_id.clone(),
+                        acs_url: p.acs_url.clone(),
+                        num: p.num,
+                        name_id: p.name_id,
+                    })
+                    .collect(),
+            })
+        }
+    };
     for d in &f.directories {
         use server::directory::{BindName, DirectoryConfig, Ldap};
         let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
@@ -722,6 +774,7 @@ fn load(path: &str) -> Result<(App, String), String> {
         issuer: f.issuer,
         directories,
         provision,
+        saml,
         admin,
         clients,
         accounts,

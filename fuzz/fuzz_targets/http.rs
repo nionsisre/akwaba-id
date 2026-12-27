@@ -200,6 +200,7 @@ fn config() -> Config {
         upstream: None,
         directories: vec![],
         provision: vec![],
+        saml: None,
         outbox: None,
         totp_key: None,
         metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),
