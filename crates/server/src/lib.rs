@@ -81,8 +81,11 @@ pub struct Client {
     /// before its first sign-in, and may withdraw that consent later.
     pub consent: bool,
     /// A confidential OpenID Connect client that may leave out PKCE, its `nonce` then
-    /// being required (RFC 9700, 2.1.1); off by default, refused for a public client.
+    /// being its protection (RFC 9700, 2.1.1); off by default, refused for a public client.
     pub pkce_optional: bool,
+    /// A client with a secret that may send it in the form (`client_secret_post`) rather
+    /// than in the `Authorization` header; off by default.
+    pub secret_post: bool,
 }
 
 /// A sign-in identity tied to an account of the authorization model. Accounts of the
@@ -427,6 +430,9 @@ pub fn client_of(id: &str, rec: &AppRec) -> Result<Client, String> {
     if rec.pkce_optional && rec.secret_sha256.is_none() && rec.jwks.is_empty() {
         return Err(format!("{id}: a public client always uses PKCE"));
     }
+    if rec.secret_post && rec.secret_sha256.is_none() {
+        return Err(format!("{id}: secret_post needs a client secret"));
+    }
     if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("a client identifier is 1 to 128 visible ASCII characters".into());
     }
@@ -455,6 +461,7 @@ pub fn client_of(id: &str, rec: &AppRec) -> Result<Client, String> {
         post_logout_redirect_uris: rec.post_logout_redirect_uris.clone(),
         consent: rec.consent,
         pkce_optional: rec.pkce_optional,
+        secret_post: rec.secret_post,
     })
 }
 
@@ -469,6 +476,7 @@ pub fn rec_of(c: &Client) -> AppRec {
         post_logout_redirect_uris: c.post_logout_redirect_uris.clone(),
         consent: c.consent,
         pkce_optional: c.pkce_optional,
+        secret_post: c.secret_post,
     }
 }
 
@@ -1159,6 +1167,14 @@ async fn authorize_get(
             Msg::Repeated,
         );
     };
+    authorization_request(&app, &headers, p)
+}
+
+/// An authorization request, from the query (`GET`) or a form (`POST`, OpenID Connect
+/// Core 3.1.2.1): the same parameters, the same checks.
+fn authorization_request(app: &App, headers: &HeaderMap, p: HashMap<String, String>) -> Response {
+    let app = app.clone();
+    let headers = headers.clone();
     let lang = Lang::negotiate(
         p.get("ui_locales").map(String::as_str),
         accept_language(&headers),
@@ -1202,9 +1218,10 @@ async fn authorize_get(
         p.get("code_challenge_method").map(String::as_str),
     ) {
         (Some(c), Some("S256")) if c.len() == 43 => Some(c.clone()),
-        // Without PKCE: only an application allowed it, and a `nonce` binds the code to
-        // the client's session instead (RFC 9700, 2.1.1).
-        (None, None) if client.pkce_optional && p.contains_key("nonce") => None,
+        // Without PKCE: only a confidential application allowed it, whose `nonce` (optional
+        // in OpenID Connect Core) is then its protection against code injection (RFC 9700,
+        // 2.1.1).
+        (None, None) if client.pkce_optional => None,
         _ => return redirect_error(&app, ru, state, "invalid_request"),
     };
     let Ok(id) = random_token() else {
@@ -1260,6 +1277,11 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
             Msg::InvalidRequest,
         );
     };
+    // Without `request` (the sign-in pages' own field), an authorization request sent
+    // by form post.
+    if !p.contains_key("request") && p.contains_key("response_type") {
+        return authorization_request(&app, &headers, p);
+    }
     // The form carries the language chosen on the first page or with the switch.
     let lang = p
         .get("lang")
@@ -1938,7 +1960,8 @@ const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer
 
 /// Client authentication (RFC 6749, 2.3), one method per request: `private_key_jwt`
 /// (RFC 7523) for clients registered with keys, `client_secret_basic` for clients with
-/// a secret, `client_id` alone for public clients. A used assertion is recorded in `tx`
+/// a secret (or `client_secret_post` for those allowed it), `client_id` alone for public
+/// clients. A used assertion is recorded in `tx`
 /// and refused afterwards.
 fn authenticate_client(
     app: &App,
@@ -1947,8 +1970,24 @@ fn authenticate_client(
     p: &HashMap<String, String>,
 ) -> Result<Client, Response> {
     let bad = || oauth_error(StatusCode::UNAUTHORIZED, "invalid_client");
-    if p.contains_key("client_secret") {
-        return Err(bad()); // client_secret_post is not offered
+    if let Some(secret) = p.get("client_secret") {
+        // `client_secret_post`, only for an application allowed it, and alone.
+        if headers.contains_key(header::AUTHORIZATION)
+            || p.contains_key("client_assertion")
+            || p.contains_key("client_assertion_type")
+        {
+            return Err(bad());
+        }
+        let c = p
+            .get("client_id")
+            .and_then(|id| client_in(tx.mem(), id))
+            .ok_or_else(bad)?;
+        let expected = c.secret_sha256.filter(|_| c.secret_post).ok_or_else(bad)?;
+        return if bool::from(sha256(secret).ct_eq(&expected)) {
+            Ok(c)
+        } else {
+            Err(bad())
+        };
     }
     if p.contains_key("client_assertion") || p.contains_key("client_assertion_type") {
         if headers.contains_key(header::AUTHORIZATION)
@@ -2675,6 +2714,7 @@ async fn admin_state(State(app): State<App>, method: Method, headers: HeaderMap)
                     "redirect_uris": a.redirect_uris,
                     "post_logout_redirect_uris": a.post_logout_redirect_uris,
                     "consent": a.consent, "pkce_optional": a.pkce_optional,
+                    "secret_post": a.secret_post,
                     "exchange_to": a.exchange_to, "jwks": a.jwks })
         })
         .collect();
@@ -2755,9 +2795,12 @@ struct AppSettings {
     /// Ask the person's consent (a third-party application).
     #[serde(default)]
     consent: bool,
-    /// Let a confidential application leave out PKCE (its `nonce` then required).
+    /// Let a confidential application leave out PKCE.
     #[serde(default)]
     pkce_optional: bool,
+    /// Let a `secret` application send its secret in the form (`client_secret_post`).
+    #[serde(default)]
+    secret_post: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -2812,6 +2855,7 @@ fn app_rec(
         post_logout_redirect_uris: s.post_logout_redirect_uris,
         consent: s.consent,
         pkce_optional: s.pkce_optional,
+        secret_post: s.secret_post,
     };
     // Keys are stored in canonical form, so the record reads back the same.
     for j in &s.jwks {

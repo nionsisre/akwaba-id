@@ -106,6 +106,7 @@ fn config() -> Config {
                 post_logout_redirect_uris: vec!["https://app.example/bye".into()],
                 consent: false,
                 pkce_optional: false,
+                secret_post: false,
             },
             Client {
                 client_id: "backend".into(),
@@ -117,6 +118,7 @@ fn config() -> Config {
                 post_logout_redirect_uris: vec![],
                 consent: false,
                 pkce_optional: true,
+                secret_post: false,
             },
             Client {
                 client_id: "console".into(),
@@ -128,6 +130,19 @@ fn config() -> Config {
                 post_logout_redirect_uris: vec![],
                 consent: false,
                 pkce_optional: false,
+                secret_post: false,
+            },
+            Client {
+                client_id: "poster".into(),
+                num: 5,
+                redirect_uris: vec![RU.into()],
+                secret_sha256: Some(secret),
+                keys: vec![],
+                exchange_to: vec![],
+                post_logout_redirect_uris: vec![],
+                consent: false,
+                pkce_optional: false,
+                secret_post: true,
             },
             Client {
                 client_id: "agent".into(),
@@ -139,6 +154,7 @@ fn config() -> Config {
                 post_logout_redirect_uris: vec![],
                 consent: false,
                 pkce_optional: false,
+                secret_post: false,
             },
         ],
         accounts: vec![
@@ -752,7 +768,7 @@ async fn organization_admin_cannot_touch_another_organization_through_the_server
 }
 
 #[tokio::test]
-async fn pkce_left_out_only_by_an_allowed_confidential_client_with_a_nonce() {
+async fn pkce_left_out_only_by_an_allowed_confidential_client() {
     let t = setup();
     let without_pkce = |client: &str| {
         authorize_uri(client, &[])
@@ -762,9 +778,10 @@ async fn pkce_left_out_only_by_an_allowed_confidential_client_with_a_nonce() {
     // A public client always uses PKCE, even with a nonce.
     let r = get(&t, &without_pkce("web")).await;
     assert_eq!(query(&r.location().unwrap())["error"], "invalid_request");
-    // The allowed confidential client, without a nonce: refused too.
+    // The allowed confidential client may also leave out the nonce (optional in OpenID
+    // Connect Core); it then protects itself.
     let r = get(&t, &without_pkce("backend").replace("&nonce=n-456", "")).await;
-    assert_eq!(query(&r.location().unwrap())["error"], "invalid_request");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let basic = format!("Basic {}", STANDARD.encode(format!("backend:{SECRET}")));
     let code_without_pkce = async || {
         let r = get(&t, &without_pkce("backend")).await;
@@ -832,6 +849,7 @@ fn a_public_client_cannot_leave_out_pkce() {
         post_logout_redirect_uris: vec![],
         consent: false,
         pkce_optional: true,
+        secret_post: false,
     };
     assert!(server::client_of("pub", &rec).is_err());
     let rec = server::journal::AppRec {
@@ -839,6 +857,77 @@ fn a_public_client_cannot_leave_out_pkce() {
         ..rec
     };
     assert!(server::client_of("conf", &rec).unwrap().pkce_optional);
+}
+
+#[tokio::test]
+async fn client_secret_post_only_for_an_application_allowed_it() {
+    let t = setup();
+    let revoke = async |form: &[(&str, &str)], auth: Option<String>| {
+        let mut f = vec![("token", "not-a-token")];
+        f.extend_from_slice(form);
+        post(&t, "/revoke", &f, auth).await.status
+    };
+    // Allowed: the secret in the form authenticates (an unknown token is no error).
+    let ok = [("client_id", "poster"), ("client_secret", SECRET)];
+    assert_eq!(revoke(&ok, None).await, StatusCode::OK);
+    assert_eq!(
+        revoke(&[("client_id", "poster"), ("client_secret", "guess")], None).await,
+        StatusCode::UNAUTHORIZED
+    );
+    // One method per request: the form and the header together are refused.
+    let basic = format!("Basic {}", STANDARD.encode(format!("poster:{SECRET}")));
+    assert_eq!(
+        revoke(&ok, Some(basic.clone())).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(revoke(&[], Some(basic)).await, StatusCode::OK);
+    // Not allowed: the same secret in the form, for an application without the option.
+    assert_eq!(
+        revoke(&[("client_id", "backend"), ("client_secret", SECRET)], None).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn authorization_request_by_form_post() {
+    let t = setup();
+    let uri = authorize_uri("web", &[]);
+    let form: Vec<(String, String)> =
+        form_urlencoded::parse(uri.split_once('?').unwrap().1.as_bytes())
+            .into_owned()
+            .collect();
+    let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let r = post(&t, "/authorize", &form, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // The same sign-in page as by GET, which then completes the flow.
+    let id = request_id(&r.body);
+    let r = post(
+        &t,
+        "/authorize",
+        &[
+            ("request", &id),
+            ("login", "alice"),
+            ("password", "correct horse"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let q = query(&r.location().unwrap());
+    assert_eq!(exchange(&t, &q["code"]).await.status, StatusCode::OK);
+    // And its errors are those of GET: a bad redirect address is never followed.
+    let bad: Vec<(&str, &str)> = form
+        .iter()
+        .map(|&(k, v)| {
+            if k == "redirect_uri" {
+                (k, "https://evil.example/cb")
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
+    let r = post(&t, "/authorize", &bad, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2497,7 +2586,7 @@ async fn applications_are_managed_through_the_model() {
     let r = admin_json(&t, "/admin/apps", &op, mobile).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let num = r.json()["num"].as_u64().unwrap();
-    assert_eq!(num, 5);
+    assert_eq!(num, 6); // after the five of the configuration
     assert!(r.json().get("client_secret").is_none());
     // Not yet enabled for organization 7: alice is refused.
     let id = request_id(&get(&t, &authorize_uri("mobile", &[])).await.body);

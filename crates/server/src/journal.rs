@@ -73,9 +73,12 @@ pub struct AppRec {
     /// Ask the person's consent before the first sign-in (a third-party application).
     #[serde(default)]
     pub consent: bool,
-    /// A confidential client that may leave out PKCE (its `nonce` then required).
+    /// A confidential client that may leave out PKCE.
     #[serde(default)]
     pub pkce_optional: bool,
+    /// A client with a secret that may send it in the form (`client_secret_post`).
+    #[serde(default)]
+    pub secret_post: bool,
 }
 
 /// Scopes an account allowed an application, and when.

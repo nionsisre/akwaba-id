@@ -174,10 +174,11 @@ authorization codes bound to client, account, redirect URI and challenge, replay
 reported for revocation, exact redirect URI matching (RFC 9700).
 
 PKCE is required of every application by default. A confidential application may be
-registered with `"pkce_optional": true`, for OpenID Connect clients that do not send it:
-its requests then need a `nonce`, as RFC 9700 (2.1.1) allows, and a verifier sent for a
-code issued without a challenge is refused, which closes the PKCE downgrade. A public
-application cannot have the option.
+registered with `"pkce_optional": true`, for OpenID Connect clients that do not send it;
+such a client then protects itself against code injection with its `nonce`, as RFC 9700
+(2.1.1) allows. A verifier sent for a code issued without a challenge is refused, which
+closes the PKCE downgrade. A public application cannot have the option. Authorization
+requests are accepted by `GET` and by form `POST` (OpenID Connect Core 3.1.2.1).
 
 ### Signed tokens (`crates/tokens`)
 
@@ -214,7 +215,9 @@ unknown logins; a sign-in form is dropped after five wrong passwords; `no-store`
 CSP and anti-framing headers.
 
 Applications authenticate in one of three ways: public clients by PKCE alone,
-confidential clients with a secret (`client_secret_basic`, kept as a SHA-256 digest),
+confidential clients with a secret (`client_secret_basic`, kept as a SHA-256 digest; in
+the form, `client_secret_post`, only for an application registered with
+`"secret_post": true`),
 or, without any shared secret, with `private_key_jwt` (RFC 7523): the client is
 registered with its public keys (`"jwks": [...]`, Ed25519 or P-256) and signs a short
 assertion for each request. Following RFC 7523bis, the assertion's audience must be the

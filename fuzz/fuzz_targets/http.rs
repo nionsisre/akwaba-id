@@ -130,6 +130,7 @@ fn config() -> Config {
                 post_logout_redirect_uris: vec![],
                 consent: false,
                 pkce_optional: false,
+                secret_post: false,
             },
             Client {
                 client_id: "backend".into(),
@@ -141,6 +142,7 @@ fn config() -> Config {
                 post_logout_redirect_uris: vec![],
                 consent: false,
                 pkce_optional: false,
+                secret_post: false,
             },
             Client {
                 client_id: "console".into(),
@@ -152,6 +154,7 @@ fn config() -> Config {
                 post_logout_redirect_uris: vec![],
                 consent: false,
                 pkce_optional: false,
+                secret_post: false,
             },
         ],
         accounts: vec![

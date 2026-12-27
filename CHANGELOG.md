@@ -10,9 +10,12 @@ administration API may change between versions.
 ### Added
 
 - `pkce_optional` for confidential applications (configuration file and administration
-  API), off by default: such a client may leave out PKCE if it sends a `nonce` (RFC 9700,
-  2.1.1); a verifier for a code issued without a challenge is refused. Public clients
-  always use PKCE. Needed by OpenID Connect relying parties that do not send PKCE.
+  API), off by default: such a client may leave out PKCE, its `nonce` then protecting it
+  (RFC 9700, 2.1.1); a verifier for a code issued without a challenge is refused. Public
+  clients always use PKCE. Needed by OpenID Connect relying parties that do not send PKCE.
+- `client_secret_post` for applications registered with `secret_post` (off by default),
+  one authentication method per request.
+- Authorization requests by form `POST` (OpenID Connect Core 3.1.2.1).
 - Post-quantum signatures: signing keys, client keys (`private_key_jwt`) and DPoP keys
   may be ML-DSA-44, ML-DSA-65 or ML-DSA-87 (FIPS 204), published as `AKP` JWKs (IETF
   JOSE draft for ML-DSA), through `aws-lc-rs`. Moving to them is a key rotation.

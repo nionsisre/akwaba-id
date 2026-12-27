@@ -157,10 +157,13 @@ struct FileClient {
     /// A third-party application: ask the person's consent.
     #[serde(default)]
     consent: bool,
-    /// A confidential client that may leave out PKCE, its `nonce` then required
-    /// (RFC 9700, 2.1.1). Off by default; refused for a public client.
+    /// A confidential client that may leave out PKCE, its `nonce` then being its
+    /// protection (RFC 9700, 2.1.1). Off by default; refused for a public client.
     #[serde(default)]
     pkce_optional: bool,
+    /// A client with a secret that may send it in the form (`client_secret_post`).
+    #[serde(default)]
+    secret_post: bool,
 }
 
 #[derive(Deserialize)]
@@ -340,6 +343,15 @@ fn load(path: &str) -> Result<(App, String), String> {
                 c.client_id
             ));
         }
+        if c.pkce_optional && secret_sha256.is_none() && c.jwks.is_empty() {
+            return Err(format!("{}: a public client always uses PKCE", c.client_id));
+        }
+        if c.secret_post && secret_sha256.is_none() {
+            return Err(format!(
+                "{}: secret_post needs a client secret",
+                c.client_id
+            ));
+        }
         let keys = c
             .jwks
             .iter()
@@ -356,6 +368,7 @@ fn load(path: &str) -> Result<(App, String), String> {
             post_logout_redirect_uris: c.post_logout_redirect_uris,
             consent: c.consent,
             pkce_optional: c.pkce_optional,
+            secret_post: c.secret_post,
         });
     }
     for c in &clients {
