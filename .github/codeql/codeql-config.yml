@@ -1,0 +1,6 @@
+name: Akwaba ID CodeQL
+
+# Integration tests hold fixture passwords and keys on purpose (a fake directory, a
+# throwaway OpenLDAP started in CI); they are not part of the binary.
+paths-ignore:
+  - crates/*/tests/**
