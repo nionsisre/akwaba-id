@@ -15,9 +15,10 @@ specified and proved in Lean 4, then checked against the running code.
 [![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](proofs/)
 [![Theorems](https://img.shields.io/badge/theorems-29%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
-[![Version](https://img.shields.io/badge/version-0.x%2C%20pre--1.0-E0714C?style=flat-square)](#roadmap-to-10)
+[![Version](https://img.shields.io/badge/version-1.0.0-E0714C?style=flat-square)](CHANGELOG.md)
+[![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](#status-and-roadmap)
 
-[Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Roadmap](#roadmap-to-10) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Roadmap](#status-and-roadmap) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 <br>
 
@@ -118,20 +119,25 @@ deploy/            systemd unit, container image, backup script
 docs/              operations guide
 ```
 
-## Roadmap to 1.0
+## Status and roadmap
 
-The protocol core, the proofs, client authentication without shared secrets, passkeys
-and authenticator apps, consent, account recovery, the vault, the administration and the
-operations tooling are in place, covered by 111 tests, fuzzing and differential testing
-against the Lean model. Changes are listed in [CHANGELOG.md](CHANGELOG.md). On the way
-to 1.0:
+Version 1.0.0 (27 December 2026) is the first stable version: the protocol core, the
+proofs, client authentication without shared secrets, passkeys and authenticator apps,
+consent, account recovery, the vault, the administration and the operations tooling,
+covered by 124 tests, fuzzing and differential testing against the Lean model. From
+1.0, the configuration format, the administration API, the stored state and the command
+line change incompatibly only in a new major version. Changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
 
 - [x] post-quantum readiness: ML-DSA signatures (FIPS 204) as an option, hybrid
   X25519MLKEM768 key exchange for outgoing connections
-- [ ] OpenID Foundation conformance suite (Basic and Config OP profiles)
+- [x] OpenID Foundation conformance suite: the Basic OP and Config OP profiles pass
+  (Basic OP: every module completes, none fails); certification itself is not yet
+  requested
+- [x] stable configuration format and administration API
 - [ ] review of the eleven translations by native speakers
 - [ ] independent security review
-- [ ] stable configuration format and administration API (until 1.0, they may change)
+- [ ] OpenID certification (Basic OP, Config OP)
 
 ## Technical design
 

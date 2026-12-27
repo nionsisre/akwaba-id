@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-Until 1.0, security fixes go to the `main` branch, and each fix is announced in its
-commit and in the release notes.
+Security fixes go to the latest 1.x release and to the `main` branch; each fix is
+announced in its commit and in the release notes.
 
 ## Reporting a vulnerability
 
