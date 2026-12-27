@@ -607,15 +607,15 @@ mod tests {
 
     #[test]
     fn canonical_elements() {
+        // Attributes by name (code point order), values and text escaped as Canonical XML.
         assert_eq!(
             el(
                 "a:b",
                 Some(("a", "urn:x")),
                 &[("z", "1"), ("Y", "\"<&\n")],
-                "t&<>"
+                &text("t&<>\r")
             ),
-            "<a:b xmlns:a=\"urn:x\" Y=\"&quot;&lt;&amp;&#xA;\" z=\"1\">t&<></a:b>"
-                .replace("t&<>", "t&amp;&lt;&gt;")
+            "<a:b xmlns:a=\"urn:x\" Y=\"&quot;&lt;&amp;&#xA;\" z=\"1\">t&amp;&lt;&gt;&#xD;</a:b>"
         );
     }
 }
