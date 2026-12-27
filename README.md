@@ -16,6 +16,7 @@ specified and proved in Lean 4, then checked against the running code.
 [![Theorems](https://img.shields.io/badge/theorems-29%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
 [![Version](https://img.shields.io/badge/version-1.0.1-E0714C?style=flat-square)](CHANGELOG.md)
+[![crates.io](https://img.shields.io/badge/crates.io-akwaba--id--server-1E1A17?style=flat-square&logo=rust)](https://crates.io/crates/akwaba-id-server)
 [![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](#status-and-roadmap)
 
 [Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Roadmap](#status-and-roadmap) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
@@ -83,6 +84,9 @@ test these rules; Akwaba ID **proves** them.
 </table>
 
 ## Quick start
+
+Install the `akwaba-id` binary from crates.io (`cargo install akwaba-id-server`), run the
+published Docker image (below), or build from this repository:
 
 ```sh
 cargo build --release
