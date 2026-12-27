@@ -189,7 +189,7 @@ docs/              operations guide
 Version 1.0.0 (27 December 2026) is the first stable version: the protocol core, the
 proofs, client authentication without shared secrets, passkeys and authenticator apps,
 consent, account recovery, the vault, the administration and the operations tooling,
-covered by 124 tests, fuzzing and differential testing against the Lean model. From
+covered by 147 tests, fuzzing and differential testing against the Lean model. From
 1.0, the configuration format, the administration API, the stored state and the command
 line change incompatibly only in a new major version. Changes are listed in
 [CHANGELOG.md](CHANGELOG.md).
