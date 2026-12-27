@@ -157,6 +157,10 @@ struct FileClient {
     /// A third-party application: ask the person's consent.
     #[serde(default)]
     consent: bool,
+    /// A confidential client that may leave out PKCE, its `nonce` then required
+    /// (RFC 9700, 2.1.1). Off by default; refused for a public client.
+    #[serde(default)]
+    pkce_optional: bool,
 }
 
 #[derive(Deserialize)]
@@ -351,6 +355,7 @@ fn load(path: &str) -> Result<(App, String), String> {
             exchange_to: c.exchange_to,
             post_logout_redirect_uris: c.post_logout_redirect_uris,
             consent: c.consent,
+            pkce_optional: c.pkce_optional,
         });
     }
     for c in &clients {

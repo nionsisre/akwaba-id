@@ -80,6 +80,9 @@ pub struct Client {
     /// A third-party application: the person is asked to allow the scopes it requests
     /// before its first sign-in, and may withdraw that consent later.
     pub consent: bool,
+    /// A confidential OpenID Connect client that may leave out PKCE, its `nonce` then
+    /// being required (RFC 9700, 2.1.1); off by default, refused for a public client.
+    pub pkce_optional: bool,
 }
 
 /// A sign-in identity tied to an account of the authorization model. Accounts of the
@@ -421,6 +424,9 @@ pub fn client_of(id: &str, rec: &AppRec) -> Result<Client, String> {
     if rec.secret_sha256.is_some() && !rec.jwks.is_empty() {
         return Err(format!("{id}: a client has a secret or keys, not both"));
     }
+    if rec.pkce_optional && rec.secret_sha256.is_none() && rec.jwks.is_empty() {
+        return Err(format!("{id}: a public client always uses PKCE"));
+    }
     if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("a client identifier is 1 to 128 visible ASCII characters".into());
     }
@@ -448,6 +454,7 @@ pub fn client_of(id: &str, rec: &AppRec) -> Result<Client, String> {
         exchange_to: rec.exchange_to.clone(),
         post_logout_redirect_uris: rec.post_logout_redirect_uris.clone(),
         consent: rec.consent,
+        pkce_optional: rec.pkce_optional,
     })
 }
 
@@ -461,6 +468,7 @@ pub fn rec_of(c: &Client) -> AppRec {
         exchange_to: c.exchange_to.clone(),
         post_logout_redirect_uris: c.post_logout_redirect_uris.clone(),
         consent: c.consent,
+        pkce_optional: c.pkce_optional,
     }
 }
 
@@ -1193,7 +1201,10 @@ async fn authorize_get(
         p.get("code_challenge"),
         p.get("code_challenge_method").map(String::as_str),
     ) {
-        (Some(c), Some("S256")) if c.len() == 43 => c.clone(),
+        (Some(c), Some("S256")) if c.len() == 43 => Some(c.clone()),
+        // Without PKCE: only an application allowed it, and a `nonce` binds the code to
+        // the client's session instead (RFC 9700, 2.1.1).
+        (None, None) if client.pkce_optional && p.contains_key("nonce") => None,
         _ => return redirect_error(&app, ru, state, "invalid_request"),
     };
     let Ok(id) = random_token() else {
@@ -1745,8 +1756,7 @@ fn code_response(
         &client.client_id,
         user.id,
         &pend.redirect_uri,
-        &pend.challenge,
-        "S256",
+        pend.challenge.as_deref().map(|c| (c, "S256")),
         now,
     ) else {
         return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
@@ -2201,11 +2211,11 @@ fn token_code(
     jkt: Option<String>,
 ) -> Response {
     let invalid = || oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
-    let (Some(code), Some(ru), Some(verifier)) =
-        (p.get("code"), p.get("redirect_uri"), p.get("code_verifier"))
-    else {
+    let (Some(code), Some(ru)) = (p.get("code"), p.get("redirect_uri")) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
+    // Absent only for a code issued without PKCE; `redeem` holds the two together.
+    let verifier = p.get("code_verifier").map(String::as_str);
     let now = app.now();
     let key = oidc_core::code_key(code);
     // Decide on a copy, then record the change the decision makes (`spend`).
@@ -2664,7 +2674,7 @@ async fn admin_state(State(app): State<App>, method: Method, headers: HeaderMap)
             json!({ "client_id": id, "num": a.num, "kind": kind,
                     "redirect_uris": a.redirect_uris,
                     "post_logout_redirect_uris": a.post_logout_redirect_uris,
-                    "consent": a.consent,
+                    "consent": a.consent, "pkce_optional": a.pkce_optional,
                     "exchange_to": a.exchange_to, "jwks": a.jwks })
         })
         .collect();
@@ -2745,6 +2755,9 @@ struct AppSettings {
     /// Ask the person's consent (a third-party application).
     #[serde(default)]
     consent: bool,
+    /// Let a confidential application leave out PKCE (its `nonce` then required).
+    #[serde(default)]
+    pkce_optional: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -2798,6 +2811,7 @@ fn app_rec(
         exchange_to: s.exchange_to,
         post_logout_redirect_uris: s.post_logout_redirect_uris,
         consent: s.consent,
+        pkce_optional: s.pkce_optional,
     };
     // Keys are stored in canonical form, so the record reads back the same.
     for j in &s.jwks {

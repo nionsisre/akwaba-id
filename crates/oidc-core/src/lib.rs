@@ -5,6 +5,9 @@
 //! * Authorization codes: random, short lived, bound to client, account, redirect URI
 //!   and PKCE challenge, redeemable once. A second redemption is reported as a replay
 //!   so that the caller revokes what the first one issued (RFC 9700, 4.5).
+//! * A code without a PKCE challenge exists only for the confidential OpenID Connect
+//!   clients the caller allows it (RFC 9700, 2.1.1: their `nonce` protects them); it is
+//!   redeemed without a verifier, and a verifier sent for it is refused (downgrade).
 
 #![forbid(unsafe_code)]
 
@@ -54,7 +57,9 @@ pub struct Grant {
     pub client_id: String,
     pub user_id: u64,
     pub redirect_uri: String,
-    pub code_challenge: String,
+    /// `None`: a code issued without PKCE (see the module notes).
+    #[serde(default)]
+    pub code_challenge: Option<String>,
     pub expires_at: u64,
 }
 
@@ -87,28 +92,30 @@ pub struct CodeStore {
 /// Default code lifetime, in seconds (RFC 6749 recommends at most 10 minutes).
 pub const CODE_TTL: u64 = 60;
 
-/// Check the request and draw a fresh code, without storing it. Only `S256` challenges
-/// are accepted. Returns the code (for the client), its storage key and its grant.
+/// Check the request and draw a fresh code, without storing it. `pkce` is the challenge
+/// and its method; only `S256` is accepted, and `None` (no PKCE) is for the caller to
+/// allow. Returns the code (for the client), its storage key and its grant.
 pub fn prepare(
     client_id: &str,
     user_id: u64,
     redirect_uri: &str,
-    code_challenge: &str,
-    method: &str,
+    pkce: Option<(&str, &str)>,
     now: u64,
 ) -> Result<(String, String, Grant), &'static str> {
-    if method != "S256" {
-        return Err("code_challenge_method must be S256");
-    }
-    if code_challenge.len() != 43 {
-        return Err("malformed code_challenge");
+    if let Some((code_challenge, method)) = pkce {
+        if method != "S256" {
+            return Err("code_challenge_method must be S256");
+        }
+        if code_challenge.len() != 43 {
+            return Err("malformed code_challenge");
+        }
     }
     let code = random_code().map_err(|_| "no randomness available")?;
     let grant = Grant {
         client_id: client_id.to_owned(),
         user_id,
         redirect_uri: redirect_uri.to_owned(),
-        code_challenge: code_challenge.to_owned(),
+        code_challenge: pkce.map(|(c, _)| c.to_owned()),
         expires_at: now + CODE_TTL,
     };
     Ok((code.clone(), code_key(&code), grant))
@@ -133,8 +140,7 @@ impl CodeStore {
             client_id,
             user_id,
             redirect_uri,
-            code_challenge,
-            method,
+            Some((code_challenge, method)),
             now,
         )?;
         self.insert(key, grant);
@@ -155,13 +161,14 @@ impl CodeStore {
     }
 
     /// Redeem a code at the token endpoint. Whatever the outcome, a live code is spent:
-    /// a failed attempt cannot be retried with another verifier.
+    /// a failed attempt cannot be retried with another verifier. A code with a challenge
+    /// needs its verifier; a code without one refuses any verifier.
     pub fn redeem(
         &mut self,
         code: &str,
         client_id: &str,
         redirect_uri: &str,
-        verifier: &str,
+        verifier: Option<&str>,
         now: u64,
     ) -> Result<Grant, RedeemError> {
         let key = code_key(code);
@@ -186,7 +193,12 @@ impl CodeStore {
         if g.redirect_uri != redirect_uri {
             return Err(RedeemError::RedirectMismatch);
         }
-        if !verify_pkce_s256(verifier, &g.code_challenge) {
+        let pkce_ok = match (&g.code_challenge, verifier) {
+            (Some(c), Some(v)) => verify_pkce_s256(v, c),
+            (None, None) => true,
+            _ => false,
+        };
+        if !pkce_ok {
             return Err(RedeemError::PkceFailed);
         }
         Ok(g)
@@ -255,10 +267,10 @@ mod tests {
     fn happy_path_then_replay() {
         let mut s = CodeStore::new();
         let code = s.issue("c1", 4, RU, C, "S256", 1000).unwrap();
-        let g = s.redeem(&code, "c1", RU, V, 1010).unwrap();
+        let g = s.redeem(&code, "c1", RU, Some(V), 1010).unwrap();
         assert_eq!(g.user_id, 4);
         assert_eq!(
-            s.redeem(&code, "c1", RU, V, 1011),
+            s.redeem(&code, "c1", RU, Some(V), 1011),
             Err(RedeemError::Replay {
                 user_id: 4,
                 client_id: "c1".into()
@@ -269,28 +281,28 @@ mod tests {
     #[test]
     fn every_mismatch_spends_the_code() {
         for (client, ru, v, now, err) in [
-            ("c2", RU, V, 1010, RedeemError::ClientMismatch),
+            ("c2", RU, Some(V), 1010, RedeemError::ClientMismatch),
             (
                 "c1",
                 "https://app.example/other",
-                V,
+                Some(V),
                 1010,
                 RedeemError::RedirectMismatch,
             ),
             (
                 "c1",
                 RU,
-                "x".repeat(43).as_str(),
+                Some("x".repeat(43).as_str()),
                 1010,
                 RedeemError::PkceFailed,
             ),
-            ("c1", RU, V, 1000 + CODE_TTL, RedeemError::Expired),
+            ("c1", RU, Some(V), 1000 + CODE_TTL, RedeemError::Expired),
         ] {
             let mut s = CodeStore::new();
             let code = s.issue("c1", 4, RU, C, "S256", 1000).unwrap();
             assert_eq!(s.redeem(&code, client, ru, v, now), Err(err));
             assert!(matches!(
-                s.redeem(&code, "c1", RU, V, 1010),
+                s.redeem(&code, "c1", RU, Some(V), 1010),
                 Err(RedeemError::Replay { .. })
             ));
         }
@@ -310,7 +322,7 @@ mod tests {
         let mut a = CodeStore::new();
         let code = a.issue("c1", 4, RU, C, "S256", 1000).unwrap();
         let mut b = a.clone();
-        let _ = a.redeem(&code, "c2", RU, V, 1010);
+        let _ = a.redeem(&code, "c2", RU, Some(V), 1010);
         b.spend(&code_key(&code));
         assert_eq!(a, b);
     }
@@ -319,7 +331,7 @@ mod tests {
     fn unknown_code() {
         let mut s = CodeStore::new();
         assert_eq!(
-            s.redeem("nope", "c1", RU, V, 0),
+            s.redeem("nope", "c1", RU, Some(V), 0),
             Err(RedeemError::UnknownCode)
         );
     }
@@ -330,5 +342,34 @@ mod tests {
         let b = random_code().unwrap();
         assert_ne!(a, b);
         assert_eq!(a.len(), 43);
+    }
+
+    #[test]
+    fn a_code_without_pkce_refuses_any_verifier() {
+        let mut s = CodeStore::new();
+        let (code, key, g) = prepare("c1", 4, RU, None, 1000).unwrap();
+        assert_eq!(g.code_challenge, None);
+        s.insert(key, g);
+        // Downgrade (RFC 9700, 2.1.1): a verifier for a code issued without a challenge.
+        assert_eq!(
+            s.redeem(&code, "c1", RU, Some(V), 1010),
+            Err(RedeemError::PkceFailed)
+        );
+        let (code, key, g) = prepare("c1", 4, RU, None, 1000).unwrap();
+        s.insert(key, g);
+        assert_eq!(s.redeem(&code, "c1", RU, None, 1010).unwrap().user_id, 4);
+        // And a code with a challenge still needs its verifier.
+        let code = s.issue("c1", 4, RU, C, "S256", 1000).unwrap();
+        assert_eq!(
+            s.redeem(&code, "c1", RU, None, 1010),
+            Err(RedeemError::PkceFailed)
+        );
+    }
+
+    #[test]
+    fn grants_stored_before_optional_pkce_still_read() {
+        let old = r#"{"client_id":"c1","user_id":4,"redirect_uri":"https://a/cb","code_challenge":"x","expires_at":9}"#;
+        let g: Grant = serde_json::from_str(old).unwrap();
+        assert_eq!(g.code_challenge.as_deref(), Some("x"));
     }
 }

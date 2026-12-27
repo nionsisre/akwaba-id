@@ -105,6 +105,7 @@ fn config() -> Config {
                 exchange_to: vec![],
                 post_logout_redirect_uris: vec!["https://app.example/bye".into()],
                 consent: false,
+                pkce_optional: false,
             },
             Client {
                 client_id: "backend".into(),
@@ -115,6 +116,7 @@ fn config() -> Config {
                 exchange_to: vec!["web".into()],
                 post_logout_redirect_uris: vec![],
                 consent: false,
+                pkce_optional: true,
             },
             Client {
                 client_id: "console".into(),
@@ -125,6 +127,7 @@ fn config() -> Config {
                 exchange_to: vec![],
                 post_logout_redirect_uris: vec![],
                 consent: false,
+                pkce_optional: false,
             },
             Client {
                 client_id: "agent".into(),
@@ -135,6 +138,7 @@ fn config() -> Config {
                 exchange_to: vec![],
                 post_logout_redirect_uris: vec![],
                 consent: false,
+                pkce_optional: false,
             },
         ],
         accounts: vec![
@@ -745,6 +749,96 @@ async fn organization_admin_cannot_touch_another_organization_through_the_server
         !t.app
             .admin(&policy, &org_admin, &Action::RevokeTokens { target: 1 })
     );
+}
+
+#[tokio::test]
+async fn pkce_left_out_only_by_an_allowed_confidential_client_with_a_nonce() {
+    let t = setup();
+    let without_pkce = |client: &str| {
+        authorize_uri(client, &[])
+            .replace(&format!("&code_challenge={CHALLENGE}"), "")
+            .replace("&code_challenge_method=S256", "")
+    };
+    // A public client always uses PKCE, even with a nonce.
+    let r = get(&t, &without_pkce("web")).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "invalid_request");
+    // The allowed confidential client, without a nonce: refused too.
+    let r = get(&t, &without_pkce("backend").replace("&nonce=n-456", "")).await;
+    assert_eq!(query(&r.location().unwrap())["error"], "invalid_request");
+    let basic = format!("Basic {}", STANDARD.encode(format!("backend:{SECRET}")));
+    let code_without_pkce = async || {
+        let r = get(&t, &without_pkce("backend")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let id = request_id(&r.body);
+        let r = post(
+            &t,
+            "/authorize",
+            &[
+                ("request", &id),
+                ("login", "alice"),
+                ("password", "correct horse"),
+            ],
+            None,
+        )
+        .await;
+        query(&r.location().unwrap())["code"].clone()
+    };
+    // With its nonce, the code is redeemed without a verifier, and the nonce comes back.
+    let code = code_without_pkce().await;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", RU),
+    ];
+    let r = post(&t, "/token", &form, Some(basic.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let id_token = r.json()["id_token"].as_str().unwrap().to_owned();
+    let claims: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(id_token.split('.').nth(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claims["nonce"], "n-456");
+    // A verifier for a code issued without a challenge is a downgrade: refused.
+    let code = code_without_pkce().await;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", RU),
+    ];
+    form.push(("code_verifier", VERIFIER));
+    let r = post(&t, "/token", &form, Some(basic.clone())).await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    // And a code issued with PKCE still needs its verifier.
+    let q = sign_in(&t, "backend", "alice").await;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", q["code"].as_str()),
+        ("redirect_uri", RU),
+    ];
+    let r = post(&t, "/token", &form, Some(basic)).await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+}
+
+#[test]
+fn a_public_client_cannot_leave_out_pkce() {
+    let rec = server::journal::AppRec {
+        num: 9,
+        redirect_uris: vec![RU.into()],
+        secret_sha256: None,
+        jwks: vec![],
+        exchange_to: vec![],
+        post_logout_redirect_uris: vec![],
+        consent: false,
+        pkce_optional: true,
+    };
+    assert!(server::client_of("pub", &rec).is_err());
+    let rec = server::journal::AppRec {
+        secret_sha256: Some([1u8; 32]),
+        ..rec
+    };
+    assert!(server::client_of("conf", &rec).unwrap().pkce_optional);
 }
 
 #[tokio::test]

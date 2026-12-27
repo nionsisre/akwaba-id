@@ -21,7 +21,9 @@ pub struct Pending {
     pub redirect_uri: String,
     pub state: Option<String>,
     pub nonce: Option<String>,
-    pub challenge: String,
+    /// PKCE `S256` challenge; `None` for an application allowed to leave it out.
+    #[serde(default)]
+    pub challenge: Option<String>,
     pub scope: String,
     pub expires_at: u64,
     pub attempts: u32,
@@ -71,6 +73,9 @@ pub struct AppRec {
     /// Ask the person's consent before the first sign-in (a third-party application).
     #[serde(default)]
     pub consent: bool,
+    /// A confidential client that may leave out PKCE (its `nonce` then required).
+    #[serde(default)]
+    pub pkce_optional: bool,
 }
 
 /// Scopes an account allowed an application, and when.

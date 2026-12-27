@@ -45,7 +45,12 @@ const PATHS: &[&str] = &[
     "/account/password",
 ];
 const METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"];
-const CTYPES: &[&str] = &["application/x-www-form-urlencoded", "application/json", "text/plain", ""];
+const CTYPES: &[&str] = &[
+    "application/x-www-form-urlencoded",
+    "application/json",
+    "text/plain",
+    "",
+];
 const KEYS: &[&str] = &[
     "response_type",
     "client_id",
@@ -97,25 +102,83 @@ static PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| server::hash_password(
 /// With `FUZZ_STATS` set, every answer is printed as `method path status`, to check
 /// which paths a corpus reaches.
 static STATS: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FUZZ_STATS").is_some());
-static RT: LazyLock<tokio::runtime::Runtime> =
-    LazyLock::new(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+});
 
 fn config() -> Config {
-    let digest: [u8; 32] = URL_SAFE_NO_PAD.decode(server::secret_digest(SECRET)).unwrap().try_into().unwrap();
+    let digest: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(server::secret_digest(SECRET))
+        .unwrap()
+        .try_into()
+        .unwrap();
     let pw = PASSWORD_HASH.clone();
     let user = |id, scope, level| User { id, scope, level };
     Config {
         issuer: ISS.into(),
         clients: vec![
-            Client { client_id: "web".into(), num: 1, redirect_uris: vec![RU.into()], secret_sha256: None, keys: vec![], exchange_to: vec![], post_logout_redirect_uris: vec![] },
-            Client { client_id: "backend".into(), num: 2, redirect_uris: vec![RU.into()], secret_sha256: Some(digest), keys: vec![], exchange_to: vec![], post_logout_redirect_uris: vec![] },
-            Client { client_id: "console".into(), num: 3, redirect_uris: vec![RU.into()], secret_sha256: None, keys: vec![], exchange_to: vec![], post_logout_redirect_uris: vec![] },
+            Client {
+                client_id: "web".into(),
+                num: 1,
+                redirect_uris: vec![RU.into()],
+                secret_sha256: None,
+                keys: vec![],
+                exchange_to: vec![],
+                post_logout_redirect_uris: vec![],
+                consent: false,
+                pkce_optional: false,
+            },
+            Client {
+                client_id: "backend".into(),
+                num: 2,
+                redirect_uris: vec![RU.into()],
+                secret_sha256: Some(digest),
+                keys: vec![],
+                exchange_to: vec![],
+                post_logout_redirect_uris: vec![],
+                consent: false,
+                pkce_optional: false,
+            },
+            Client {
+                client_id: "console".into(),
+                num: 3,
+                redirect_uris: vec![RU.into()],
+                secret_sha256: None,
+                keys: vec![],
+                exchange_to: vec![],
+                post_logout_redirect_uris: vec![],
+                consent: false,
+                pkce_optional: false,
+            },
         ],
         accounts: vec![
-            Account { login: "operator".into(), password_hash: pw.clone(), user: user(1, Scope::Central, 1), email: None },
-            Account { login: "alice".into(), password_hash: pw.clone(), user: user(4, Scope::Org(7), 20), email: Some("a@example.org".into()) },
-            Account { login: "bob".into(), password_hash: pw.clone(), user: user(3, Scope::Org(8), 20), email: None },
-            Account { login: "carol".into(), password_hash: pw, user: user(5, Scope::Org(7), 5), email: None },
+            Account {
+                login: "operator".into(),
+                password_hash: pw.clone(),
+                user: user(1, Scope::Central, 1),
+                email: None,
+            },
+            Account {
+                login: "alice".into(),
+                password_hash: pw.clone(),
+                user: user(4, Scope::Org(7), 20),
+                email: Some("a@example.org".into()),
+            },
+            Account {
+                login: "bob".into(),
+                password_hash: pw.clone(),
+                user: user(3, Scope::Org(8), 20),
+                email: None,
+            },
+            Account {
+                login: "carol".into(),
+                password_hash: pw,
+                user: user(5, Scope::Org(7), 5),
+                email: None,
+            },
         ],
         access_ttl: 300,
         id_ttl: 300,
@@ -128,7 +191,12 @@ fn config() -> Config {
         metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),
         admin: Some(AdminConfig {
             client_id: "console".into(),
-            policy: LevelPolicy { manage_users: 10, manage_org_apps: 10, manage_app_roles: 10, manage_apps: 10 },
+            policy: LevelPolicy {
+                manage_users: 10,
+                manage_org_apps: 10,
+                manage_app_roles: 10,
+                manage_apps: 10,
+            },
         }),
     }
 }
@@ -137,7 +205,14 @@ fn model(cfg: &Config) -> authz::State {
     authz::State {
         users: cfg.accounts.iter().map(|a| a.user).collect(),
         org_apps: vec![(7, 1), (7, 2), (7, 3), (8, 1)],
-        app_roles: vec![(4, 1, 2), (4, 2, 1), (3, 1, 3), (5, 1, 5), (5, 3, 1), (1, 3, 1)],
+        app_roles: vec![
+            (4, 1, 2),
+            (4, 2, 1),
+            (3, 1, 3),
+            (5, 1, 5),
+            (5, 3, 1),
+            (1, 3, 1),
+        ],
         tokens: vec![],
         apps: vec![],
     }
@@ -169,7 +244,11 @@ struct Pool {
 }
 
 fn newest(v: &[String], i: u8) -> String {
-    if v.is_empty() { String::new() } else { v[v.len() - 1 - usize::from(i) % v.len()].clone() }
+    if v.is_empty() {
+        String::new()
+    } else {
+        v[v.len() - 1 - usize::from(i) % v.len()].clone()
+    }
 }
 
 fn keep(v: &mut Vec<String>, s: String) {
@@ -189,32 +268,89 @@ enum Auth {
 
 #[derive(Arbitrary, Debug)]
 enum Json {
-    Action { kind: u8, a: u64, b: u64, c: u64, org: Option<u64> },
-    Credentials { login: Val, user_id: u64, password: Val, email: Option<Val> },
-    Password { current: Val, new: Val },
+    Action {
+        kind: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        org: Option<u64>,
+    },
+    Credentials {
+        login: Val,
+        user_id: u64,
+        password: Val,
+        email: Option<Val>,
+    },
+    Password {
+        current: Val,
+        new: Val,
+    },
     Raw(String),
 }
 
 #[derive(Arbitrary, Debug)]
 enum Step {
     /// A request whose query and form fields come from the parameter names the server knows.
-    Request { method: u8, path: u8, query: Vec<(u8, Val)>, form: Vec<(u8, Val)>, auth: Auth, ctype: u8 },
+    Request {
+        method: u8,
+        path: u8,
+        query: Vec<(u8, Val)>,
+        form: Vec<(u8, Val)>,
+        auth: Auth,
+        ctype: u8,
+    },
     /// An administration or account request with a JSON body.
-    Json { path: u8, body: Json, auth: Auth },
+    Json {
+        path: u8,
+        body: Json,
+        auth: Auth,
+    },
     /// Anything at all.
-    Raw { method: u8, uri: String, ctype: String, body: Vec<u8>, auth: Auth },
+    Raw {
+        method: u8,
+        uri: String,
+        ctype: String,
+        body: Vec<u8>,
+        auth: Auth,
+    },
     /// Start a sign-in (GET /authorize with valid parameters) for a client.
-    Start { client: u8 },
+    Start {
+        client: u8,
+    },
     /// Complete a pending sign-in.
-    SignIn { request: u8, login: u8, good_password: bool },
+    SignIn {
+        request: u8,
+        login: u8,
+        good_password: bool,
+    },
     /// Exchange a pooled code with the right verifier.
-    Exchange { client: u8, code: u8, secret: bool },
+    Exchange {
+        client: u8,
+        code: u8,
+        secret: bool,
+    },
     /// A complete sign-in of an account on a client: authorization, form, code exchange.
-    Login { client: u8, login: u8 },
+    Login {
+        client: u8,
+        login: u8,
+    },
     /// A request carrying one of the access tokens obtained so far.
-    Authed { path: u8, token: u8, body: Json },
-    Refresh { client: u8, token: u8, secret: bool },
-    Revoke { client: u8, refresh: bool, token: u8, secret: bool },
+    Authed {
+        path: u8,
+        token: u8,
+        body: Json,
+    },
+    Refresh {
+        client: u8,
+        token: u8,
+        secret: bool,
+    },
+    Revoke {
+        client: u8,
+        refresh: bool,
+        token: u8,
+        secret: bool,
+    },
     Clock(u16),
 }
 
@@ -230,7 +366,11 @@ impl Run {
             Val::Known(i) => KNOWN[usize::from(*i) % KNOWN.len()].to_owned(),
             Val::Pool(i) => {
                 let p = &self.pool;
-                let all: Vec<String> = [&p.code, &p.access, &p.refresh, &p.id_token, &p.request].into_iter().flatten().cloned().collect();
+                let all: Vec<String> = [&p.code, &p.access, &p.refresh, &p.id_token, &p.request]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
                 newest(&all, *i)
             }
             Val::Code(i) => newest(&self.pool.code, *i),
@@ -243,12 +383,14 @@ impl Run {
         }
     }
 
-
     fn auth(&self, a: &Auth) -> Option<String> {
         match a {
             Auth::None => None,
             Auth::Bearer(v) => Some(format!("Bearer {}", self.val(v))),
-            Auth::Basic(u, p) => Some(format!("Basic {}", STANDARD.encode(format!("{}:{}", self.val(u), self.val(p))))),
+            Auth::Basic(u, p) => Some(format!(
+                "Basic {}",
+                STANDARD.encode(format!("{}:{}", self.val(u), self.val(p)))
+            )),
             Auth::Raw(s) => Some(s.clone()),
         }
     }
@@ -270,18 +412,32 @@ impl Run {
             b = b.header(header::AUTHORIZATION, a);
         }
         // Requests the HTTP layer itself would refuse never reach the server.
-        let Ok(req) = b.body(Body::from(body)) else { return };
+        let Ok(req) = b.body(Body::from(body)) else {
+            return;
+        };
         let router = server::router(self.app.clone());
         let (status, location, text) = RT.block_on(async move {
             let r = router.oneshot(req).await.unwrap();
             let status = r.status();
-            let location = r.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let location = r
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let bytes = r.into_body().collect().await.unwrap().to_bytes();
-            (status, location, String::from_utf8_lossy(&bytes).into_owned())
+            (
+                status,
+                location,
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
         });
         assert!(!status.is_server_error(), "{method} {uri}: {status} {text}");
         if *STATS {
-            eprintln!("STAT {method} {} {}", uri.split('?').next().unwrap_or(""), status.as_u16());
+            eprintln!(
+                "STAT {method} {} {}",
+                uri.split('?').next().unwrap_or(""),
+                status.as_u16()
+            );
         }
         self.harvest(location.as_deref(), &text);
     }
@@ -298,7 +454,11 @@ impl Run {
         }
         if let Ok(serde_json::Value::Object(m)) = serde_json::from_str(body) {
             let p = &mut self.pool;
-            for (k, v) in [("access_token", &mut p.access), ("refresh_token", &mut p.refresh), ("id_token", &mut p.id_token)] {
+            for (k, v) in [
+                ("access_token", &mut p.access),
+                ("refresh_token", &mut p.refresh),
+                ("id_token", &mut p.id_token),
+            ] {
                 if let Some(serde_json::Value::String(s)) = m.get(k) {
                     keep(v, s.clone());
                 }
@@ -313,9 +473,17 @@ impl Run {
     }
 
     /// HTTP Basic with the confidential client's secret, or `client_id` in the form.
-    fn client_auth(&self, client: &str, secret: bool, ser: &mut form_urlencoded::Serializer<String>) -> Option<String> {
+    fn client_auth(
+        &self,
+        client: &str,
+        secret: bool,
+        ser: &mut form_urlencoded::Serializer<String>,
+    ) -> Option<String> {
         if secret {
-            Some(format!("Basic {}", STANDARD.encode(format!("{client}:{SECRET}"))))
+            Some(format!(
+                "Basic {}",
+                STANDARD.encode(format!("{client}:{SECRET}"))
+            ))
         } else {
             ser.append_pair("client_id", client);
             None
@@ -357,24 +525,54 @@ impl Run {
 
     fn step(&mut self, s: &Step) {
         match s {
-            Step::Request { method, path, query, form, auth, ctype } => {
+            Step::Request {
+                method,
+                path,
+                query,
+                form,
+                auth,
+                ctype,
+            } => {
                 let mut uri = PATHS[usize::from(*path) % PATHS.len()].to_owned();
                 if !query.is_empty() {
                     uri = format!("{uri}?{}", self.form(query));
                 }
                 let body = self.form(form).into_bytes();
                 let auth = self.auth(auth);
-                self.send(METHODS[usize::from(*method) % METHODS.len()], &uri, CTYPES[usize::from(*ctype) % CTYPES.len()], body, auth);
+                self.send(
+                    METHODS[usize::from(*method) % METHODS.len()],
+                    &uri,
+                    CTYPES[usize::from(*ctype) % CTYPES.len()],
+                    body,
+                    auth,
+                );
             }
             Step::Json { path, body, auth } => {
-                let uri = ["/admin/actions", "/admin/credentials", "/account/password", "/admin/state"][usize::from(*path) % 4];
+                let uri = [
+                    "/admin/actions",
+                    "/admin/credentials",
+                    "/account/password",
+                    "/admin/state",
+                ][usize::from(*path) % 4];
                 let body = self.json(body).into_bytes();
                 let auth = self.auth(auth);
                 self.send("POST", uri, "application/json", body, auth);
             }
-            Step::Raw { method, uri, ctype, body, auth } => {
+            Step::Raw {
+                method,
+                uri,
+                ctype,
+                body,
+                auth,
+            } => {
                 let auth = self.auth(auth);
-                self.send(METHODS[usize::from(*method) % METHODS.len()], uri, ctype, body.clone(), auth);
+                self.send(
+                    METHODS[usize::from(*method) % METHODS.len()],
+                    uri,
+                    ctype,
+                    body.clone(),
+                    auth,
+                );
             }
             Step::Start { client } => {
                 let client = ["web", "backend", "console"][usize::from(*client) % 3];
@@ -387,16 +585,43 @@ impl Run {
                     .append_pair("nonce", "n")
                     .append_pair("code_challenge", CHALLENGE)
                     .append_pair("code_challenge_method", "S256");
-                self.send("GET", &format!("/authorize?{}", ser.finish()), "", Vec::new(), None);
+                self.send(
+                    "GET",
+                    &format!("/authorize?{}", ser.finish()),
+                    "",
+                    Vec::new(),
+                    None,
+                );
             }
-            Step::SignIn { request, login, good_password } => {
-                let login = ["operator", "alice", "bob", "carol", "nobody"][usize::from(*login) % 5];
-                let password = if *good_password { PASSWORD } else { "wrong password" };
+            Step::SignIn {
+                request,
+                login,
+                good_password,
+            } => {
+                let login =
+                    ["operator", "alice", "bob", "carol", "nobody"][usize::from(*login) % 5];
+                let password = if *good_password {
+                    PASSWORD
+                } else {
+                    "wrong password"
+                };
                 let mut ser = form_urlencoded::Serializer::new(String::new());
-                ser.append_pair("request", &self.val(&Val::Request(*request))).append_pair("login", login).append_pair("password", password);
-                self.send("POST", "/authorize", CTYPES[0], ser.finish().into_bytes(), None);
+                ser.append_pair("request", &self.val(&Val::Request(*request)))
+                    .append_pair("login", login)
+                    .append_pair("password", password);
+                self.send(
+                    "POST",
+                    "/authorize",
+                    CTYPES[0],
+                    ser.finish().into_bytes(),
+                    None,
+                );
             }
-            Step::Exchange { client, code, secret } => {
+            Step::Exchange {
+                client,
+                code,
+                secret,
+            } => {
                 let client = ["web", "backend", "console"][usize::from(*client) % 3];
                 let mut ser = form_urlencoded::Serializer::new(String::new());
                 ser.append_pair("grant_type", "authorization_code")
@@ -404,7 +629,10 @@ impl Run {
                     .append_pair("redirect_uri", RU)
                     .append_pair("code_verifier", VERIFIER);
                 let auth = if *secret {
-                    Some(format!("Basic {}", STANDARD.encode(format!("{client}:{SECRET}"))))
+                    Some(format!(
+                        "Basic {}",
+                        STANDARD.encode(format!("{client}:{SECRET}"))
+                    ))
                 } else {
                     ser.append_pair("client_id", client);
                     None
@@ -413,8 +641,16 @@ impl Run {
             }
             Step::Login { client, login } => {
                 self.step(&Step::Start { client: *client });
-                self.step(&Step::SignIn { request: 0, login: *login, good_password: true });
-                self.step(&Step::Exchange { client: *client, code: 0, secret: client % 3 == 1 });
+                self.step(&Step::SignIn {
+                    request: 0,
+                    login: *login,
+                    good_password: true,
+                });
+                self.step(&Step::Exchange {
+                    client: *client,
+                    code: 0,
+                    secret: client % 3 == 1,
+                });
             }
             Step::Authed { path, token, body } => {
                 let (method, uri) = [
@@ -425,24 +661,58 @@ impl Run {
                     ("POST", "/admin/credentials"),
                     ("POST", "/account/password"),
                 ][usize::from(*path) % 6];
-                let body = if method == "POST" && uri != "/userinfo" { self.json(body).into_bytes() } else { Vec::new() };
+                let body = if method == "POST" && uri != "/userinfo" {
+                    self.json(body).into_bytes()
+                } else {
+                    Vec::new()
+                };
                 let auth = Some(format!("Bearer {}", self.val(&Val::Access(*token))));
-                self.send(method, uri, if body.is_empty() { "" } else { "application/json" }, body, auth);
+                self.send(
+                    method,
+                    uri,
+                    if body.is_empty() {
+                        ""
+                    } else {
+                        "application/json"
+                    },
+                    body,
+                    auth,
+                );
             }
-            Step::Refresh { client, token, secret } => {
+            Step::Refresh {
+                client,
+                token,
+                secret,
+            } => {
                 let client = ["web", "backend", "console"][usize::from(*client) % 3];
                 let mut ser = form_urlencoded::Serializer::new(String::new());
-                ser.append_pair("grant_type", "refresh_token").append_pair("refresh_token", &self.val(&Val::Refresh(*token)));
+                ser.append_pair("grant_type", "refresh_token")
+                    .append_pair("refresh_token", &self.val(&Val::Refresh(*token)));
                 let auth = self.client_auth(client, *secret, &mut ser);
                 self.send("POST", "/token", CTYPES[0], ser.finish().into_bytes(), auth);
             }
-            Step::Revoke { client, refresh, token, secret } => {
+            Step::Revoke {
+                client,
+                refresh,
+                token,
+                secret,
+            } => {
                 let client = ["web", "backend", "console"][usize::from(*client) % 3];
-                let t = if *refresh { Val::Refresh(*token) } else { Val::Access(*token) };
+                let t = if *refresh {
+                    Val::Refresh(*token)
+                } else {
+                    Val::Access(*token)
+                };
                 let mut ser = form_urlencoded::Serializer::new(String::new());
                 ser.append_pair("token", &self.val(&t));
                 let auth = self.client_auth(client, *secret, &mut ser);
-                self.send("POST", "/revoke", CTYPES[0], ser.finish().into_bytes(), auth);
+                self.send(
+                    "POST",
+                    "/revoke",
+                    CTYPES[0],
+                    ser.finish().into_bytes(),
+                    auth,
+                );
             }
             Step::Clock(d) => {
                 self.clock.fetch_add(u64::from(*d), Ordering::SeqCst);
@@ -461,7 +731,11 @@ fuzz_target!(|steps: Vec<Step>| {
     let m = model(&cfg);
     let keys = KeySet::new(SignKey::from_seed(&[7u8; 32]).unwrap());
     let app = App::new(cfg, keys, m, Arc::new(move || c.load(Ordering::SeqCst))).unwrap();
-    let mut run = Run { app, clock, pool: Pool::default() };
+    let mut run = Run {
+        app,
+        clock,
+        pool: Pool::default(),
+    };
     for s in &steps {
         run.step(s);
     }

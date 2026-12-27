@@ -173,6 +173,12 @@ PKCE with `S256` only (constant-time check, RFC 7636 test vector), single-use
 authorization codes bound to client, account, redirect URI and challenge, replay
 reported for revocation, exact redirect URI matching (RFC 9700).
 
+PKCE is required of every application by default. A confidential application may be
+registered with `"pkce_optional": true`, for OpenID Connect clients that do not send it:
+its requests then need a `nonce`, as RFC 9700 (2.1.1) allows, and a verifier sent for a
+code issued without a challenge is refused, which closes the PKCE downgrade. A public
+application cannot have the option.
+
 ### Signed tokens (`crates/tokens`)
 
 EdDSA over Ed25519 (RFC 8037) or ES256, ECDSA over P-256 (RFC 7518), through

@@ -247,7 +247,7 @@ mod tests {
                 redirect_uri: "https://app.example/cb".into(),
                 state: None,
                 nonce: None,
-                challenge: "c".repeat(43),
+                challenge: Some("c".repeat(43)),
                 scope: "openid".into(),
                 expires_at: 1000 + i,
                 attempts: 0,
