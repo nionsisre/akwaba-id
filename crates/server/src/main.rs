@@ -102,7 +102,7 @@ struct FileConfig {
     saml: Option<FileSaml>,
 }
 
-/// The identity provider signs with the RS256 key (`id_token_keys`); its certificate is
+/// The identity provider signs with the RS256 key (`id_token_signing_keys`); its certificate is
 /// published in `/saml/metadata`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

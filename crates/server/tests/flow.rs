@@ -1990,7 +1990,6 @@ async fn console_is_served_with_its_own_policy() {
     let t = setup();
     let r = get(&t, "/console/").await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let csp = r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(
         csp.contains("script-src 'self'")
@@ -4647,6 +4646,7 @@ async fn saml_sign_in_answers_a_signed_assertion_to_the_registered_provider_only
         None,
     )
     .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let csp = r.headers[header::CONTENT_SECURITY_POLICY]
         .to_str()
         .unwrap()

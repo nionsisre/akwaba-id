@@ -63,6 +63,7 @@ test these rules; Akwaba ID **proves** them.
 | **Passkeys** | WebAuthn sign-in with fingerprint, face or device PIN, user verification required, only public keys stored, counters checked against cloned authenticators, `amr` in ID tokens; added from the console with the current password |
 | **Two-step sign-in** | Authenticator apps (TOTP, RFC 6238) after the password, secrets encrypted under a vault-sealed key, each code once, ten single-use recovery codes, per-account attempt limit, `amr` `otp` and `mfa` |
 | **External providers** | Sign-in through Google, Microsoft Entra ID, GitLab, Okta, Keycloak or any OpenID Connect provider, and GitHub (OAuth, the account's number as identity), as a client with PKCE `S256`, `nonce`, `state` bound to the browser and ID tokens checked against the provider's keys (RS256, ES256, EdDSA); an external identity opens only the account that linked it, from the console with its password; the second step still applies |
+| **SAML 2.0** | Identity provider for applications that speak SAML only (Web Browser SSO, HTTP-Redirect and HTTP-POST): assertions signed with RSA-SHA256, written directly in canonical form and checked in CI by `xmlsec1`; no XML signature is ever verified, requests are read without DTD and answered at the provider's registered address only; signing in is the model's `Login` |
 | **Directories** | Passwords checked by Active Directory, OpenLDAP, FreeIPA or 389 DS, by a bind over LDAPS or StartTLS (rustls, AWS-LC): UPN or DN template, or search by a service account, inputs escaped (RFC 4514, 4515), empty passwords never sent; accounts and roles optionally provisioned from the person's groups, as requests of an administrator account the model authorizes |
 | **Consent** | Third-party applications ask the person before their first sign-in, scope by scope; remembered, listed and withdrawn from the console; `prompt=consent`, `consent_required`; `userinfo` releases claims by the token's scopes |
 | **Account recovery** | Address confirmation and password reset by mail (SMTP over TLS), single-use links bound to the address, same answer whether or not an account exists, signed out everywhere after a reset |
@@ -214,6 +215,8 @@ the model's.
   requested
 - [x] stable configuration format and administration API
 - [x] sign-in through external OpenID Connect providers, the link proved in the model
+- [x] sign-in through GitHub
+- [x] SAML 2.0 identity provider
 - [x] LDAP and Active Directory as a password source
 - [x] accounts and roles provisioned from directory groups, bounded by proof
 - [ ] review of the eleven translations by native speakers

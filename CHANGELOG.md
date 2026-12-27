@@ -8,6 +8,14 @@ new major version.
 
 ## [Unreleased]
 
+### Added
+
+- SAML 2.0 identity provider (Web Browser SSO, HTTP-Redirect and HTTP-POST bindings),
+  for the service providers of `saml`: assertions signed with RSA-SHA256 by the RS256
+  key, written in canonical form and checked in CI by `xmlsec1`; metadata at
+  `/saml/metadata`. Requests are read without DTD and answered at the registered
+  address only; no XML signature is ever verified. Signing in is the model's `Login`.
+
 ## [1.3.0] - 2026-12-27
 
 ### Added

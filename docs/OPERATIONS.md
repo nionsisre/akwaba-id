@@ -227,6 +227,53 @@ an OAuth app (GitHub, Settings, Developer settings, OAuth Apps) with the callbac
   (`https://github.example.com`); the API is then read under `/api/v3`.
 - The client secret is required.
 
+## SAML 2.0
+
+For an application that speaks SAML only, the server is its identity provider. It
+signs with the RS256 key (`id_token_signing_keys`), whose certificate it publishes.
+Make one from the key (PKCS#8 DER, as `akwaba-id gen-key` writes it):
+
+```sh
+openssl pkey -inform DER -in /etc/akwaba-id/rs256.key -out rs256.pem
+openssl req -x509 -new -key rs256.pem -subj "/CN=akwaba-id" -days 3650 -out /etc/akwaba-id/saml.crt
+shred -u rs256.pem
+```
+
+Then declare the service providers:
+
+```json
+"saml": {
+  "certificate_file": "/etc/akwaba-id/saml.crt",
+  "service_providers": [
+    {
+      "entity_id": "https://wiki.example.com/saml/metadata",
+      "acs_url": "https://wiki.example.com/saml/acs",
+      "num": 30,
+      "name_id": "persistent"
+    }
+  ]
+}
+```
+
+- Give the application the metadata at `<issuer>/saml/metadata`: entity ID (that same
+  address), certificate, and the sign-in address `<issuer>/saml/sso` (HTTP-Redirect
+  and HTTP-POST bindings).
+- `num` is the application in the authorization model, registered at start like any
+  application and distinct from every OpenID Connect client's. An organization enables
+  it and roles apply to it as for any application: signing in is the model's `Login`,
+  refused for an account the model does not allow.
+- `name_id`: `persistent` (the account's identifier, the `sub` of OpenID Connect) or
+  `email` (the account's address, only once verified). A verified address is also
+  sent as the `email` attribute.
+- Answers go only to `acs_url`, by HTTP-POST; a request naming another address, an
+  unknown provider, another binding or carrying a DTD is refused. Requests need not be
+  signed and their signatures are not checked: they only name the provider, and the
+  answer can only reach its registered address.
+- The assertion is signed (RSA-SHA256, exclusive canonicalization), valid five minutes,
+  for that provider alone (`Audience`, `Recipient`, `InResponseTo`). The browser
+  session is used (`ForceAuthn` asks for a new sign-in); sign-out at the application is
+  the application's own, single logout is not supported.
+
 ## Directories (LDAP, Active Directory)
 
 An account's password may be checked by an LDAP directory. Declare the directory, then
