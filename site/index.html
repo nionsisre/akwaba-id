@@ -131,6 +131,7 @@ footer a { color: var(--ink-2); }
       <li><b>OpenID</b> conformance: Basic and Config OP</li>
       <li><b>One</b> binary, one SQLite file</li>
       <li><b>Apache</b> 2.0</li>
+      <li><b>crates.io</b> and <b>ghcr.io</b> 1.0.1</li>
     </ul>
   </div>
 </div>
@@ -202,7 +203,30 @@ footer a { color: var(--ink-2); }
 <section id="start" class="alt">
   <div class="wrap">
     <h2>Get started</h2>
-    <p class="sub">Run the published image (<code>linux/amd64</code> and <code>linux/arm64</code>), install the binary with <code>cargo install akwaba-id-server</code>, or build it from source.</p>
+    <p class="sub">Install the binary from crates.io, run the published image (<code>linux/amd64</code> and <code>linux/arm64</code>), or build it from source. Each gives the same <code>akwaba-id</code> binary.</p>
+    <div class="two" style="margin-bottom:32px">
+      <div>
+        <h3>From crates.io</h3>
+<pre><code>cargo install akwaba-id-server --locked
+akwaba-id gen-key signing.key
+printf %s 'choose a long password' \
+  | akwaba-id hash-password
+curl -fsSLO https://raw.githubusercontent.com/\
+nionsisre/akwaba-id/v1.0.1/examples/config.json
+<span class="c"># paste the hash into "password_hash"</span>
+akwaba-id run config.json</code></pre>
+      </div>
+      <div>
+        <h3>The crates</h3>
+        <p>The server installs the <code>akwaba-id</code> binary; it needs a recent stable Rust and a C compiler (for AWS-LC). Its building blocks are published as libraries.</p>
+        <ul class="checks">
+          <li><a href="https://crates.io/crates/akwaba-id-server"><code>akwaba-id-server</code></a>: HTTP server, journal, vault, console, command line</li>
+          <li><a href="https://crates.io/crates/akwaba-id-authz"><code>akwaba-id-authz</code></a>: the authorization model, port of the Lean model</li>
+          <li><a href="https://crates.io/crates/akwaba-id-oidc"><code>akwaba-id-oidc</code></a>: PKCE, authorization codes, redirect URIs</li>
+          <li><a href="https://crates.io/crates/akwaba-id-tokens"><code>akwaba-id-tokens</code></a>: signed tokens, ML-DSA, rotation, JWKS</li>
+        </ul>
+      </div>
+    </div>
     <div class="two">
       <div>
         <h3>With Docker</h3>

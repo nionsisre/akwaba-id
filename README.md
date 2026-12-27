@@ -85,8 +85,35 @@ test these rules; Akwaba ID **proves** them.
 
 ## Quick start
 
-Install the `akwaba-id` binary from crates.io (`cargo install akwaba-id-server`), run the
-published Docker image (below), or build from this repository:
+Three ways to run it: install the binary from crates.io, run the published Docker image,
+or build from this repository. Each gives the same `akwaba-id` binary.
+
+### From crates.io
+
+The server is published as [`akwaba-id-server`](https://crates.io/crates/akwaba-id-server),
+which installs the `akwaba-id` binary. It needs a recent stable Rust and a C compiler (for
+AWS-LC); `--locked` builds with the exact dependency versions that were tested.
+
+```sh
+cargo install akwaba-id-server --locked
+akwaba-id gen-key signing.key                   # Ed25519 signing key, mode 0600
+printf %s 'choose a long password' | akwaba-id hash-password
+curl -fsSLO https://raw.githubusercontent.com/nionsisre/akwaba-id/v1.0.1/examples/config.json
+# paste the hash into "password_hash"
+akwaba-id run config.json
+```
+
+To upgrade, run `cargo install akwaba-id-server --locked` again. The building blocks are
+published too, for use as libraries:
+
+| Crate | What it holds |
+|---|---|
+| [`akwaba-id-authz`](https://crates.io/crates/akwaba-id-authz) | the authorization model, line by line port of the Lean model |
+| [`akwaba-id-oidc`](https://crates.io/crates/akwaba-id-oidc) | PKCE, single-use authorization codes, exact redirect URI matching |
+| [`akwaba-id-tokens`](https://crates.io/crates/akwaba-id-tokens) | signed tokens (EdDSA, ES256, RS256, ML-DSA), key rotation, JWKS, discovery |
+| [`akwaba-id-server`](https://crates.io/crates/akwaba-id-server) | the HTTP server, journal, vault, sign-in pages, console and command line |
+
+### From source
 
 ```sh
 cargo build --release
