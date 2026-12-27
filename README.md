@@ -17,9 +17,9 @@ specified and proved in Lean 4, then checked against the running code.
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
 [![Version](https://img.shields.io/badge/version-1.0.1-E0714C?style=flat-square)](CHANGELOG.md)
 [![crates.io](https://img.shields.io/badge/crates.io-akwaba--id--server-1E1A17?style=flat-square&logo=rust)](https://crates.io/crates/akwaba-id-server)
-[![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](#status-and-roadmap)
+[![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](CHANGELOG.md)
 
-[Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Roadmap](#status-and-roadmap) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 <br>
 
@@ -183,49 +183,6 @@ fuzz/              fuzz targets for the whole server and for token verification
 deploy/            systemd unit, container image, backup script
 docs/              operations guide
 ```
-
-## Status and roadmap
-
-Version 1.0.0 (27 December 2026) is the first stable version: the protocol core, the
-proofs, client authentication without shared secrets, passkeys and authenticator apps,
-consent, account recovery, the vault, the administration and the operations tooling,
-covered by 147 tests, fuzzing and differential testing against the Lean model. From
-1.0, the configuration format, the administration API, the stored state and the command
-line change incompatibly only in a new major version. Changes are listed in
-[CHANGELOG.md](CHANGELOG.md).
-
-Version 1.1.0 adds sign-in through external OpenID Connect providers (Google,
-Microsoft Entra ID and any conforming provider), each identity linked by the account
-holder, with the link's rules proved in the model.
-
-Version 1.4.0 adds a SAML 2.0 identity provider for applications that speak SAML
-only: it signs assertions it writes itself in canonical form, never verifies a third
-party's XML signature, and signing in stays the model's `Login`.
-
-Version 1.3.0 adds sign-in through GitHub, and provisions accounts and roles from
-the person's directory groups,
-as requests of an administrator account the operator names: whatever the directory
-says, it can do nothing that account could not, which `proofs/Authz/Provision.lean`
-proves over the whole synchronization.
-
-Version 1.2.0 lets an LDAP directory (Active Directory, OpenLDAP, FreeIPA, 389 DS)
-check the passwords of the accounts that name it; the accounts and their rights stay
-the model's.
-
-- [x] post-quantum readiness: ML-DSA signatures (FIPS 204) as an option, hybrid
-  X25519MLKEM768 key exchange for outgoing connections
-- [x] OpenID Foundation conformance suite: the Basic OP and Config OP profiles pass
-  (Basic OP: every module completes, none fails); certification itself is not yet
-  requested
-- [x] stable configuration format and administration API
-- [x] sign-in through external OpenID Connect providers, the link proved in the model
-- [x] sign-in through GitHub
-- [x] SAML 2.0 identity provider
-- [x] LDAP and Active Directory as a password source
-- [x] accounts and roles provisioned from directory groups, bounded by proof
-- [ ] review of the eleven translations by native speakers
-- [ ] independent security review
-- [ ] OpenID certification (Basic OP, Config OP)
 
 ## Technical design
 
