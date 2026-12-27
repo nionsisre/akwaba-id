@@ -4538,9 +4538,6 @@ fn saml_cert() -> Vec<u8> {
 fn setup_saml() -> T {
     let mut t = setup();
     let clock = t.clock.clone();
-    let mut m = model();
-    // Organization 7 enabled the SAML application 20.
-    m.org_apps.push((7, 20));
     t.app = App::open(
         Config {
             saml: Some(server::saml::Idp {
@@ -4555,7 +4552,7 @@ fn setup_saml() -> T {
             ..config()
         },
         server_keys(),
-        m,
+        model(),
         Arc::new(move || clock.load(Ordering::SeqCst)),
         &t.db,
     )
@@ -4610,8 +4607,18 @@ fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
 async fn saml_sign_in_answers_a_signed_assertion_to_the_registered_provider_only() {
     use base64::Engine;
     let t = setup_saml();
-    // The application is registered in the model from the configuration.
+    // The application is registered in the model from the configuration; organization 7
+    // enables it, as for any application.
     assert!(t.app.model().apps.contains(&20));
+    let op = access_for(&t, "console", "operator").await;
+    let r = admin_json(
+        &t,
+        "/admin/actions",
+        &op,
+        r#"{"EnableApp":{"org":7,"client":20}}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let md = get(&t, "/saml/metadata").await;
     assert_eq!(md.status, StatusCode::OK);
     assert!(
