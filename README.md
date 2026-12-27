@@ -101,7 +101,7 @@ AWS-LC); `--locked` builds with the exact dependency versions that were tested.
 cargo install akwaba-id-server --locked
 akwaba-id gen-key signing.key                   # Ed25519 signing key, mode 0600
 printf %s 'choose a long password' | akwaba-id hash-password
-curl -fsSLO https://raw.githubusercontent.com/nionsisre/akwaba-id/v1.2.0/examples/config.json
+curl -fsSLO https://raw.githubusercontent.com/nionsisre/akwaba-id/v1.3.0/examples/config.json
 # paste the hash into "password_hash"
 akwaba-id run config.json
 ```
@@ -142,7 +142,7 @@ $B gen-key signing.key --vault vault.json < passphrase.txt
 ### With Docker
 
 Each version is published as a multi-platform image (`linux/amd64`, `linux/arm64`):
-`ghcr.io/nionsisre/akwaba-id`, tagged `1.2.0`, `1.2`, `1` and `latest`. It holds the
+`ghcr.io/nionsisre/akwaba-id`, tagged `1.3.0`, `1.3`, `1` and `latest`. It holds the
 server only, runs as an unprivileged user, and keeps its state in `/var/lib/akwaba-id`.
 
 ```sh
@@ -166,7 +166,7 @@ probe `GET /health` from the orchestrator. Behind a TLS proxy, set `issuer` to t
 CI runs these same steps on every change. Each image carries its build provenance:
 
 ```sh
-gh attestation verify oci://ghcr.io/nionsisre/akwaba-id:1.2.0 -R nionsisre/akwaba-id
+gh attestation verify oci://ghcr.io/nionsisre/akwaba-id:1.3.0 -R nionsisre/akwaba-id
 ```
 
 ## Architecture
@@ -197,7 +197,7 @@ Version 1.1.0 adds sign-in through external OpenID Connect providers (Google,
 Microsoft Entra ID and any conforming provider), each identity linked by the account
 holder, with the link's rules proved in the model.
 
-The next version adds sign-in through GitHub, and provisions accounts and roles from
+Version 1.3.0 adds sign-in through GitHub, and provisions accounts and roles from
 the person's directory groups,
 as requests of an administrator account the operator names: whatever the directory
 says, it can do nothing that account could not, which `proofs/Authz/Provision.lean`
