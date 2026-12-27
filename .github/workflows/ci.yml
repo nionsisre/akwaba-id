@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, github-signin]
+    branches: [main]
   pull_request:
 
 permissions:
