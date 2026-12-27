@@ -185,24 +185,23 @@ fn d_dir_timeout() -> u64 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileProvider {
+    /// `oidc` (by default) or `github`.
+    #[serde(default)]
+    kind: server::upstream::Kind,
     /// Short name, lowercase (`google`).
     name: String,
     /// Identifier in the authorization model, distinct for each provider.
     num: u64,
     /// What the sign-in button names (`Google`).
     label: String,
-    /// The provider's issuer, exactly as its discovery document gives it.
-    issuer: String,
+    /// The provider's issuer, exactly as its discovery document gives it; for GitHub,
+    /// `https://github.com` by default, or a GitHub Enterprise Server's address.
+    issuer: Option<String>,
     client_id: String,
     /// File holding the client secret; absent for a public client (PKCE alone).
     client_secret_file: Option<String>,
-    /// Scopes asked; `openid email` by default.
-    #[serde(default = "d_scope")]
-    scope: String,
-}
-
-fn d_scope() -> String {
-    "openid email".into()
+    /// Scopes asked; `openid email` by default, none for GitHub.
+    scope: Option<String>,
 }
 
 /// Outgoing mail, for password reset and address verification.
@@ -625,14 +624,25 @@ fn load(path: &str) -> Result<(App, String), String> {
             }
             None => None,
         };
+        use server::upstream::Kind;
+        let issuer = match (p.kind, p.issuer) {
+            (_, Some(i)) => i,
+            (Kind::Github, None) => server::upstream::GITHUB.into(),
+            (Kind::Oidc, None) => return Err(format!("provider {}: issuer missing", p.name)),
+        };
+        let scope = p.scope.unwrap_or_else(|| match p.kind {
+            Kind::Oidc => "openid email".into(),
+            Kind::Github => String::new(),
+        });
         providers.push(server::upstream::Provider {
+            kind: p.kind,
             num: p.num,
             name: p.name,
             label: p.label,
-            issuer: p.issuer,
+            issuer,
             client_id: p.client_id,
             client_secret,
-            scope: p.scope,
+            scope,
         });
     }
     let mut directories: Vec<std::sync::Arc<dyn server::directory::Directory>> = Vec::new();

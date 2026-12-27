@@ -3712,6 +3712,7 @@ fn open_social(db: &str, clock: Arc<AtomicU64>, mail: Arc<Mailbox>, up: Arc<Fake
             outbox: Some(mail),
             totp_key: Some(Arc::new(server::totp::SecretKey::new(&[9u8; 32]).unwrap())),
             providers: vec![server::upstream::Provider {
+                kind: server::upstream::Kind::Oidc,
                 num: 50,
                 name: "upstream".into(),
                 label: "Upstream".into(),
@@ -4327,5 +4328,191 @@ async fn directory_groups_provision_through_the_model() {
     assert_eq!(
         try_password(&t, "dave", "dave directory pass").await,
         StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+// ---------------------------------------------------------------- GitHub
+
+/// A fake GitHub: its token endpoint (secret in the form, refusals as 200 with `error`)
+/// and `GET /user`. Codes carry (PKCE challenge, account number).
+#[derive(Default)]
+struct FakeGh {
+    codes: std::sync::Mutex<HashMap<String, (String, u64)>>,
+}
+
+impl server::upstream::Upstream for FakeGh {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        Err(format!("unexpected GET {url}"))
+    }
+
+    fn post_form(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+        basic: Option<(&str, &str)>,
+    ) -> Result<Value, String> {
+        assert_eq!(url, "https://github.com/login/oauth/access_token");
+        assert_eq!(basic, None, "GitHub takes the secret in the form");
+        let f: HashMap<&str, &str> = form.iter().copied().collect();
+        assert_eq!(
+            (f["client_id"], f["client_secret"]),
+            ("akwaba-gh", "gh-secret")
+        );
+        assert_eq!(f["redirect_uri"], format!("{ISS}/upstream/callback"));
+        let Some((challenge, id)) = self.codes.lock().unwrap().remove(f["code"]) else {
+            return Ok(serde_json::json!({"error": "bad_verification_code"}));
+        };
+        if server::upstream::challenge(f["code_verifier"]) != challenge {
+            return Ok(serde_json::json!({"error": "bad_verification_code"}));
+        }
+        Ok(
+            serde_json::json!({"access_token": format!("gho_{id}"), "token_type": "bearer", "scope": ""}),
+        )
+    }
+
+    fn get_json_bearer(&self, url: &str, token: &str) -> Result<Value, String> {
+        assert_eq!(url, "https://api.github.com/user");
+        let id: u64 = token
+            .strip_prefix("gho_")
+            .ok_or("bad token")?
+            .parse()
+            .unwrap();
+        // The login may change; the number does not.
+        Ok(serde_json::json!({"id": id, "login": format!("octo{id}")}))
+    }
+}
+
+fn setup_github() -> (T, Arc<FakeGh>) {
+    let mut t = setup();
+    let gh = Arc::new(FakeGh::default());
+    let clock = t.clock.clone();
+    t.app = App::open(
+        Config {
+            providers: vec![server::upstream::Provider {
+                kind: server::upstream::Kind::Github,
+                num: 60,
+                name: "github".into(),
+                label: "GitHub".into(),
+                issuer: server::upstream::GITHUB.into(),
+                client_id: "akwaba-gh".into(),
+                client_secret: Some(zeroize::Zeroizing::new("gh-secret".into())),
+                scope: String::new(),
+            }],
+            upstream: Some(gh.clone()),
+            ..config()
+        },
+        server_keys(),
+        model(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        &t.db,
+    )
+    .unwrap();
+    t.router = server::router(t.app.clone());
+    (t, gh)
+}
+
+/// The person at GitHub, account `id`, allows the request: where the browser comes back.
+fn at_github(gh: &FakeGh, location: &str, id: u64) -> String {
+    assert!(
+        location.starts_with("https://github.com/login/oauth/authorize?"),
+        "{location}"
+    );
+    let q = query(location);
+    assert_eq!(q["client_id"], "akwaba-gh");
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert!(
+        !q.contains_key("nonce") && !q.contains_key("scope"),
+        "{location}"
+    );
+    let mut codes = gh.codes.lock().unwrap();
+    let code = format!("gh-code-{}", codes.len() + 1);
+    codes.insert(code.clone(), (q["code_challenge"].clone(), id));
+    format!("/upstream/callback?code={code}&state={}", q["state"])
+}
+
+async fn github_sign_in(t: &T, gh: &FakeGh, id: u64, spoil: bool) -> Resp {
+    let page = get(t, &authorize_uri("web", &[])).await;
+    assert!(
+        page.body
+            .contains("value=\"github\">Sign in with GitHub</button>")
+    );
+    let rid = request_id(&page.body);
+    let r = post(
+        t,
+        "/authorize",
+        &[("request", &rid), ("provider", "github")],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let mut back = at_github(gh, &r.location().unwrap(), id);
+    if spoil {
+        back = back.replace("gh-code-", "gh-spoilt-");
+    }
+    get_cookie(t, &back, &upstream_cookie(&r)).await
+}
+
+#[tokio::test]
+async fn a_github_account_signs_in_only_to_the_account_that_linked_it() {
+    let (t, gh) = setup_github();
+    assert_eq!(t.app.model().providers, vec![60]);
+    let csp = get(&t, &authorize_uri("web", &[])).await.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(csp.contains("https://github.com;"), "{csp}");
+    // Not linked yet: nothing opens.
+    let r = github_sign_in(&t, &gh, 4242, false).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    assert!(
+        r.body
+            .contains("This GitHub account is not linked to an account here.")
+    );
+
+    // Alice links GitHub account 4242, through the same flow as any provider.
+    let tok = access_for(&t, "console", "alice").await;
+    let r = admin_json(
+        &t,
+        "/account/links/options",
+        &tok,
+        r#"{"provider":"github","current_password":"correct horse","return_to":"https://app.example/account"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let path = r.json()["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(ISS)
+        .unwrap()
+        .to_owned();
+    let r = get(&t, &path).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let back = at_github(&gh, &r.location().unwrap(), 4242);
+    let r = get_cookie(&t, &back, &upstream_cookie(&r)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(
+        r.location().unwrap().ends_with("?linked=ok"),
+        "{:?}",
+        r.location()
+    );
+    let links = t.app.model().links;
+    assert_eq!(links.len(), 1);
+    assert_eq!((links[0].provider, links[0].user), (60, ALICE.id));
+
+    // Account 4242 now signs in to Alice's account, and only to hers.
+    let r = github_sign_in(&t, &gh, 4242, false).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let q = query(&r.location().unwrap());
+    let c = id_claims(&t, &exchange(&t, &q["code"]).await);
+    assert_eq!(c.sub, ALICE.id.to_string());
+    assert_eq!(
+        github_sign_in(&t, &gh, 77, false).await.status,
+        StatusCode::UNAUTHORIZED,
+        "another GitHub account opens nothing"
+    );
+    // A code GitHub refuses (200 with an error) opens nothing either.
+    assert_eq!(
+        github_sign_in(&t, &gh, 4242, true).await.status,
+        StatusCode::UNAUTHORIZED
     );
 }

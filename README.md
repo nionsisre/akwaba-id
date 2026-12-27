@@ -62,7 +62,7 @@ test these rules; Akwaba ID **proves** them.
 | **Protocols** | OpenID Connect authorization code flow with PKCE `S256`, discovery, JWKS, userinfo, refresh token rotation with reuse detection, revocation (RFC 7009), `iss` in responses (RFC 9207), RFC 9700 hardening |
 | **Passkeys** | WebAuthn sign-in with fingerprint, face or device PIN, user verification required, only public keys stored, counters checked against cloned authenticators, `amr` in ID tokens; added from the console with the current password |
 | **Two-step sign-in** | Authenticator apps (TOTP, RFC 6238) after the password, secrets encrypted under a vault-sealed key, each code once, ten single-use recovery codes, per-account attempt limit, `amr` `otp` and `mfa` |
-| **External providers** | Sign-in through Google, Microsoft Entra ID, GitLab, Okta, Keycloak or any OpenID Connect provider, as a client with PKCE `S256`, `nonce`, `state` bound to the browser and ID tokens checked against the provider's keys (RS256, ES256, EdDSA); an external identity opens only the account that linked it, from the console with its password; the second step still applies |
+| **External providers** | Sign-in through Google, Microsoft Entra ID, GitLab, Okta, Keycloak or any OpenID Connect provider, and GitHub (OAuth, the account's number as identity), as a client with PKCE `S256`, `nonce`, `state` bound to the browser and ID tokens checked against the provider's keys (RS256, ES256, EdDSA); an external identity opens only the account that linked it, from the console with its password; the second step still applies |
 | **Directories** | Passwords checked by Active Directory, OpenLDAP, FreeIPA or 389 DS, by a bind over LDAPS or StartTLS (rustls, AWS-LC): UPN or DN template, or search by a service account, inputs escaped (RFC 4514, 4515), empty passwords never sent; accounts and roles optionally provisioned from the person's groups, as requests of an administrator account the model authorizes |
 | **Consent** | Third-party applications ask the person before their first sign-in, scope by scope; remembered, listed and withdrawn from the console; `prompt=consent`, `consent_required`; `userinfo` releases claims by the token's scopes |
 | **Account recovery** | Address confirmation and password reset by mail (SMTP over TLS), single-use links bound to the address, same answer whether or not an account exists, signed out everywhere after a reset |
@@ -197,7 +197,8 @@ Version 1.1.0 adds sign-in through external OpenID Connect providers (Google,
 Microsoft Entra ID and any conforming provider), each identity linked by the account
 holder, with the link's rules proved in the model.
 
-The next version provisions accounts and roles from the person's directory groups,
+The next version adds sign-in through GitHub, and provisions accounts and roles from
+the person's directory groups,
 as requests of an administrator account the operator names: whatever the directory
 says, it can do nothing that account could not, which `proofs/Authz/Provision.lean`
 proves over the whole synchronization.

@@ -10,6 +10,11 @@ new major version.
 
 ### Added
 
+- Sign-in through GitHub and GitHub Enterprise Server (`"kind": "github"` in a
+  provider): OAuth with PKCE, the access token used once to read the account and
+  dropped, the account's number as identity, so a renamed account keeps its link. Linked
+  and used like any provider.
+
 - Accounts and roles provisioned from directory groups (`provision` in a directory):
   at each sign-in, the person's groups become requests of an administrator account
   the operator names, each authorized by the model; refused ones are not applied. A

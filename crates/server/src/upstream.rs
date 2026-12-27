@@ -8,6 +8,11 @@
 //! (see `proofs/Authz/Links.lean`): no account is created, and no account is found by
 //! its address.
 //!
+//! GitHub (and GitHub Enterprise Server) is no OpenID Connect provider: no discovery, no
+//! ID token. For `Kind::Github` the code (PKCE `S256` too) is exchanged for an access
+//! token, used once to read the account (`GET /user`) and dropped; the subject is the
+//! account's number, which never changes, not its login, which may.
+//!
 //! Calls to the provider go through `Upstream`, so that tests answer them without a
 //! network; `Http` is the real one (HTTPS with rustls and AWS-LC).
 
@@ -17,23 +22,40 @@ use std::sync::{Arc, Mutex};
 use tokens::{UpstreamError, UpstreamIdentity, UpstreamKey};
 use zeroize::Zeroizing;
 
+/// What a provider speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// OpenID Connect: discovery, ID token.
+    #[default]
+    Oidc,
+    /// GitHub's OAuth: the account read from its API.
+    Github,
+}
+
+/// GitHub's own address, the default issuer of a `Kind::Github` provider.
+pub const GITHUB: &str = "https://github.com";
+
 /// An external provider of the configuration.
 #[derive(Clone)]
 pub struct Provider {
+    pub kind: Kind,
     /// Identifier of the provider in the authorization model.
     pub num: u64,
     /// Short name, in addresses and forms (`google`).
     pub name: String,
     /// What the sign-in button says (`Google`).
     pub label: String,
-    /// The provider's issuer, exactly as its discovery document gives it.
+    /// The provider's issuer, exactly as its discovery document gives it; for GitHub,
+    /// its address (`https://github.com`, or a GitHub Enterprise Server's).
     pub issuer: String,
     /// This server's client identifier at the provider.
     pub client_id: String,
     /// This server's secret at the provider, sent with HTTP Basic; absent for a public
     /// client (PKCE alone).
     pub client_secret: Option<Zeroizing<String>>,
-    /// Scopes asked, `openid` included (`openid email` by default).
+    /// Scopes asked: `openid` included for OpenID Connect (`openid email` by default);
+    /// none by default for GitHub, whose public account data needs none.
     pub scope: String,
 }
 
@@ -67,6 +89,11 @@ pub trait Upstream: Send + Sync {
         form: &[(&str, &str)],
         basic: Option<(&str, &str)>,
     ) -> Result<Value, String>;
+    /// A GET with an access token (`Authorization: Bearer`), for GitHub's API.
+    fn get_json_bearer(&self, url: &str, token: &str) -> Result<Value, String> {
+        let _ = (url, token);
+        Err("not supported".into())
+    }
 }
 
 /// Largest accepted answer of a provider.
@@ -137,6 +164,29 @@ impl Upstream for Http {
         }
         Self::json(req.send_form(form.iter().copied()))
     }
+
+    fn get_json_bearer(&self, url: &str, token: &str) -> Result<Value, String> {
+        let auth = Zeroizing::new(format!("Bearer {token}"));
+        Self::json(
+            self.agent
+                .get(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("Authorization", auth.as_str())
+                .header("User-Agent", "akwaba-id")
+                .call(),
+        )
+    }
+}
+
+/// GitHub's API, for `/user`: `api.github.com`, or `/api/v3` on a GitHub Enterprise
+/// Server.
+fn github_api(p: &Provider) -> String {
+    let base = p.issuer.trim_end_matches('/');
+    if base == GITHUB {
+        "https://api.github.com".into()
+    } else {
+        format!("{base}/api/v3")
+    }
 }
 
 /// What the server needs of a provider: two endpoints of its discovery document, and its
@@ -172,6 +222,18 @@ impl Cache {
         now: u64,
         fresh_keys: bool,
     ) -> Result<Arc<Meta>, String> {
+        if p.kind == Kind::Github {
+            // Fixed addresses, no keys: nothing to fetch.
+            let base = p.issuer.trim_end_matches('/');
+            let m = Arc::new(Meta {
+                authorization_endpoint: format!("{base}/login/oauth/authorize"),
+                token_endpoint: format!("{base}/login/oauth/access_token"),
+                keys: Vec::new(),
+                fetched: now,
+            });
+            self.lock().insert(p.num, m.clone());
+            return Ok(m);
+        }
         let cached = self.lock().get(&p.num).cloned();
         if let Some(m) = &cached
             && !fresh_keys
@@ -246,17 +308,22 @@ pub fn authorization_url(
     verifier: &str,
 ) -> String {
     let mut ser = form_urlencoded::Serializer::new(String::new());
+    let nonce = nonce(verifier);
     for (k, v) in [
         ("response_type", "code"),
         ("client_id", p.client_id.as_str()),
         ("redirect_uri", redirect_uri),
         ("scope", p.scope.as_str()),
         ("state", state),
-        ("nonce", nonce(verifier).as_str()),
+        ("nonce", nonce.as_str()),
         ("code_challenge", challenge(verifier).as_str()),
         ("code_challenge_method", "S256"),
     ] {
-        ser.append_pair(k, v);
+        // No ID token at GitHub, so no nonce; no scope when none is asked.
+        let skip = (k == "nonce" && p.kind == Kind::Github) || (k == "scope" && v.is_empty());
+        if !skip {
+            ser.append_pair(k, v);
+        }
     }
     let e = &m.authorization_endpoint;
     let sep = if e.contains('?') { '&' } else { '?' };
@@ -274,6 +341,9 @@ pub fn finish(
     now: u64,
 ) -> Result<UpstreamIdentity, String> {
     let m = cache.meta(up, p, now, false)?;
+    if p.kind == Kind::Github {
+        return github_finish(up, &m, p, code, verifier, redirect_uri);
+    }
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -311,6 +381,53 @@ pub fn finish(
         }
         Err(e) => Err(format!("{e:?}")),
     }
+}
+
+/// GitHub: the code exchanged for an access token (the secret in the form, as GitHub
+/// asks), the account read with it, the token then dropped. Blocking.
+fn github_finish(
+    up: &dyn Upstream,
+    m: &Meta,
+    p: &Provider,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<UpstreamIdentity, String> {
+    let secret = p
+        .client_secret
+        .as_ref()
+        .ok_or("GitHub needs the client secret")?;
+    let answer = up.post_form(
+        &m.token_endpoint,
+        &[
+            ("client_id", p.client_id.as_str()),
+            ("client_secret", secret.as_str()),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", verifier),
+        ],
+        None,
+    )?;
+    // GitHub answers a refused code with 200 and an `error`.
+    if let Some(e) = answer.get("error").and_then(Value::as_str) {
+        return Err(format!("the provider refused the code: {e}"));
+    }
+    let token = Zeroizing::new(
+        answer
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or("the provider answered no access token")?
+            .to_owned(),
+    );
+    let user = up.get_json_bearer(&format!("{}/user", github_api(p)), &token)?;
+    let id = user
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or("the provider answered no account number")?;
+    Ok(UpstreamIdentity {
+        sub: id.to_string(),
+        email: None,
+    })
 }
 
 /// The key of an external identity in the server's state.

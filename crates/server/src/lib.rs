@@ -360,8 +360,17 @@ impl App {
             {
                 return Err(format!("provider {} is configured twice", p.name));
             }
-            if !p.scope.split(' ').any(|s| s == "openid") {
-                return Err(format!("provider {}: the scope lacks openid", p.name));
+            match p.kind {
+                upstream::Kind::Oidc if !p.scope.split(' ').any(|s| s == "openid") => {
+                    return Err(format!("provider {}: the scope lacks openid", p.name));
+                }
+                upstream::Kind::Github if p.client_secret.is_none() => {
+                    return Err(format!(
+                        "provider {}: GitHub needs the client secret",
+                        p.name
+                    ));
+                }
+                _ => {}
             }
         }
         // Providers of the configuration not yet in the model are registered at each

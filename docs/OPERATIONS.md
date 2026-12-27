@@ -199,6 +199,34 @@ configuration no longer appears on the sign-in page; its links stay until unlink
 Unlinking (console, or `UnlinkIdentity` on `/admin/actions` by an administrator who
 manages the account) erases what was kept of the identity from the database.
 
+### GitHub
+
+GitHub speaks OAuth 2.0, not OpenID Connect: declare it with `"kind": "github"`. Create
+an OAuth app (GitHub, Settings, Developer settings, OAuth Apps) with the callback
+`<issuer>/upstream/callback`, then:
+
+```json
+"providers": [
+  {
+    "kind": "github",
+    "name": "github",
+    "num": 2,
+    "label": "GitHub",
+    "client_id": "Ov23li0123456789abcd",
+    "client_secret_file": "/etc/akwaba-id/github-secret"
+  }
+]
+```
+
+- The code (with PKCE `S256` and `state`, as for any provider) is exchanged for an access
+  token, used once to read the account (`GET /user`), then dropped; no scope is asked,
+  the public account data being enough.
+- The identity is the account's number, not its login: renaming a GitHub account keeps
+  the link, and a login given up and taken by someone else opens nothing.
+- For a GitHub Enterprise Server, set `issuer` to its address
+  (`https://github.example.com`); the API is then read under `/api/v3`.
+- The client secret is required.
+
 ## Directories (LDAP, Active Directory)
 
 An account's password may be checked by an LDAP directory. Declare the directory, then
