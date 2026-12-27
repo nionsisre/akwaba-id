@@ -331,7 +331,7 @@ pub fn second_factor(lang: Lang, request: &str, wrong: bool) -> String {
         (String::new(), "")
     };
     let main = format!(
-        "<h1>{title}</h1><p class=\"sub\">{text}</p>{err}<form method=\"post\" action=\"authorize\">{req}{lang}\
+        "<h1>{title}</h1><p class=\"sub\">{text}</p>{err}<form class=\"signin\" method=\"post\" action=\"authorize\">{req}{lang}\
 <div class=\"field\"><label for=\"otp\">{label}</label><input id=\"otp\" name=\"otp\" autocomplete=\"one-time-code\" \
 autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"ltr\" maxlength=\"20\" required autofocus{invalid}>\
 <p class=\"note\">{recovery}</p></div>\
@@ -355,7 +355,7 @@ pub fn reset_request(lang: Lang, sent: bool) -> String {
         return notice(lang, t.reset_title, t.reset_sent);
     }
     let main = format!(
-        "<h1>{title}</h1><p class=\"sub\">{intro}</p><form method=\"post\" action=\"reset\">{lang}\
+        "<h1>{title}</h1><p class=\"sub\">{intro}</p><form class=\"signin\" method=\"post\" action=\"reset\">{lang}\
 <div class=\"field\"><label for=\"login\">{login}</label><input id=\"login\" name=\"login\" autocomplete=\"username\" \
 autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required autofocus></div>\
 <button class=\"primary\" type=\"submit\">{send}</button></form>",
