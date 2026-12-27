@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Akwaba ID: the identity provider whose authorization is proved</title>
+<meta name="description" content="Self-hosted OpenID Connect provider in Rust, with a multi-tenant authorization model proved in Lean 4. Passkeys, TOTP, post-quantum ML-DSA signatures.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#EFE6D8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1E1A17" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="img/akwaba-id-mark.svg" type="image/svg+xml">
+<link rel="icon" href="img/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="img/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Akwaba ID">
+<meta property="og:description" content="The identity provider whose authorization is proved. OpenID Connect, Rust, Lean 4.">
+<meta property="og:url" content="https://nionsisre.github.io/akwaba-id/">
+<meta property="og:image" content="https://nionsisre.github.io/akwaba-id/img/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face { font-family: "IBM Plex Sans"; src: url(fonts/IBMPlexSans-Regular.woff2) format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "IBM Plex Sans"; src: url(fonts/IBMPlexSans-Medium.woff2) format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "IBM Plex Sans"; src: url(fonts/IBMPlexSans-SemiBold.woff2) format("woff2"); font-weight: 600; font-display: swap; }
+
+:root {
+  --charcoal: #1E1A17; --bone: #EFE6D8; --laterite: #C2512E; --laterite-light: #E0714C;
+  --bg: #FBF8F3; --bg-alt: #EFE6D8; --ink: #1E1A17; --ink-2: #5A514A; --line: #DDD2C2;
+  --accent: #C2512E; --code-bg: #1E1A17; --code-ink: #EFE6D8; --card: #FFFFFF;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #1E1A17; --bg-alt: #2A2420; --ink: #EFE6D8; --ink-2: #B8AC9C; --line: #3D3530;
+          --accent: #E0714C; --code-bg: #120F0D; --code-ink: #EFE6D8; --card: #2A2420; }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 17px/1.6 "IBM Plex Sans", system-ui, sans-serif; }
+a { color: var(--accent); text-underline-offset: 3px; }
+a:focus-visible, .btn:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+code, pre { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .88em; }
+:not(pre) > code { background: color-mix(in srgb, var(--ink) 8%, transparent); padding: .1em .35em; border-radius: 4px; }
+
+header.top { border-bottom: 1px solid var(--line); }
+header.top .wrap { display: flex; align-items: center; justify-content: space-between; height: 68px; }
+header.top img { height: 34px; display: block; }
+nav a { color: var(--ink-2); text-decoration: none; margin-left: 22px; font-weight: 500; font-size: 15px; }
+nav a:hover { color: var(--ink); }
+@media (max-width: 720px) { nav a.opt { display: none; } }
+
+.hero { padding: 88px 0 72px; }
+.hero h1 { font-weight: 600; font-size: clamp(34px, 5.4vw, 56px); line-height: 1.1; letter-spacing: -.015em; margin: 0 0 20px; max-width: 16em; }
+.hero h1 em { font-style: normal; color: var(--accent); }
+.hero p.lead { font-size: 20px; color: var(--ink-2); max-width: 36em; margin: 0 0 32px; }
+.btns { display: flex; flex-wrap: wrap; gap: 12px; }
+.btn { display: inline-block; padding: 12px 20px; border-radius: 8px; font-weight: 600; text-decoration: none; font-size: 16px; }
+.btn.primary { background: var(--accent); color: #fff; }
+.btn.ghost { border: 1px solid var(--line); color: var(--ink); }
+.facts { display: flex; flex-wrap: wrap; gap: 10px 28px; margin-top: 40px; padding: 0; list-style: none; color: var(--ink-2); font-size: 15px; font-weight: 500; }
+.facts b { color: var(--ink); font-weight: 600; }
+
+section { padding: 72px 0; border-top: 1px solid var(--line); }
+section.alt { background: var(--bg-alt); }
+h2 { font-weight: 600; font-size: 32px; line-height: 1.2; margin: 0 0 12px; letter-spacing: -.01em; }
+h2 + p.sub { color: var(--ink-2); margin: 0 0 40px; max-width: 40em; font-size: 18px; }
+h3 { font-weight: 600; font-size: 19px; margin: 0 0 8px; }
+.grid { display: grid; gap: 20px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 22px; }
+.card p { margin: 0; color: var(--ink-2); font-size: 16px; }
+
+table { width: 100%; border-collapse: collapse; font-size: 16px; }
+th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; font-size: 14px; color: var(--ink-2); text-transform: uppercase; letter-spacing: .04em; }
+td:first-child { white-space: nowrap; }
+td code { font-size: 14px; }
+.tablewrap { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+@media (max-width: 720px) { td:first-child { white-space: normal; } }
+
+.shots { display: grid; gap: 20px; grid-template-columns: 2.2fr 1fr; align-items: start; margin-top: 40px; }
+.shots img { width: 100%; height: auto; display: block; border-radius: 10px; border: 1px solid var(--line); }
+.shots figure { margin: 0; }
+.shots figcaption { color: var(--ink-2); font-size: 14px; margin-top: 8px; }
+@media (max-width: 720px) { .shots { grid-template-columns: 1fr; } }
+.only-dark { display: none !important; }
+@media (prefers-color-scheme: dark) { .only-light { display: none !important; } .only-dark { display: block !important; } }
+
+pre { background: var(--code-bg); color: var(--code-ink); padding: 20px 22px; border-radius: 12px; overflow-x: auto; line-height: 1.55; margin: 0 0 16px; }
+pre .c { color: #9C8F80; }
+.two { display: grid; gap: 32px; grid-template-columns: 1fr 1fr; }
+@media (max-width: 820px) { .two { grid-template-columns: 1fr; } }
+ul.checks { list-style: none; padding: 0; margin: 0; }
+ul.checks li { padding: 10px 0 10px 30px; position: relative; border-bottom: 1px solid var(--line); }
+ul.checks li::before { content: ""; position: absolute; left: 4px; top: 18px; width: 12px; height: 7px; border-left: 2.5px solid var(--accent); border-bottom: 2.5px solid var(--accent); transform: rotate(-45deg); }
+
+footer { border-top: 1px solid var(--line); padding: 40px 0 56px; color: var(--ink-2); font-size: 14px; }
+footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; }
+footer a { color: var(--ink-2); }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a href="./" aria-label="Akwaba ID, home">
+      <img class="only-light" src="img/akwaba-id-logo.svg" alt="Akwaba ID" width="139" height="34">
+      <img class="only-dark" src="img/akwaba-id-logo-dark.svg" alt="Akwaba ID" width="139" height="34">
+    </a>
+    <nav aria-label="Main">
+      <a class="opt" href="#proved">Proofs</a>
+      <a class="opt" href="#features">Features</a>
+      <a class="opt" href="#start">Get started</a>
+      <a href="https://github.com/nionsisre/akwaba-id">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="hero">
+  <div class="wrap">
+    <h1>The identity provider whose <em>authorization is proved</em>.</h1>
+    <p class="lead">Self-hosted OpenID Connect, written in Rust, with a multi-tenant authorization model specified and proved in Lean 4, then checked against the running code.</p>
+    <div class="btns">
+      <a class="btn primary" href="#start">Get started</a>
+      <a class="btn ghost" href="https://github.com/nionsisre/akwaba-id">Source on GitHub</a>
+    </div>
+    <ul class="facts">
+      <li><b>29</b> theorems, no <code>sorry</code></li>
+      <li><b>OpenID</b> conformance: Basic and Config OP</li>
+      <li><b>One</b> binary, one SQLite file</li>
+      <li><b>Apache</b> 2.0</li>
+    </ul>
+  </div>
+</div>
+
+<section id="why">
+  <div class="wrap">
+    <h2>Why Akwaba ID</h2>
+    <p class="sub">The worst flaws of multi-tenant systems are rarely broken cryptography. They are broken authorization: an administrator of one customer who can reach another, a role granted above the granter's own, a deleted account whose tokens still work. Identity providers test these rules. Akwaba ID proves them.</p>
+    <div class="grid">
+      <div class="card"><h3>The rules are theorems</h3><p>Who may invite, grant, revoke, delete or sign in is a model written in Lean 4: no escalation, confinement of every organization, complete deletion and revocation, tokens that carry only what the model grants.</p></div>
+      <div class="card"><h3>The code is the model</h3><p>The Rust authorization crate is a line by line port, compared with the compiled Lean model on a million random cases. Every request the server accepts goes through it.</p></div>
+      <div class="card"><h3>No shared secrets</h3><p>Applications authenticate with their own keys (<code>private_key_jwt</code>), bind their tokens to a key with DPoP so a stolen token is useless, and delegate through token exchange.</p></div>
+      <div class="card"><h3>Small and auditable</h3><p>One binary and one SQLite journal, no JavaScript on the sign-in page, cryptography from vetted crates, a distroless image that runs as an unprivileged user.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="proved" class="alt">
+  <div class="wrap">
+    <h2>What is proved</h2>
+    <p class="sub">The model covers accounts scoped to the operator or to one organization, account levels, application role ranks, invitations, grants and revocations, applications enabled per organization, deletion, token revocation and sign-in. For every role policy:</p>
+    <div class="tablewrap">
+    <table>
+      <thead><tr><th scope="col">Theorem</th><th scope="col">Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>default_deny</code></td><td>No administrative action without the permission it requires</td></tr>
+        <tr><td><code>invite_no_escalation</code></td><td>Nobody invites above their own level</td></tr>
+        <tr><td><code>role_confined</code>, <code>admin_confined</code></td><td>An organization account acts only inside its organization, never on a more powerful account, never grants a rank above its own</td></tr>
+        <tr><td><code>confinement</code></td><td>Over any sequence of requests by accounts of one organization, nothing outside that organization changes</td></tr>
+        <tr><td><code>apps_central</code>, <code>retire_complete</code></td><td>Only operator accounts manage applications; a retired application leaves no enablement, role or token behind</td></tr>
+        <tr><td><code>delete_complete</code>, <code>revoke_complete</code></td><td>A deleted account leaves no account, role or token behind</td></tr>
+        <tr><td><code>login_sound</code>, <code>claims_sound</code>, <code>claims_gated</code></td><td>A token belongs to the account that signed in and carries only ranks it holds on the requested application</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p style="color:var(--ink-2);font-size:15px;margin-top:16px">Lean core only, no <code>sorry</code>, no warning; the theorems depend only on the standard axioms <code>propext</code> and <code>Quot.sound</code>. <a href="https://github.com/nionsisre/akwaba-id/tree/main/proofs">Read the proofs</a>.</p>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <h2>Everything an identity provider needs</h2>
+    <p class="sub">Built for production from the first stable version.</p>
+    <div class="grid">
+      <div class="card"><h3>OpenID Connect</h3><p>Authorization code with PKCE, discovery, JWKS, userinfo, refresh rotation with reuse detection, revocation, RFC 9700 hardening.</p></div>
+      <div class="card"><h3>Passkeys</h3><p>WebAuthn sign-in with fingerprint, face or device PIN. Only public keys are stored; counters are checked against cloned authenticators.</p></div>
+      <div class="card"><h3>Two-step sign-in</h3><p>Authenticator apps (TOTP) with secrets encrypted under a vault-sealed key, single-use codes and recovery codes.</p></div>
+      <div class="card"><h3>Multi-tenancy</h3><p>Organizations, account levels, per-application role ranks and applications enabled per organization, all decided by the model.</p></div>
+      <div class="card"><h3>Post-quantum ready</h3><p>Sign with EdDSA, ES256, RS256 or ML-DSA (FIPS 204); hybrid X25519MLKEM768 key exchange for outgoing connections.</p></div>
+      <div class="card"><h3>Single sign-on</h3><p>Browser sessions, <code>prompt</code> and <code>max_age</code>, RP-initiated logout, consent remembered and withdrawable per application.</p></div>
+      <div class="card"><h3>Secrets at rest</h3><p>A built-in vault: XChaCha20-Poly1305 envelopes, Argon2id passphrase slots, keys bound to their purpose.</p></div>
+      <div class="card"><h3>Operations</h3><p><code>/health</code>, Prometheus metrics, JSON access logs without identifiers, rate limits, online verified backups.</p></div>
+    </div>
+    <div class="shots">
+      <figure>
+        <img class="only-light" src="img/console-accounts-light.webp" alt="Administration console, list of accounts" width="1400" height="1006" loading="lazy">
+        <img class="only-dark" src="img/console-accounts-dark.webp" alt="Administration console, list of accounts, dark mode" width="1400" height="1006" loading="lazy">
+        <figcaption>The administration console</figcaption>
+      </figure>
+      <figure>
+        <img class="only-light" src="img/signin-en-light.webp" alt="Sign-in page in English" width="620" height="835" loading="lazy">
+        <img class="only-dark" src="img/signin-ja-dark.webp" alt="Sign-in page in Japanese, dark mode" width="620" height="835" loading="lazy">
+        <figcaption>Sign-in in twelve languages, without JavaScript</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section id="start" class="alt">
+  <div class="wrap">
+    <h2>Get started</h2>
+    <p class="sub">Run the published image (<code>linux/amd64</code> and <code>linux/arm64</code>), or build the binary with Cargo.</p>
+    <div class="two">
+      <div>
+        <h3>With Docker</h3>
+<pre><code>I=ghcr.io/nionsisre/akwaba-id:1
+docker volume create akwaba
+docker run --rm -v akwaba:/var/lib/akwaba-id $I \
+  gen-key /var/lib/akwaba-id/signing.key
+printf %s 'choose a long password' \
+  | docker run --rm -i $I hash-password
+<span class="c"># put the hash and the paths in config.json,</span>
+<span class="c"># see the README, then:</span>
+docker run -d --name akwaba-id --read-only \
+  -p 127.0.0.1:8484:8484 -v akwaba:/var/lib/akwaba-id \
+  -v "$PWD/config.json:/etc/akwaba-id/config.json:ro" $I</code></pre>
+      </div>
+      <div>
+        <h3>From source</h3>
+<pre><code>cargo build --release
+B=target/release/akwaba-id
+$B gen-key signing.key
+printf %s 'choose a long password' | $B hash-password
+cp examples/config.json config.json
+<span class="c"># paste the hash into "password_hash"</span>
+$B run config.json</code></pre>
+        <p>Then open <code>http://127.0.0.1:8484/console/</code> and sign in as <code>admin</code>. For production (TLS proxy, monitoring, backups, key rotation), read the <a href="https://github.com/nionsisre/akwaba-id/blob/main/docs/OPERATIONS.md">operations guide</a>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="trust">
+  <div class="wrap">
+    <h2>Checked, not claimed</h2>
+    <p class="sub">What runs on every change, and what you can verify yourself.</p>
+    <div class="two">
+      <ul class="checks">
+        <li>OpenID Foundation conformance suite: Basic OP and Config OP profiles pass (certification not yet requested)</li>
+        <li>Proofs rebuilt and a million-case differential test against the Lean model in CI</li>
+        <li>Fuzz targets for the whole HTTP server and for token verification</li>
+        <li>Dependency policy with cargo-deny; Dependabot alerts, secret scanning and CodeQL</li>
+      </ul>
+      <ul class="checks">
+        <li>Container image started read-only with a volume, restarted, state checked, in CI</li>
+        <li>Build provenance and SBOM attached to every image: <code>gh attestation verify</code></li>
+        <li>Private vulnerability reporting, see the <a href="https://github.com/nionsisre/akwaba-id/blob/main/SECURITY.md">security policy</a></li>
+        <li>Stable configuration, API, state and command line across 1.x</li>
+      </ul>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>Akwaba ID, Apache License 2.0. <i>Akwaba</i> means <i>welcome</i> in Baoulé.</div>
+    <div><a href="https://github.com/nionsisre/akwaba-id">Source</a> · <a href="https://github.com/nionsisre/akwaba-id/releases">Releases</a> · <a href="https://github.com/nionsisre/akwaba-id/blob/main/CHANGELOG.md">Changelog</a></div>
+    <div style="flex-basis:100%">Set in IBM Plex Sans (<a href="https://openfontlicense.org">SIL Open Font License 1.1</a>). No cookies, no tracking, no third-party requests.</div>
+  </div>
+</footer>
+</body>
+</html>
