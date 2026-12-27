@@ -242,7 +242,7 @@ service account with read access:
   directory's certificate; without it, the public web authorities are trusted.
 - For Active Directory, `(&(objectClass=user)(sAMAccountName={login}))` is the usual
   search filter. A disabled, locked or expired account fails its bind, so it cannot sign
-  in; its tokens live until they expire, or until revoked (`akwaba-id admin revoke`).
+  in; its tokens live until they expire, or until revoked (`akwaba-id admin revoke-tokens --user N`).
 - The directory only checks passwords. Accounts, organizations, levels and roles are
   managed here, through the model, as for any account. Passkeys and authenticator apps
   work on top of a directory password.
