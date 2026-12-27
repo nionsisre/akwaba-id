@@ -35,6 +35,9 @@ pub enum Alg {
     MlDsa44,
     MlDsa65,
     MlDsa87,
+    /// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 7518, 3.3), which OpenID Connect requires of
+    /// every provider for ID tokens. Signed through `aws-lc-rs`.
+    RS256,
 }
 
 impl Alg {
@@ -46,6 +49,7 @@ impl Alg {
             Alg::MlDsa44 => "ML-DSA-44",
             Alg::MlDsa65 => "ML-DSA-65",
             Alg::MlDsa87 => "ML-DSA-87",
+            Alg::RS256 => "RS256",
         }
     }
 
@@ -56,6 +60,7 @@ impl Alg {
             "ML-DSA-44" => Some(Alg::MlDsa44),
             "ML-DSA-65" => Some(Alg::MlDsa65),
             "ML-DSA-87" => Some(Alg::MlDsa87),
+            "RS256" => Some(Alg::RS256),
             _ => None,
         }
     }
@@ -70,6 +75,7 @@ impl Alg {
         match self {
             Alg::EdDSA => Algorithm::EdDSA,
             Alg::ES256 => Algorithm::ES256,
+            Alg::RS256 => Algorithm::RS256,
             // Never reached: every path checks `post_quantum` first.
             Alg::MlDsa44 | Alg::MlDsa65 | Alg::MlDsa87 => Algorithm::EdDSA,
         }
@@ -86,7 +92,7 @@ impl Alg {
             Alg::MlDsa44 => Some((&s::ML_DSA_44_SIGNING, &s::ML_DSA_44)),
             Alg::MlDsa65 => Some((&s::ML_DSA_65_SIGNING, &s::ML_DSA_65)),
             Alg::MlDsa87 => Some((&s::ML_DSA_87_SIGNING, &s::ML_DSA_87)),
-            Alg::EdDSA | Alg::ES256 => None,
+            Alg::EdDSA | Alg::ES256 | Alg::RS256 => None,
         }
     }
 }
@@ -139,6 +145,15 @@ fn ml_dsa_payload(alg: Alg, public: &str, token: &str) -> Result<Value, String> 
         .ok_or_else(|| "malformed claims".to_owned())
 }
 
+/// RFC 7638 thumbprint of an RSA public key: SHA-256 of `{"e":...,"kty":"RSA","n":...}`.
+pub fn rsa_thumbprint(n_b64: &str, e_b64: &str) -> String {
+    let canonical = format!(r#"{{"e":"{e_b64}","kty":"RSA","n":"{n_b64}"}}"#);
+    URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// Size of the RSA keys `generate` makes, in bits.
+pub const RSA_BITS: usize = 3072;
+
 /// Prefix of a key file holding an ML-DSA seed: the parameter set, then the 32-byte seed.
 pub const ML_DSA_FILE_PREFIX: &[u8] = b"akwaba-id ML-DSA-";
 
@@ -166,11 +181,13 @@ enum Public {
     Okp { x: String },
     Ec { x: String, y: String },
     Akp { public: String },
+    Rsa { n: String, e: String },
 }
 
 enum Signer {
     Jwt(EncodingKey),
     MlDsa(Box<aws_lc_rs::signature::PqdsaKeyPair>),
+    Rsa(Box<aws_lc_rs::rsa::KeyPair>),
 }
 
 pub struct SignKey {
@@ -242,9 +259,29 @@ impl SignKey {
         })
     }
 
+    /// RSA key from a PKCS#8 DER document (the format `generate` and `gen-key` write);
+    /// at least 2048 bits.
+    pub fn from_rsa_pkcs8(der: &[u8]) -> Result<Self, String> {
+        use aws_lc_rs::signature::KeyPair;
+        let kp = aws_lc_rs::rsa::KeyPair::from_pkcs8(der)
+            .map_err(|_| "invalid RSA PKCS#8 key".to_owned())?;
+        if kp.public_modulus_len() < 256 {
+            return Err("RSA keys must have at least 2048 bits".into());
+        }
+        let pk = kp.public_key();
+        let n = URL_SAFE_NO_PAD.encode(pk.modulus().big_endian_without_leading_zero());
+        let e = URL_SAFE_NO_PAD.encode(pk.exponent().big_endian_without_leading_zero());
+        Ok(Self {
+            alg: Alg::RS256,
+            kid: rsa_thumbprint(&n, &e),
+            public: Public::Rsa { n, e },
+            signer: Signer::Rsa(Box::new(kp)),
+        })
+    }
+
     /// Key from the bytes of a key file: a 32-byte Ed25519 seed, an ML-DSA seed after
     /// `ML_DSA_FILE_PREFIX` and the parameter set (`akwaba-id ML-DSA-65` then 32 bytes),
-    /// or a P-256 key in PKCS#8 DER.
+    /// or a P-256 or RSA key in PKCS#8 DER.
     pub fn from_file_bytes(bytes: &[u8]) -> Result<Self, String> {
         if let Ok(seed) = <&[u8; 32]>::try_from(bytes) {
             return Self::from_seed(seed);
@@ -260,7 +297,9 @@ impl SignKey {
                 .map_err(|_| "ML-DSA seed must be 32 bytes".to_owned())?;
             return Self::from_ml_dsa_seed(alg, seed);
         }
-        Self::from_p256_pkcs8(bytes)
+        Self::from_p256_pkcs8(bytes).or_else(|_| {
+            Self::from_rsa_pkcs8(bytes).map_err(|_| "unrecognized key file".to_owned())
+        })
     }
 
     /// A fresh key from the operating system's randomness.
@@ -269,6 +308,7 @@ impl SignKey {
             Alg::EdDSA => Self::from_seed(&random32()?),
             Alg::ES256 => Self::from_p256_scalar(&p256_scalar()?),
             Alg::MlDsa44 | Alg::MlDsa65 | Alg::MlDsa87 => Self::from_ml_dsa_seed(alg, &random32()?),
+            Alg::RS256 => Self::from_rsa_pkcs8(&rsa_pkcs8()?),
         }
     }
 
@@ -292,6 +332,9 @@ impl SignKey {
             Public::Akp { public } => {
                 json!({"kty": "AKP", "alg": self.alg.name(), "pub": public, "kid": self.kid, "use": "sig"})
             }
+            Public::Rsa { n, e } => {
+                json!({"kty": "RSA", "n": n, "e": e, "kid": self.kid, "use": "sig", "alg": "RS256"})
+            }
         }
     }
 
@@ -300,6 +343,7 @@ impl SignKey {
             Public::Okp { x } => DecodingKey::from_ed_components(x),
             Public::Ec { x, y } => DecodingKey::from_ec_components(x, y),
             Public::Akp { .. } => return Err("ML-DSA keys verify through aws-lc-rs".into()),
+            Public::Rsa { n, e } => DecodingKey::from_rsa_components(n, e),
         }
         .map_err(|e| e.to_string())
     }
@@ -359,9 +403,31 @@ impl SignKey {
                 sig.truncate(n);
                 URL_SAFE_NO_PAD.encode(sig)
             }
+            Signer::Rsa(kp) => {
+                let mut sig = vec![0u8; kp.public_modulus_len()];
+                kp.sign(
+                    &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+                    &aws_lc_rs::rand::SystemRandom::new(),
+                    input.as_bytes(),
+                    &mut sig,
+                )
+                .map_err(|_| "RSA signing failed".to_owned())?;
+                URL_SAFE_NO_PAD.encode(sig)
+            }
         };
         Ok(format!("{input}.{sig}"))
     }
+}
+
+/// A fresh RSA key of `RSA_BITS` bits, as PKCS#8 DER (the key file format).
+pub fn rsa_pkcs8() -> Result<Vec<u8>, String> {
+    use aws_lc_rs::encoding::AsDer;
+    let kp = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa3072)
+        .map_err(|_| "RSA key generation failed".to_owned())?;
+    let der = kp
+        .as_der()
+        .map_err(|_| "RSA key encoding failed".to_owned())?;
+    Ok(der.as_ref().to_vec())
 }
 
 fn random32() -> Result<[u8; 32], String> {
@@ -393,10 +459,13 @@ pub fn p256_pkcs8(d: &[u8; 32]) -> Result<Vec<u8>, String> {
         .to_vec())
 }
 
-/// Active signing key plus retired keys still accepted for verification.
+/// Active signing key plus retired keys still accepted for verification, and keys of
+/// other algorithms that sign the ID tokens of the applications asking for them
+/// (`RS256`, which OpenID Connect requires every provider to offer).
 pub struct KeySet {
     active: SignKey,
     retired: Vec<SignKey>,
+    id_token_keys: Vec<SignKey>,
 }
 
 impl KeySet {
@@ -404,7 +473,25 @@ impl KeySet {
         Self {
             active,
             retired: Vec::new(),
+            id_token_keys: Vec::new(),
         }
+    }
+
+    /// Offer `key` for ID tokens, besides the active key; one key per algorithm, other
+    /// than the active key's.
+    pub fn add_id_token_key(&mut self, key: SignKey) -> Result<(), String> {
+        if key.alg == self.active.alg || self.id_token_keys.iter().any(|k| k.alg == key.alg) {
+            return Err(format!("a {} key is already configured", key.alg.name()));
+        }
+        self.id_token_keys.push(key);
+        Ok(())
+    }
+
+    /// Algorithms ID tokens may be signed with: the active key's first.
+    pub fn id_token_algs(&self) -> Vec<Alg> {
+        std::iter::once(self.active.alg)
+            .chain(self.id_token_keys.iter().map(|k| k.alg))
+            .collect()
     }
 
     /// Make `next` the signing key; the previous one is kept for verification.
@@ -424,7 +511,9 @@ impl KeySet {
     }
 
     fn all(&self) -> impl Iterator<Item = &SignKey> {
-        std::iter::once(&self.active).chain(self.retired.iter())
+        std::iter::once(&self.active)
+            .chain(self.retired.iter())
+            .chain(self.id_token_keys.iter())
     }
 
     /// The public JWK Set served at `jwks_uri`.
@@ -434,7 +523,19 @@ impl KeySet {
     }
 
     pub fn sign<C: Serialize>(&self, claims: &C) -> Result<String, String> {
-        let k = &self.active;
+        Self::sign_by(&self.active, claims)
+    }
+
+    /// Sign with the key of algorithm `alg`: the active key, or one added for ID tokens.
+    pub fn sign_with<C: Serialize>(&self, alg: Alg, claims: &C) -> Result<String, String> {
+        let k = std::iter::once(&self.active)
+            .chain(self.id_token_keys.iter())
+            .find(|k| k.alg == alg)
+            .ok_or_else(|| format!("no {} key is configured", alg.name()))?;
+        Self::sign_by(k, claims)
+    }
+
+    fn sign_by<C: Serialize>(k: &SignKey, claims: &C) -> Result<String, String> {
         match &k.signer {
             Signer::Jwt(enc) => {
                 let mut h = Header::new(k.alg.jwt());
@@ -442,7 +543,7 @@ impl KeySet {
                 h.typ = Some("JWT".into());
                 jsonwebtoken::encode(&h, claims, enc).map_err(|e| e.to_string())
             }
-            Signer::MlDsa(_) => {
+            Signer::MlDsa(_) | Signer::Rsa(_) => {
                 let header = json!({"typ": "JWT", "alg": k.alg.name(), "kid": k.kid});
                 let claims = serde_json::to_value(claims).map_err(|e| e.to_string())?;
                 k.compact(&header, &claims)
@@ -656,6 +757,7 @@ impl ClientKey {
             Public::Okp { x } => okp_thumbprint(x),
             Public::Ec { x, y } => ec_thumbprint(x, y),
             Public::Akp { public } => akp_thumbprint(alg, public),
+            Public::Rsa { n, e } => rsa_thumbprint(n, e),
         };
         Ok(Self { alg, kid, public })
     }
@@ -689,8 +791,8 @@ impl ClientKey {
                 };
                 k.verify(msg, &sig).is_ok()
             }
-            // WebAuthn authenticators do not offer ML-DSA keys yet.
-            Public::Akp { .. } => false,
+            // WebAuthn authenticators do not offer ML-DSA keys yet; RSA is not accepted.
+            Public::Akp { .. } | Public::Rsa { .. } => false,
         }
     }
 
@@ -730,6 +832,9 @@ impl ClientKey {
             Public::Akp { public } => {
                 json!({"kty": "AKP", "alg": self.alg.name(), "pub": public, "kid": self.kid, "use": "sig"})
             }
+            Public::Rsa { n, e } => {
+                json!({"kty": "RSA", "n": n, "e": e, "kid": self.kid, "use": "sig", "alg": "RS256"})
+            }
         }
     }
 
@@ -738,6 +843,7 @@ impl ClientKey {
             Public::Okp { x } => DecodingKey::from_ed_components(x),
             Public::Ec { x, y } => DecodingKey::from_ec_components(x, y),
             Public::Akp { .. } => return Err("ML-DSA keys verify through aws-lc-rs".into()),
+            Public::Rsa { n, e } => DecodingKey::from_rsa_components(n, e),
         }
         .map_err(|e| e.to_string())
     }
@@ -967,8 +1073,10 @@ pub struct Cnf {
 }
 
 /// OpenID Provider metadata (OpenID Connect Discovery 1.0, 3), restricted to what is
-/// implemented: code flow with PKCE S256, ID tokens signed with `alg` (the active key's).
-pub fn discovery(issuer: &str, alg: Alg) -> Value {
+/// implemented: code flow with PKCE S256, ID tokens signed with one of `algs` (the
+/// active key's first).
+pub fn discovery(issuer: &str, algs: &[Alg]) -> Value {
+    let algs: Vec<&str> = algs.iter().map(|a| a.name()).collect();
     let i = issuer.trim_end_matches('/');
     json!({
         "issuer": i,
@@ -982,7 +1090,7 @@ pub fn discovery(issuer: &str, alg: Alg) -> Value {
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange"],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": [alg.name()],
+        "id_token_signing_alg_values_supported": algs,
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"],
         "token_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
@@ -1131,12 +1239,12 @@ mod tests {
 
     #[test]
     fn discovery_document() {
-        let d = discovery("https://id.example/", Alg::EdDSA);
+        let d = discovery("https://id.example/", &[Alg::EdDSA]);
         assert_eq!(d["issuer"], "https://id.example");
         assert_eq!(d["jwks_uri"], "https://id.example/jwks");
         assert_eq!(d["code_challenge_methods_supported"], json!(["S256"]));
         assert_eq!(d["id_token_signing_alg_values_supported"], json!(["EdDSA"]));
-        let d = discovery("https://id.example", Alg::ES256);
+        let d = discovery("https://id.example", &[Alg::ES256]);
         assert_eq!(d["id_token_signing_alg_values_supported"], json!(["ES256"]));
     }
 
@@ -1259,9 +1367,84 @@ mod tests {
         fn jwt_key(&self) -> &EncodingKey {
             match &self.signer {
                 Signer::Jwt(k) => k,
-                Signer::MlDsa(_) => panic!("not a jsonwebtoken key"),
+                Signer::MlDsa(_) | Signer::Rsa(_) => panic!("not a jsonwebtoken key"),
             }
         }
+    }
+
+    #[test]
+    fn rs256_id_tokens_beside_the_active_key() {
+        #[derive(Serialize, Deserialize)]
+        struct C {
+            iss: String,
+            sub: String,
+            aud: String,
+            exp: u64,
+        }
+        let c = C {
+            iss: ISS.into(),
+            sub: "1".into(),
+            aud: "web".into(),
+            exp: jsonwebtoken::get_current_timestamp() + 300,
+        };
+        // A key file round trip: PKCS#8 DER, recognised among the other formats.
+        let der = rsa_pkcs8().unwrap();
+        let rsa = SignKey::from_file_bytes(&der).unwrap();
+        assert_eq!(rsa.alg(), Alg::RS256);
+        let jwk = rsa.jwk();
+        assert_eq!(jwk["kty"], "RSA");
+        assert_eq!(jwk["alg"], "RS256");
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(jwk["n"].as_str().unwrap())
+                .unwrap()
+                .len()
+                * 8,
+            RSA_BITS
+        );
+        assert_eq!(jwk["e"], "AQAB");
+        assert_eq!(
+            rsa.kid(),
+            rsa_thumbprint(jwk["n"].as_str().unwrap(), jwk["e"].as_str().unwrap())
+        );
+        let mut ks = KeySet::new(rfc_key());
+        ks.add_id_token_key(rsa).unwrap();
+        // One key per algorithm, never the active key's.
+        assert!(
+            ks.add_id_token_key(SignKey::from_rsa_pkcs8(&der).unwrap())
+                .is_err()
+        );
+        assert!(
+            ks.add_id_token_key(SignKey::generate(Alg::EdDSA).unwrap())
+                .is_err()
+        );
+        assert_eq!(ks.id_token_algs(), vec![Alg::EdDSA, Alg::RS256]);
+        assert_eq!(
+            discovery(ISS, &ks.id_token_algs())["id_token_signing_alg_values_supported"],
+            json!(["EdDSA", "RS256"])
+        );
+        let t = ks.sign_with(Alg::RS256, &c).unwrap();
+        assert_eq!(header_of(&t).unwrap()["alg"], "RS256");
+        let back: C = ks.verify(&t, ISS, "web").unwrap();
+        assert_eq!(back.sub, "1");
+        // Verified as standard RS256 by a third party, from the published JWK alone.
+        let dk = DecodingKey::from_rsa_components(
+            jwk["n"].as_str().unwrap(),
+            jwk["e"].as_str().unwrap(),
+        )
+        .unwrap();
+        let mut v = Validation::new(Algorithm::RS256);
+        v.set_audience(&["web"]);
+        assert!(jsonwebtoken::decode::<C>(&t, &dk, &v).is_ok());
+        // A tampered payload fails; the default signer is still the active key.
+        let mut parts: Vec<&str> = t.split('.').collect();
+        let forged = URL_SAFE_NO_PAD
+            .encode(br#"{"iss":"https://id.example","sub":"2","aud":"web","exp":9999999999}"#);
+        parts[1] = &forged;
+        assert!(ks.verify::<C>(&parts.join("."), ISS, "web").is_err());
+        assert_eq!(header_of(&ks.sign(&c).unwrap()).unwrap()["alg"], "EdDSA");
+        assert!(KeySet::new(rfc_key()).sign_with(Alg::RS256, &c).is_err());
+        assert_eq!(ks.jwks()["keys"].as_array().unwrap().len(), 2);
     }
 
     #[test]

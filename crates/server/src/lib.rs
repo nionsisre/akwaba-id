@@ -86,6 +86,9 @@ pub struct Client {
     /// A client with a secret that may send it in the form (`client_secret_post`) rather
     /// than in the `Authorization` header; off by default.
     pub secret_post: bool,
+    /// Algorithm of its ID tokens (`id_token_signed_response_alg`, for instance `RS256`);
+    /// `None`: the active signing key's.
+    pub id_token_alg: Option<tokens::Alg>,
 }
 
 /// A sign-in identity tied to an account of the authorization model. Accounts of the
@@ -433,6 +436,12 @@ pub fn client_of(id: &str, rec: &AppRec) -> Result<Client, String> {
     if rec.secret_post && rec.secret_sha256.is_none() {
         return Err(format!("{id}: secret_post needs a client secret"));
     }
+    let id_token_alg = match &rec.id_token_alg {
+        None => None,
+        Some(a) => {
+            Some(tokens::Alg::parse(a).ok_or_else(|| format!("{id}: unknown id_token_alg {a}"))?)
+        }
+    };
     if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("a client identifier is 1 to 128 visible ASCII characters".into());
     }
@@ -462,6 +471,7 @@ pub fn client_of(id: &str, rec: &AppRec) -> Result<Client, String> {
         consent: rec.consent,
         pkce_optional: rec.pkce_optional,
         secret_post: rec.secret_post,
+        id_token_alg,
     })
 }
 
@@ -477,6 +487,7 @@ pub fn rec_of(c: &Client) -> AppRec {
         consent: c.consent,
         pkce_optional: c.pkce_optional,
         secret_post: c.secret_post,
+        id_token_alg: c.id_token_alg.map(|a| a.name().to_owned()),
     }
 }
 
@@ -1022,7 +1033,7 @@ fn public_json(v: Value) -> Response {
 }
 
 async fn discovery(State(app): State<App>) -> Response {
-    public_json(tokens::discovery(app.issuer(), app.0.keys.signing_alg()))
+    public_json(tokens::discovery(app.issuer(), &app.0.keys.id_token_algs()))
 }
 
 async fn jwks(State(app): State<App>) -> Response {
@@ -2192,7 +2203,11 @@ fn issue(
                 sid: meta.sid.clone(),
                 amr: meta.amr.clone(),
             };
-            Some(app.0.keys.sign(&c).map_err(|_| server())?)
+            let signed = match client.id_token_alg {
+                Some(alg) => app.0.keys.sign_with(alg, &c),
+                None => app.0.keys.sign(&c),
+            };
+            Some(signed.map_err(|_| server())?)
         }
         None => None,
     };
@@ -2714,7 +2729,7 @@ async fn admin_state(State(app): State<App>, method: Method, headers: HeaderMap)
                     "redirect_uris": a.redirect_uris,
                     "post_logout_redirect_uris": a.post_logout_redirect_uris,
                     "consent": a.consent, "pkce_optional": a.pkce_optional,
-                    "secret_post": a.secret_post,
+                    "secret_post": a.secret_post, "id_token_alg": a.id_token_alg,
                     "exchange_to": a.exchange_to, "jwks": a.jwks })
         })
         .collect();
@@ -2801,6 +2816,9 @@ struct AppSettings {
     /// Let a `secret` application send its secret in the form (`client_secret_post`).
     #[serde(default)]
     secret_post: bool,
+    /// Algorithm of its ID tokens, one the server has a key for (`RS256`, for instance).
+    #[serde(default)]
+    id_token_alg: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2815,12 +2833,19 @@ struct AppRegistration {
 /// secret is asked for. Returns the record and the new secret if one was generated.
 fn app_rec(
     m: &Mem,
+    algs: &[tokens::Alg],
     id: &str,
     num: u64,
     s: AppSettings,
     keep: Option<[u8; 32]>,
 ) -> Result<(AppRec, Option<String>), Response> {
     let bad = |e: &str| admin_error(StatusCode::BAD_REQUEST, e);
+    if s.id_token_alg
+        .as_deref()
+        .is_some_and(|a| tokens::Alg::parse(a).is_none_or(|a| !algs.contains(&a)))
+    {
+        return Err(bad("invalid_id_token_alg"));
+    }
     if s.redirect_uris.is_empty() {
         return Err(bad("invalid_redirect_uri"));
     }
@@ -2856,6 +2881,7 @@ fn app_rec(
         consent: s.consent,
         pkce_optional: s.pkce_optional,
         secret_post: s.secret_post,
+        id_token_alg: s.id_token_alg,
     };
     // Keys are stored in canonical form, so the record reads back the same.
     for j in &s.jwks {
@@ -2919,7 +2945,14 @@ async fn admin_app_register(
     if m.apps.contains_key(&r.client_id) {
         return admin_error(StatusCode::CONFLICT, "client_id_taken");
     }
-    let (rec, secret) = match app_rec(m, &r.client_id, num, r.settings, None) {
+    let (rec, secret) = match app_rec(
+        m,
+        &app.0.keys.id_token_algs(),
+        &r.client_id,
+        num,
+        r.settings,
+        None,
+    ) {
         Ok(x) => x,
         Err(e) => return e,
     };
@@ -2962,7 +2995,14 @@ async fn admin_app_update(
     if !authz::authorize(&admin.policy, &m.model, &actor, &act) {
         return admin_error(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (rec, secret) = match app_rec(m, &id, cur.num, s, cur.secret_sha256) {
+    let (rec, secret) = match app_rec(
+        m,
+        &app.0.keys.id_token_algs(),
+        &id,
+        cur.num,
+        s,
+        cur.secret_sha256,
+    ) {
         Ok(x) => x,
         Err(e) => return e,
     };

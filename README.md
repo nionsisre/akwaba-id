@@ -194,7 +194,11 @@ are JWK thumbprints (RFC 7638), checked against the RFC 8037 and RFC 7515 test v
 and against an independent implementation. Key rotation keeps retired keys for
 verification, and they may use another algorithm, so changing algorithm is a rotation.
 JWK Set and OpenID discovery document; discovery announces the active key's
-algorithm. Verification pins the algorithm to the key named by `kid`, checks issuer
+algorithm, then those of the keys kept for ID tokens. OpenID Connect requires every
+provider to offer RS256 for ID tokens: an RSA key (3072 bits, signed through `aws-lc-rs`)
+listed in `id_token_signing_keys` signs the ID tokens of the applications registered with
+`"id_token_alg": "RS256"`, and only those; access tokens and the other applications keep
+the active key. Verification pins the algorithm to the key named by `kid`, checks issuer
 and audience and requires `exp`; forged payloads, `alg: none`, relabelled algorithms
 and foreign keys are refused.
 
@@ -385,8 +389,9 @@ akwaba-id run config.json
 ```
 
 `gen-key` writes an Ed25519 seed (32 bytes, the default), with `ES256` a P-256 key in
-PKCS#8 DER, or with `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` an ML-DSA seed (32 bytes after
-a short header naming the parameter set); the server recognises each. To change key or algorithm, generate a new
+PKCS#8 DER, with `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` an ML-DSA seed (32 bytes after
+a short header naming the parameter set), or with `RS256` a 3072-bit RSA key in PKCS#8
+DER, for `id_token_signing_keys`; the server recognises each. To change key or algorithm, generate a new
 key, make it `signing_key` and list the previous one in `retired_signing_keys` until the
 tokens it signed have expired.
 

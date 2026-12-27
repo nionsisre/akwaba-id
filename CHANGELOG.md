@@ -16,6 +16,10 @@ administration API may change between versions.
 - `client_secret_post` for applications registered with `secret_post` (off by default),
   one authentication method per request.
 - Authorization requests by form `POST` (OpenID Connect Core 3.1.2.1).
+- RS256 ID tokens, which OpenID Connect requires providers to offer: `gen-key <file>
+  RS256` writes a 3072-bit RSA key, `id_token_signing_keys` publishes it beside the active
+  key, and applications registered with `id_token_alg: "RS256"` get their ID tokens
+  signed with it (through `aws-lc-rs`). Discovery lists every ID token algorithm.
 - Post-quantum signatures: signing keys, client keys (`private_key_jwt`) and DPoP keys
   may be ML-DSA-44, ML-DSA-65 or ML-DSA-87 (FIPS 204), published as `AKP` JWKs (IETF
   JOSE draft for ML-DSA), through `aws-lc-rs`. Moving to them is a key rotation.

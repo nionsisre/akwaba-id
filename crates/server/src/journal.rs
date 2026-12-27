@@ -79,6 +79,9 @@ pub struct AppRec {
     /// A client with a secret that may send it in the form (`client_secret_post`).
     #[serde(default)]
     pub secret_post: bool,
+    /// Algorithm of its ID tokens (`RS256`, for instance); absent: the active key's.
+    #[serde(default)]
+    pub id_token_alg: Option<String>,
 }
 
 /// Scopes an account allowed an application, and when.

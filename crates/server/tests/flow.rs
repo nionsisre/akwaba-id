@@ -107,6 +107,7 @@ fn config() -> Config {
                 consent: false,
                 pkce_optional: false,
                 secret_post: false,
+                id_token_alg: None,
             },
             Client {
                 client_id: "backend".into(),
@@ -119,6 +120,7 @@ fn config() -> Config {
                 consent: false,
                 pkce_optional: true,
                 secret_post: false,
+                id_token_alg: Some(tokens::Alg::RS256),
             },
             Client {
                 client_id: "console".into(),
@@ -131,6 +133,7 @@ fn config() -> Config {
                 consent: false,
                 pkce_optional: false,
                 secret_post: false,
+                id_token_alg: None,
             },
             Client {
                 client_id: "poster".into(),
@@ -143,6 +146,7 @@ fn config() -> Config {
                 consent: false,
                 pkce_optional: false,
                 secret_post: true,
+                id_token_alg: None,
             },
             Client {
                 client_id: "agent".into(),
@@ -155,6 +159,7 @@ fn config() -> Config {
                 consent: false,
                 pkce_optional: false,
                 secret_post: false,
+                id_token_alg: None,
             },
         ],
         accounts: vec![
@@ -227,8 +232,20 @@ fn model() -> authz::State {
     }
 }
 
+/// The RS256 key of the tests, made once (RSA key generation is slow).
+static RSA_DER: std::sync::LazyLock<Vec<u8>> =
+    std::sync::LazyLock::new(|| tokens::rsa_pkcs8().unwrap());
+
+/// The server's keys: the Ed25519 signing key, and the RS256 key for ID tokens.
+fn server_keys() -> KeySet {
+    let mut keys = KeySet::new(SignKey::from_seed(&SEED).unwrap());
+    keys.add_id_token_key(SignKey::from_rsa_pkcs8(&RSA_DER).unwrap())
+        .unwrap();
+    keys
+}
+
 fn open(db: &str, clock: Arc<AtomicU64>, mail: Arc<Mailbox>) -> App {
-    let keys = KeySet::new(SignKey::from_seed(&SEED).unwrap());
+    let keys = server_keys();
     App::open(
         Config {
             outbox: Some(mail),
@@ -258,7 +275,7 @@ fn setup() -> T {
         router: server::router(app.clone()),
         app,
         clock,
-        verify_keys: KeySet::new(SignKey::from_seed(&SEED).unwrap()),
+        verify_keys: server_keys(),
         db,
     }
 }
@@ -850,6 +867,7 @@ fn a_public_client_cannot_leave_out_pkce() {
         consent: false,
         pkce_optional: true,
         secret_post: false,
+        id_token_alg: None,
     };
     assert!(server::client_of("pub", &rec).is_err());
     let rec = server::journal::AppRec {
@@ -928,6 +946,65 @@ async fn authorization_request_by_form_post() {
         .collect();
     let r = post(&t, "/authorize", &bad, None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn rs256_id_tokens_for_the_applications_asking_for_them() {
+    let t = setup();
+    let d = get(&t, "/.well-known/openid-configuration").await.json();
+    assert_eq!(
+        d["id_token_signing_alg_values_supported"],
+        serde_json::json!(["EdDSA", "RS256"])
+    );
+    let jwks = get(&t, "/jwks").await.json();
+    assert!(
+        jwks["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["kty"] == "RSA" && k["alg"] == "RS256")
+    );
+    let alg_of = |jwt: &str| -> Value {
+        let h = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(jwt.split('.').next().unwrap())
+            .unwrap();
+        serde_json::from_slice::<Value>(&h).unwrap()["alg"].clone()
+    };
+    // `backend` asks for RS256: its ID token, and only it; its access token stays EdDSA.
+    let q = sign_in(&t, "backend", "alice").await;
+    let basic = format!("Basic {}", STANDARD.encode(format!("backend:{SECRET}")));
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", q["code"].as_str()),
+        ("redirect_uri", RU),
+        ("code_verifier", VERIFIER),
+    ];
+    let r = post(&t, "/token", &form, Some(basic)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v = r.json();
+    let id_token = v["id_token"].as_str().unwrap();
+    assert_eq!(alg_of(id_token), "RS256");
+    assert_eq!(alg_of(v["access_token"].as_str().unwrap()), "EdDSA");
+    let id: IdClaims = t.verify_keys.verify(id_token, ISS, "backend").unwrap();
+    assert_eq!(id.nonce.as_deref(), Some("n-456"));
+    // An application without the setting keeps the active key's algorithm.
+    let q = sign_in(&t, "web", "alice").await;
+    let v = exchange(&t, &q["code"]).await.json();
+    assert_eq!(alg_of(v["id_token"].as_str().unwrap()), "EdDSA");
+    // Its RS256 ID token is accepted as an id_token_hint at logout; with its signature
+    // changed, refused.
+    let hint = |tok: &str| format!("/logout?id_token_hint={tok}");
+    assert_ne!(
+        get(&t, &hint(id_token)).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let (head, sig) = id_token.rsplit_once('.').unwrap();
+    let flipped = if sig.starts_with('A') { 'B' } else { 'A' };
+    let tampered = format!("{head}.{flipped}{}", &sig[1..]);
+    assert_eq!(
+        get(&t, &hint(&tampered)).await.status,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -2573,6 +2650,8 @@ async fn applications_are_managed_through_the_model() {
         r#"{"client_id":"m","kind":"public","redirect_uris":["https://user@app.example/cb"]}"#,
         r#"{"client_id":"m","kind":"public","redirect_uris":[]}"#,
         r#"{"client_id":"m","kind":"magic","redirect_uris":["https://app.example/cb"]}"#,
+        r#"{"client_id":"m","kind":"secret","redirect_uris":["https://app.example/cb"],"id_token_alg":"ES256"}"#,
+        r#"{"client_id":"m","kind":"secret","redirect_uris":["https://app.example/cb"],"id_token_alg":"HS256"}"#,
         r#"{"client_id":"m","kind":"keys","redirect_uris":["https://app.example/cb"]}"#,
         r#"{"client_id":"m","kind":"public","redirect_uris":["https://app.example/cb"],"exchange_to":["nowhere"]}"#,
     ] {

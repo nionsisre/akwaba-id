@@ -50,6 +50,10 @@ struct FileConfig {
     bind: String,
     /// Path of the key written by `gen-key`: it signs every new token.
     signing_key: String,
+    /// Keys of other algorithms for the ID tokens of the applications asking for them
+    /// (`id_token_alg`): an RS256 key, which OpenID Connect requires providers to offer.
+    #[serde(default)]
+    id_token_signing_keys: Vec<String>,
     /// Keys signed with before a rotation, still accepted until their tokens expire.
     #[serde(default)]
     retired_signing_keys: Vec<String>,
@@ -164,6 +168,10 @@ struct FileClient {
     /// A client with a secret that may send it in the form (`client_secret_post`).
     #[serde(default)]
     secret_post: bool,
+    /// Algorithm of its ID tokens, one of the server's keys (`RS256`, for instance);
+    /// absent, the signing key's.
+    #[serde(default)]
+    id_token_alg: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -264,7 +272,7 @@ fn vault_command(args: &[String]) -> Result<(), String> {
 }
 
 const USAGE: &str = "usage: akwaba-id run <config.json> | hash-password | secret-digest | admin ... \
-| gen-key <file> [EdDSA|ES256|ML-DSA-44|ML-DSA-65|ML-DSA-87] [--vault <vault>] | vault init <vault> | vault seal <vault> <key> <sealed> \
+| gen-key <file> [EdDSA|ES256|ML-DSA-44|ML-DSA-65|ML-DSA-87|RS256] [--vault <vault>] | vault init <vault> | vault seal <vault> <key> <sealed> \
 | vault add-passphrase <vault> | vault remove-passphrase <vault> <slot> | vault slots <vault> | backup <database> <file> | gen-totp-key <file> --vault <vault>";
 
 fn stdin_line() -> Result<String, String> {
@@ -305,6 +313,10 @@ fn load(path: &str) -> Result<(App, String), String> {
     let mut keys = tokens::KeySet::new(read_key(&f.signing_key, vault.as_ref())?);
     for path in &f.retired_signing_keys {
         keys.retire(read_key(path, vault.as_ref())?);
+    }
+    for path in &f.id_token_signing_keys {
+        keys.add_id_token_key(read_key(path, vault.as_ref())?)
+            .map_err(|e| format!("{path}: {e}"))?;
     }
     let totp_key = match &f.totp_key {
         Some(path) => {
@@ -352,6 +364,18 @@ fn load(path: &str) -> Result<(App, String), String> {
                 c.client_id
             ));
         }
+        let id_token_alg = match &c.id_token_alg {
+            None => None,
+            Some(a) => match tokens::Alg::parse(a) {
+                Some(a) if keys.id_token_algs().contains(&a) => Some(a),
+                _ => {
+                    return Err(format!(
+                        "{}: no signing key for id_token_alg {a}",
+                        c.client_id
+                    ));
+                }
+            },
+        };
         let keys = c
             .jwks
             .iter()
@@ -369,6 +393,7 @@ fn load(path: &str) -> Result<(App, String), String> {
             consent: c.consent,
             pkce_optional: c.pkce_optional,
             secret_post: c.secret_post,
+            id_token_alg,
         });
     }
     for c in &clients {
@@ -524,8 +549,9 @@ fn new_key(alg: &str) -> Result<Zeroizing<Vec<u8>>, String> {
             file.extend_from_slice(seed.as_ref());
             Ok(file)
         }
+        Some(tokens::Alg::RS256) => Ok(Zeroizing::new(tokens::rsa_pkcs8()?)),
         None => Err(format!(
-            "unknown algorithm {alg}, expected EdDSA, ES256, ML-DSA-44, ML-DSA-65 or ML-DSA-87"
+            "unknown algorithm {alg}, expected EdDSA, ES256, ML-DSA-44, ML-DSA-65, ML-DSA-87 or RS256"
         )),
     }
 }

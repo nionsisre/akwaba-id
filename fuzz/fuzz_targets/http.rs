@@ -131,6 +131,7 @@ fn config() -> Config {
                 consent: false,
                 pkce_optional: false,
                 secret_post: false,
+                id_token_alg: None,
             },
             Client {
                 client_id: "backend".into(),
@@ -143,6 +144,7 @@ fn config() -> Config {
                 consent: false,
                 pkce_optional: false,
                 secret_post: false,
+                id_token_alg: None,
             },
             Client {
                 client_id: "console".into(),
@@ -155,6 +157,7 @@ fn config() -> Config {
                 consent: false,
                 pkce_optional: false,
                 secret_post: false,
+                id_token_alg: None,
             },
         ],
         accounts: vec![
