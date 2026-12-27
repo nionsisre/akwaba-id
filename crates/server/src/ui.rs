@@ -532,7 +532,8 @@ mod tests {
             "name=\"provider\" value=\"google\">Se connecter avec Go&lt;o&gt;gle</button>"
         ));
         assert!(p.contains("Ce compte Go&lt;o&gt;gle n’est lié à aucun compte ici."));
-        assert_eq!(p.matches("name=\"request\" value=\"r\"").count(), 2);
+        // The password form, the language switch and the provider's own form.
+        assert_eq!(p.matches("name=\"request\" value=\"r\"").count(), 3);
         let p = login(
             Lang::En,
             "r",
