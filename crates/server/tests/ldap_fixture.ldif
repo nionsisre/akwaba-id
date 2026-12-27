@@ -8,3 +8,12 @@ uid: jdoe
 cn: Jane Doe
 sn: Doe
 userPassword: jdoe directory pass
+
+dn: ou=groups,dc=example,dc=org
+objectClass: organizationalUnit
+ou: groups
+
+dn: cn=staff,ou=groups,dc=example,dc=org
+objectClass: groupOfUniqueNames
+cn: staff
+uniqueMember: uid=jdoe,ou=people,dc=example,dc=org

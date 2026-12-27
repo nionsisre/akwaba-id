@@ -121,6 +121,46 @@ struct FileDirectory {
     /// Seconds per step; 5 by default.
     #[serde(default = "d_dir_timeout")]
     timeout: u64,
+    /// Accounts and roles created from the person's groups, at sign-in.
+    provision: Option<FileProvision>,
+}
+
+/// Requests made, at each sign-in, by the administrator account `acting_as`: they are
+/// authorized by the model like any of its requests.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileProvision {
+    acting_as: u64,
+    /// The attribute listing an entry's groups; `memberOf` by default.
+    #[serde(default = "d_groups_attribute")]
+    groups_attribute: String,
+    /// The first rule whose group the person is in creates the account.
+    #[serde(default)]
+    accounts: Vec<FileAccountRule>,
+    /// Each role is held exactly while the person is in one of the groups giving it.
+    #[serde(default)]
+    roles: Vec<FileRoleRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileAccountRule {
+    group: String,
+    /// The organization; absent, the operator.
+    org: Option<u64>,
+    level: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRoleRule {
+    group: String,
+    client: u64,
+    rank: u64,
+}
+
+fn d_groups_attribute() -> String {
+    "memberOf".into()
 }
 
 #[derive(Deserialize)]
@@ -596,6 +636,7 @@ fn load(path: &str) -> Result<(App, String), String> {
         });
     }
     let mut directories: Vec<std::sync::Arc<dyn server::directory::Directory>> = Vec::new();
+    let mut provision = Vec::new();
     for d in &f.directories {
         use server::directory::{BindName, DirectoryConfig, Ldap};
         let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
@@ -627,6 +668,36 @@ fn load(path: &str) -> Result<(App, String), String> {
             Some(p) => read(p)?,
             None => Vec::new(),
         };
+        if let Some(p) = &d.provision {
+            if admin.is_none() {
+                return Err(format!(
+                    "directory {}: provisioning needs the administration policy (admin)",
+                    d.name
+                ));
+            }
+            provision.push(server::provision::Provision {
+                directory: d.name.clone(),
+                acting_as: p.acting_as,
+                accounts: p
+                    .accounts
+                    .iter()
+                    .map(|r| server::provision::AccountRule {
+                        group: r.group.clone(),
+                        scope: r.org.map_or(Scope::Central, Scope::Org),
+                        level: r.level,
+                    })
+                    .collect(),
+                roles: p
+                    .roles
+                    .iter()
+                    .map(|r| server::provision::RoleRule {
+                        group: r.group.clone(),
+                        client: r.client,
+                        rank: r.rank,
+                    })
+                    .collect(),
+            });
+        }
         directories.push(std::sync::Arc::new(Ldap::new(DirectoryConfig {
             name: d.name.clone(),
             url: d.url.clone(),
@@ -634,11 +705,13 @@ fn load(path: &str) -> Result<(App, String), String> {
             bind,
             ca_pem,
             timeout: std::time::Duration::from_secs(d.timeout.max(1)),
+            groups_attribute: d.provision.as_ref().map(|p| p.groups_attribute.clone()),
         })?));
     }
     let cfg = Config {
         issuer: f.issuer,
         directories,
+        provision,
         admin,
         clients,
         accounts,

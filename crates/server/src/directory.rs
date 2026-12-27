@@ -12,6 +12,10 @@
 //! `uid={login},ou=people,dc=example,dc=org`, the login escaped as RFC 4514 requires), or a
 //! search by a service account (`(sAMAccountName={login})`, escaped as RFC 4515 requires),
 //! which must find exactly one entry.
+//!
+//! With `groups_attribute` (`memberOf`), the same exchange also reads the person's
+//! groups, for provisioning (`provision`): with the service account in search mode, or
+//! as the person, after the bind, when the template is a DN.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -48,6 +52,8 @@ pub struct DirectoryConfig {
     pub ca_pem: Vec<u8>,
     /// Longest wait for each step (connection, bind, search).
     pub timeout: Duration,
+    /// Attribute listing the groups of an entry (`memberOf`), read when set.
+    pub groups_attribute: Option<String>,
 }
 
 impl std::fmt::Debug for DirectoryConfig {
@@ -63,10 +69,28 @@ impl std::fmt::Debug for DirectoryConfig {
 /// Whether a password is right, by the directory. `Err` when it could not tell
 /// (unreachable, refused the service account, several entries for the login).
 pub type Check<'a> = Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+/// `Ok(None)`: wrong credentials; `Ok(Some(groups))`: right, with the person's groups
+/// (none read unless `groups_attribute` is set); `Err`: the directory could not tell.
+pub type Verify<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Vec<String>>, String>> + Send + 'a>>;
 
 pub trait Directory: Send + Sync {
     fn name(&self) -> &str;
-    fn check<'a>(&'a self, login: &'a str, password: &'a str) -> Check<'a>;
+    /// Whether `password` is the password of `login`, and the person's groups.
+    fn verify<'a>(&'a self, login: &'a str, password: &'a str) -> Verify<'a>;
+    /// Whether `password` is the password of `login`.
+    fn check<'a>(&'a self, login: &'a str, password: &'a str) -> Check<'a> {
+        Box::pin(async move { self.verify(login, password).await.map(|g| g.is_some()) })
+    }
+}
+
+/// The values of attribute `name` in an entry, the name compared without case.
+fn values(e: &ldap3::SearchEntry, name: &str) -> Vec<String> {
+    e.attrs
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .flat_map(|(_, v)| v.iter().cloned())
+        .collect()
 }
 
 /// Largest password sent to a directory, in bytes.
@@ -136,6 +160,14 @@ impl Ldap {
     pub fn new(cfg: DirectoryConfig) -> Result<Self, String> {
         use rustls::pki_types::CertificateDer;
         use rustls::pki_types::pem::PemObject;
+        if cfg.groups_attribute.is_some()
+            && matches!(&cfg.bind, BindName::Template(t) if !t.contains('='))
+        {
+            return Err(format!(
+                "directory {}: groups are read in search mode, or with a DN template",
+                cfg.name
+            ));
+        }
         if !url_acceptable(&cfg.url, cfg.starttls) {
             return Err(format!(
                 "directory {}: use ldaps://, or ldap:// with starttls (plain LDAP only to this machine)",
@@ -191,10 +223,11 @@ impl Ldap {
         }
     }
 
-    async fn run(&self, login: &str, password: &str) -> Result<bool, String> {
+    async fn run(&self, login: &str, password: &str) -> Result<Option<Vec<String>>, String> {
         let mut ldap = self.connect().await?;
-        let name = match &self.cfg.bind {
-            BindName::Template(t) => template_name(t, login),
+        let attr = self.cfg.groups_attribute.as_deref();
+        let (name, mut groups) = match &self.cfg.bind {
+            BindName::Template(t) => (template_name(t, login), None),
             BindName::Search {
                 base,
                 filter,
@@ -207,21 +240,44 @@ impl Ldap {
                 let f = filter.replace("{login}", &escape_filter_value(login));
                 let (entries, _) = ldap
                     .with_timeout(self.cfg.timeout)
-                    .search(base, ldap3::Scope::Subtree, &f, vec!["1.1"])
+                    .search(base, ldap3::Scope::Subtree, &f, vec![attr.unwrap_or("1.1")])
                     .await
                     .map_err(|e| e.to_string())?
                     .success()
                     .map_err(|e| e.to_string())?;
                 match entries.as_slice() {
-                    [] => return Ok(false),
-                    [e] => ldap3::SearchEntry::construct(e.clone()).dn,
+                    [] => return Ok(None),
+                    [e] => {
+                        let e = ldap3::SearchEntry::construct(e.clone());
+                        let g = attr.map(|a| values(&e, a));
+                        (e.dn, g)
+                    }
                     _ => return Err("several entries match the login".into()),
                 }
             }
         };
-        let ok = self.bind(&mut ldap, &name, password).await;
+        if !self.bind(&mut ldap, &name, password).await? {
+            let _ = ldap.unbind().await;
+            return Ok(None);
+        }
+        // A DN template: the groups are read as the person, from its own entry.
+        if let (Some(a), None) = (attr, &groups) {
+            let (entries, _) = ldap
+                .with_timeout(self.cfg.timeout)
+                .search(&name, ldap3::Scope::Base, "(objectClass=*)", vec![a])
+                .await
+                .map_err(|e| e.to_string())?
+                .success()
+                .map_err(|e| e.to_string())?;
+            groups = Some(
+                entries
+                    .into_iter()
+                    .flat_map(|e| values(&ldap3::SearchEntry::construct(e), a))
+                    .collect(),
+            );
+        }
         let _ = ldap.unbind().await;
-        ok
+        Ok(Some(groups.unwrap_or_default()))
     }
 }
 
@@ -230,12 +286,12 @@ impl Directory for Ldap {
         &self.cfg.name
     }
 
-    fn check<'a>(&'a self, login: &'a str, password: &'a str) -> Check<'a> {
+    fn verify<'a>(&'a self, login: &'a str, password: &'a str) -> Verify<'a> {
         Box::pin(async move {
             // An empty password would be an unauthenticated bind, which many directories
             // accept as a success (RFC 4513, 5.1.2).
             if password.is_empty() || password.len() > MAX_PASSWORD || login.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             self.run(login, password).await
         })

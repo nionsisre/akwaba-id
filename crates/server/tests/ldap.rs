@@ -24,6 +24,7 @@ fn dir(bind: BindName) -> Option<Ldap> {
             bind,
             ca_pem: Vec::new(),
             timeout: Duration::from_secs(5),
+            groups_attribute: None,
         })
         .unwrap(),
     )
@@ -96,6 +97,7 @@ fn tls_dir(url: &str, starttls: bool, with_ca: bool) -> Option<Ldap> {
             bind: BindName::Template("uid={login},ou=people,dc=example,dc=org".into()),
             ca_pem,
             timeout: Duration::from_secs(5),
+            groups_attribute: None,
         })
         .unwrap(),
     )
@@ -149,4 +151,77 @@ async fn a_name_the_certificate_does_not_cover_is_refused() {
         let r = d.check("jdoe", "jdoe directory pass").await;
         assert!(r.is_err(), "{url}: {r:?}");
     }
+}
+
+// ---------------------------------------------------------------- groups
+
+fn with_groups(bind: BindName) -> Option<Ldap> {
+    let url = std::env::var("AKWABA_TEST_LDAP_URL").ok()?;
+    Some(
+        Ldap::new(DirectoryConfig {
+            name: "test".into(),
+            url,
+            starttls: false,
+            bind,
+            ca_pem: Vec::new(),
+            timeout: Duration::from_secs(5),
+            groups_attribute: Some("memberOf".into()),
+        })
+        .unwrap(),
+    )
+}
+
+async fn group_checks(d: &Ldap) {
+    let g = d
+        .verify("jdoe", "jdoe directory pass")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        g.iter()
+            .any(|x| x.eq_ignore_ascii_case("cn=staff,ou=groups,dc=example,dc=org")),
+        "{g:?}"
+    );
+    assert_eq!(d.verify("jdoe", "wrong").await, Ok(None));
+    assert_eq!(d.verify("jdoe", "").await, Ok(None));
+}
+
+#[tokio::test]
+async fn groups_read_by_the_service_account() {
+    let Some(d) = with_groups(BindName::Search {
+        base: "dc=example,dc=org".into(),
+        filter: "(&(objectClass=inetOrgPerson)(uid={login}))".into(),
+        bind_dn: "cn=admin,dc=example,dc=org".into(),
+        bind_password: Zeroizing::new("admin directory pass".into()),
+    }) else {
+        skip("AKWABA_TEST_LDAP_URL");
+        return;
+    };
+    group_checks(&d).await;
+}
+
+#[tokio::test]
+async fn groups_read_by_the_person() {
+    let Some(d) = with_groups(BindName::Template(
+        "uid={login},ou=people,dc=example,dc=org".into(),
+    )) else {
+        skip("AKWABA_TEST_LDAP_URL");
+        return;
+    };
+    group_checks(&d).await;
+}
+
+#[test]
+fn groups_need_a_name_to_read_them_under() {
+    // A UPN template binds without naming an entry: there is nothing to read groups from.
+    let r = Ldap::new(DirectoryConfig {
+        name: "ad".into(),
+        url: "ldaps://dc.corp.example".into(),
+        starttls: false,
+        bind: BindName::Template("{login}@corp.example".into()),
+        ca_pem: Vec::new(),
+        timeout: Duration::from_secs(5),
+        groups_attribute: Some("memberOf".into()),
+    });
+    assert!(r.is_err());
 }

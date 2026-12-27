@@ -29,6 +29,7 @@ pub mod i18n;
 pub mod journal;
 pub mod limits;
 pub mod mail;
+pub mod provision;
 pub mod store;
 pub mod totp;
 mod ui;
@@ -137,6 +138,8 @@ pub struct Config {
     pub upstream: Option<Arc<dyn upstream::Upstream>>,
     /// LDAP directories that check the passwords of the accounts naming them.
     pub directories: Vec<Arc<dyn directory::Directory>>,
+    /// Accounts and roles created from the groups of those directories.
+    pub provision: Vec<provision::Provision>,
 }
 
 /// The administration API accepts access tokens issued to one registered client, the
@@ -1494,27 +1497,80 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
     // The slow hash (or the directory) runs without holding the lock; an unknown login
     // costs the same hash.
     let found = app.lock().mem.accounts.get(login.as_str()).cloned();
-    let dummy = Cred {
-        user_id: 0,
-        password_hash: app.0.dummy_hash.clone(),
-        email: None,
-        email_verified: false,
-        directory: None,
+    // Directories that provision: the account's own, or for an unknown login all of them,
+    // in order, the first that knows the password deciding.
+    let provs: Vec<&provision::Provision> = match &found {
+        Some(c) => app
+            .0
+            .cfg
+            .provision
+            .iter()
+            .filter(|p| c.directory.as_deref() == Some(p.directory.as_str()))
+            .collect(),
+        None => app.0.cfg.provision.iter().collect(),
     };
-    let Some(ok) = password_matches(&app, login, found.as_ref().unwrap_or(&dummy), pw).await else {
-        // The directory could not tell: not a failed attempt.
-        return error_page(StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
+    let mut provisioned = None;
+    let ok = if provs.is_empty() {
+        let dummy = Cred {
+            user_id: 0,
+            password_hash: app.0.dummy_hash.clone(),
+            email: None,
+            email_verified: false,
+            directory: None,
+        };
+        let Some(ok) = password_matches(&app, login, found.as_ref().unwrap_or(&dummy), pw).await
+        else {
+            // The directory could not tell: not a failed attempt.
+            return error_page(StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
+        };
+        ok
+    } else {
+        let mut unreachable = false;
+        for p in provs {
+            let Some(d) = app
+                .0
+                .cfg
+                .directories
+                .iter()
+                .find(|d| d.name() == p.directory)
+            else {
+                continue;
+            };
+            match d.verify(login, pw).await {
+                Ok(Some(groups)) => {
+                    provisioned = Some((p, groups));
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => unreachable = true,
+            }
+        }
+        if provisioned.is_none() && unreachable {
+            return error_page(StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
+        }
+        provisioned.is_some()
     };
 
     let mut tx = app.tx();
-    // The credentials checked must still be the stored ones (no change in between).
-    let user = found
-        .filter(|c| ok && tx.mem().accounts.get(login.as_str()) == Some(c))
-        .and_then(|c| model_user(tx.mem(), c.user_id));
+    let mut failed = ui::Failed::Password(login);
+    let user = match &provisioned {
+        // The directory knows the person: its groups decide the account and its roles.
+        Some((p, groups)) => match provision::apply(&app, &mut tx, p, login, groups) {
+            Ok(uid) => model_user(tx.mem(), uid),
+            Err(_) => {
+                failed = ui::Failed::NotAllowed;
+                None
+            }
+        },
+        // The credentials checked must still be the stored ones (no change in between).
+        None => found
+            .filter(|c| ok && tx.mem().accounts.get(login.as_str()) == Some(c))
+            .and_then(|c| model_user(tx.mem(), c.user_id)),
+    };
     if user.is_some() {
         bump(&app.0.counters.sign_in_ok);
         app.0.limits.login_succeeded(login);
-    } else {
+    } else if !ok {
         bump(&app.0.counters.sign_in_failed);
         app.0.limits.login_failed(login, now);
     }
@@ -1538,7 +1594,7 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         Form {
             req,
             key: &key,
-            failed: ui::Failed::Password(login),
+            failed,
             previous,
             amr: amr_password(),
         },

@@ -10,8 +10,8 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use server::{Account, AdminConfig, App, Client, Config, LevelPolicy};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokens::{AccessClaims, IdClaims, KeySet, SignKey};
 use tower::ServiceExt;
 
@@ -201,6 +201,7 @@ fn config() -> Config {
         providers: vec![],
         upstream: None,
         directories: vec![],
+        provision: vec![],
         outbox: None,
         totp_key: None,
         metrics_token: Some("metrics-token-for-the-tests-0123456789".into()),
@@ -4050,6 +4051,7 @@ async fn provider_keys_rotate_and_the_second_factor_still_applies() {
 /// A fake directory: logins and their passwords, and a switch to make it unreachable.
 struct FakeDir {
     users: HashMap<&'static str, &'static str>,
+    groups: Mutex<HashMap<&'static str, Vec<String>>>,
     down: std::sync::atomic::AtomicBool,
 }
 
@@ -4057,12 +4059,20 @@ impl server::directory::Directory for FakeDir {
     fn name(&self) -> &str {
         "corp"
     }
-    fn check<'a>(&'a self, login: &'a str, password: &'a str) -> server::directory::Check<'a> {
+    fn verify<'a>(&'a self, login: &'a str, password: &'a str) -> server::directory::Verify<'a> {
         Box::pin(async move {
             if self.down.load(Ordering::SeqCst) {
                 return Err("unreachable".into());
             }
-            Ok(!password.is_empty() && self.users.get(login) == Some(&password))
+            let ok = !password.is_empty() && self.users.get(login) == Some(&password);
+            Ok(ok.then(|| {
+                self.groups
+                    .lock()
+                    .unwrap()
+                    .get(login)
+                    .cloned()
+                    .unwrap_or_default()
+            }))
         })
     }
 }
@@ -4071,6 +4081,7 @@ fn setup_directory() -> (T, Arc<FakeDir>) {
     let mut t = setup();
     let dir = Arc::new(FakeDir {
         users: HashMap::from([("alice", "directory pass 1")]),
+        groups: Default::default(),
         down: Default::default(),
     });
     let clock = t.clock.clone();
@@ -4184,5 +4195,137 @@ async fn a_directory_checks_the_password_of_its_accounts() {
     assert_eq!(
         try_password(&t, "alice", "a password set here").await,
         StatusCode::SEE_OTHER
+    );
+}
+
+/// Provisioning as Carol, administrator of organization 7 (level 5, rank 5 on `web`).
+fn setup_provision() -> (T, Arc<FakeDir>) {
+    use server::provision::{AccountRule, Provision, RoleRule};
+    let mut t = setup();
+    let dir = Arc::new(FakeDir {
+        users: HashMap::from([
+            ("dave", "dave directory pass"),
+            ("eve", "eve directory pass"),
+        ]),
+        groups: Mutex::new(HashMap::from([
+            (
+                "dave",
+                vec![
+                    "CN=Staff,DC=corp".into(),
+                    "cn=billing,dc=corp".into(),
+                    "cn=root,dc=corp".into(),
+                ],
+            ),
+            ("eve", vec!["cn=outsiders,dc=corp".into()]),
+        ])),
+        down: Default::default(),
+    });
+    let rule = |group: &str, scope, level| AccountRule {
+        group: group.into(),
+        scope,
+        level,
+    };
+    let role = |group: &str, rank| RoleRule {
+        group: group.into(),
+        client: 1,
+        rank,
+    };
+    let clock = t.clock.clone();
+    t.app = App::open(
+        Config {
+            directories: vec![dir.clone()],
+            provision: vec![Provision {
+                directory: "corp".into(),
+                acting_as: CAROL.id,
+                accounts: vec![
+                    rule("cn=staff,dc=corp", Scope::Org(7), 20),
+                    // Organization 8 is not Carol's: the model refuses the invitation.
+                    rule("cn=outsiders,dc=corp", Scope::Org(8), 20),
+                ],
+                roles: vec![
+                    role("cn=billing,dc=corp", 3),
+                    // Above Carol's own rank: the model refuses it.
+                    role("cn=root,dc=corp", 9),
+                ],
+            }],
+            ..config()
+        },
+        server_keys(),
+        model(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        &t.db,
+    )
+    .unwrap();
+    t.router = server::router(t.app.clone());
+    (t, dir)
+}
+
+#[tokio::test]
+async fn directory_groups_provision_through_the_model() {
+    let (t, dir) = setup_provision();
+    // An unknown login the directory knows, in an account group: created as Carol would.
+    let q = sign_in_with(&t, "web", "dave", "dave directory pass").await;
+    let m = t.app.model();
+    let dave = *m.users.iter().find(|u| !model().users.contains(u)).unwrap();
+    assert_eq!((dave.scope, dave.level), (Scope::Org(7), 20));
+    // The role Carol may give, and not the one above her rank.
+    assert!(m.app_roles.contains(&(dave.id, 1, 3)));
+    assert!(!m.app_roles.contains(&(dave.id, 1, 9)));
+    let tok = exchange(&t, &q["code"]).await.json()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        bearer_get(&t, "/account/totp", &tok).await.status,
+        StatusCode::OK
+    );
+
+    // Out of the billing group: the role goes at the next sign-in, the account stays.
+    dir.groups
+        .lock()
+        .unwrap()
+        .insert("dave", vec!["cn=staff,dc=corp".into()]);
+    sign_in_with(&t, "web", "dave", "dave directory pass").await;
+    let m = t.app.model();
+    assert!(m.users.contains(&dave));
+    assert!(!m.app_roles.contains(&(dave.id, 1, 3)));
+
+    // Out of every account group: refused, signed out everywhere, not a failed attempt.
+    dir.groups.lock().unwrap().insert("dave", vec![]);
+    for _ in 0..8 {
+        assert_eq!(
+            try_password(&t, "dave", "dave directory pass").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        bearer_get(&t, "/account/totp", &tok).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(t.app.model().users.contains(&dave), "the account is kept");
+    dir.groups
+        .lock()
+        .unwrap()
+        .insert("dave", vec!["cn=staff,dc=corp".into()]);
+    sign_in_with(&t, "web", "dave", "dave directory pass").await;
+
+    // A rule asking more than Carol may do creates nothing.
+    let before = t.app.model().users.len();
+    assert_eq!(
+        try_password(&t, "eve", "eve directory pass").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(t.app.model().users.len(), before);
+    // A wrong password creates nothing either.
+    assert_eq!(
+        try_password(&t, "zoe", "whatever it is").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(t.app.model().users.len(), before);
+    // Unreachable: the sign-in says so.
+    dir.down.store(true, Ordering::SeqCst);
+    assert_eq!(
+        try_password(&t, "dave", "dave directory pass").await,
+        StatusCode::SERVICE_UNAVAILABLE
     );
 }

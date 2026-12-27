@@ -117,6 +117,8 @@ pub enum Failed<'a> {
     NotLinked(&'a str),
     /// Signing in at this provider did not succeed (declined, or refused).
     Upstream(&'a str),
+    /// The directory knows the person, but its groups give no account here.
+    NotAllowed,
 }
 
 /// One button per external provider, each its own form (the request and the
@@ -188,12 +190,13 @@ pub fn login(
         ),
         None if matches!(
             failed,
-            Some(Failed::Passkey | Failed::NotLinked(_) | Failed::Upstream(_))
+            Some(Failed::Passkey | Failed::NotLinked(_) | Failed::Upstream(_) | Failed::NotAllowed)
         ) =>
         {
             let m = match failed {
                 Some(Failed::NotLinked(p)) => t.not_linked.replace("{provider}", p),
                 Some(Failed::Upstream(p)) => t.upstream_failed.replace("{provider}", p),
+                Some(Failed::NotAllowed) => t.not_allowed.to_owned(),
                 _ => t.passkey_failed.to_owned(),
             };
             (
