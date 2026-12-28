@@ -607,8 +607,8 @@ mod tests {
         assert!(!p.contains("class=\"wide\""));
 
         let branded = Branding {
-            product_name: Some("Comptes Mindestria".to_owned()),
-            logo_svg: Some("<svg class=\"mindestria-logo\"></svg>".to_owned()),
+            product_name: Some("Comptes Exemple".to_owned()),
+            logo_svg: Some("<svg class=\"example-logo\"></svg>".to_owned()),
             accent: Some(crate::branding::Accent {
                 accent: "#512da8".to_owned(),
                 hover: "#4527a0".to_owned(),
@@ -625,8 +625,8 @@ mod tests {
             ..Branding::default()
         };
         let p = login(Lang::Fr, "r", "app", None, None, false, &[], &branded);
-        assert!(p.contains("Comptes Mindestria") && !p.contains("| Akwaba ID"));
-        assert!(p.contains("<svg class=\"mindestria-logo\"></svg>"));
+        assert!(p.contains("Comptes Exemple") && !p.contains("| Akwaba ID"));
+        assert!(p.contains("<svg class=\"example-logo\"></svg>"));
         assert!(p.contains(":root{--accent:#512da8;--accent-hover:#4527a0;--on-accent:#fff}"));
         assert!(p.contains("class=\"wide\""));
         assert!(p.contains("url(branding/panel)"));

@@ -135,7 +135,7 @@ mod tests {
         assert!((hex_contrast("#000000", "#ffffff").unwrap() - 21.0).abs() < 1e-9);
         // A color against itself: no contrast at all.
         assert!((hex_contrast("#512da8", "#512da8").unwrap() - 1.0).abs() < 1e-9);
-        // White text on the old Mindestria accent passes AA (4.5:1) for normal text.
+        // White text on a deep violet accent passes AA (4.5:1) for normal text.
         assert!(hex_contrast("#512da8", "#ffffff").unwrap() >= 4.5);
         // Not a plain hex color: no answer, not a wrong one.
         assert_eq!(hex_contrast("rebeccapurple", "#ffffff"), None);
