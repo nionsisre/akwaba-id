@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
 keywords = ["jwt", "jwks", "ml-dsa", "post-quantum", "openid-connect"]
 categories = ["authentication", "cryptography"]
 

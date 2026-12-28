@@ -15,7 +15,7 @@ specified and proved in Lean 4, then checked against the running code.
 [![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](proofs/)
 [![Theorems](https://img.shields.io/badge/theorems-54%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
-[![Version](https://img.shields.io/badge/version-1.0.1-E0714C?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.4.0-E0714C?style=flat-square)](CHANGELOG.md)
 [![crates.io](https://img.shields.io/badge/crates.io-akwaba--id--server-1E1A17?style=flat-square&logo=rust)](https://crates.io/crates/akwaba-id-server)
 [![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](CHANGELOG.md)
 
