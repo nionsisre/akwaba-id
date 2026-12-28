@@ -8,6 +8,13 @@ new major version.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-28
+
+### Fixed
+
+- crates.io pages of `akwaba-id-authz`, `akwaba-id-oidc` and `akwaba-id-tokens` now show
+  a README describing each library; no change to the code.
+
 ## [1.4.0] - 2026-12-27
 
 ### Added
