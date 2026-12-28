@@ -8,6 +8,14 @@ new major version.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-28
+
+### Changed
+
+- Branding tests and comments use neutral example values; no change to the code that runs.
+- `akwaba-id-server` requires the libraries of its own version, and the project site names
+  the current version.
+
 ## [1.5.0] - 2026-12-28
 
 ### Added
