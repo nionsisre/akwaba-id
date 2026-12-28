@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod branding;
 pub mod directory;
 pub mod i18n;
 pub mod journal;
@@ -49,6 +50,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use branding::Branding;
 use i18n::{Lang, Msg};
 use journal::{
     AppRec, Challenge, CodeMeta, Cred, Event, Issued, LinkTicket, MailToken, Mem, Pending, Purpose,
@@ -143,6 +145,9 @@ pub struct Config {
     pub provision: Vec<provision::Provision>,
     /// SAML 2.0 identity provider, for the service providers it lists.
     pub saml: Option<saml::Idp>,
+    /// A deployment's own look, replacing Akwaba ID's on every page; absent, nothing
+    /// changes.
+    pub branding: Branding,
 }
 
 /// The administration API accepts access tokens issued to one registered client, the
@@ -876,11 +881,30 @@ pub fn router(app: App) -> Router {
         .route("/logout", get(logout_get).post(logout_post))
         .route(
             "/favicon.ico",
-            get(|| async { asset("image/x-icon", ui::FAVICON_ICO) }),
+            get(|State(app): State<App>| async move {
+                match &app.0.cfg.branding.favicon_ico {
+                    Some(a) => asset_owned(a.content_type, a.bytes.as_ref()),
+                    None => asset("image/x-icon", ui::FAVICON_ICO),
+                }
+            }),
         )
         .route(
             "/icon.svg",
-            get(|| async { asset("image/svg+xml", ui::ICON_SVG.as_bytes()) }),
+            get(|State(app): State<App>| async move {
+                match &app.0.cfg.branding.icon_svg {
+                    Some(svg) => asset_owned("image/svg+xml", svg.as_bytes()),
+                    None => asset("image/svg+xml", ui::ICON_SVG.as_bytes()),
+                }
+            }),
+        )
+        .route(
+            "/branding/panel",
+            get(|State(app): State<App>| async move {
+                match &app.0.cfg.branding.side_panel {
+                    Some(a) => asset_owned(a.content_type, a.bytes.as_ref()),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
         )
         .route(
             "/passkey.js",
@@ -899,7 +923,12 @@ pub fn router(app: App) -> Router {
         )
         .route(
             "/apple-touch-icon.png",
-            get(|| async { asset("image/png", ui::APPLE_TOUCH_ICON) }),
+            get(|State(app): State<App>| async move {
+                match &app.0.cfg.branding.apple_touch_icon {
+                    Some(a) => asset_owned(a.content_type, a.bytes.as_ref()),
+                    None => asset("image/png", ui::APPLE_TOUCH_ICON),
+                }
+            }),
         )
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(axum::middleware::from_fn_with_state(
@@ -1170,6 +1199,19 @@ fn asset(ctype: &'static str, bytes: &'static [u8]) -> Response {
     r
 }
 
+/// Like `asset`, for a deployment's own bytes (`branding`), read at startup rather
+/// than built into the binary.
+fn asset_owned(ctype: &'static str, bytes: &[u8]) -> Response {
+    let mut r = Bytes::copy_from_slice(bytes).into_response();
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    r
+}
+
 fn public_json(v: Value) -> Response {
     let mut r = Json(v).into_response();
     let h = r.headers_mut();
@@ -1194,8 +1236,8 @@ async fn jwks(State(app): State<App>) -> Response {
 
 // ---------------------------------------------------------------- /authorize
 
-fn error_page(status: StatusCode, lang: Lang, m: Msg) -> Response {
-    (status, Html(ui::error(lang, m))).into_response()
+fn error_page(app: &App, status: StatusCode, lang: Lang, m: Msg) -> Response {
+    (status, Html(ui::error(lang, m, &app.0.cfg.branding))).into_response()
 }
 
 /// The sign-in page: its own script (the passkey button) and nothing else. It works
@@ -1222,6 +1264,7 @@ fn login_form(
         pk,
         reset,
         &providers,
+        &app.0.cfg.branding,
     ))
     .into_response();
     let targets = provider_form_targets(app);
@@ -1268,9 +1311,16 @@ fn form_target(u: &str) -> String {
 }
 
 /// The consent page, as a response.
-fn consent_page(lang: Lang, request: &str, pend: &Pending) -> Response {
+fn consent_page(app: &App, lang: Lang, request: &str, pend: &Pending) -> Response {
     let scopes: Vec<&str> = requested_scopes(&pend.scope);
-    let r = Html(ui::consent(lang, request, &pend.client_id, &scopes)).into_response();
+    let r = Html(ui::consent(
+        lang,
+        request,
+        &pend.client_id,
+        &scopes,
+        &app.0.cfg.branding,
+    ))
+    .into_response();
     with_form_csp(r, "", &pend.redirect_uri)
 }
 
@@ -1344,6 +1394,7 @@ async fn authorize_get(
 ) -> Response {
     let Ok(p) = params(q.unwrap_or_default().as_bytes()) else {
         return error_page(
+            &app,
             StatusCode::BAD_REQUEST,
             Lang::negotiate(None, accept_language(&headers)),
             Msg::Repeated,
@@ -1363,13 +1414,13 @@ fn authorization_request(app: &App, headers: &HeaderMap, p: HashMap<String, Stri
     );
     // Client and redirect URI first: until both are verified, never redirect.
     let Some(client) = p.get("client_id").and_then(|c| app.client(c)) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
     let Some(ru) = p
         .get("redirect_uri")
         .filter(|r| oidc_core::redirect_uri_allowed(&client.redirect_uris, r))
     else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::BadRedirect);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::BadRedirect);
     };
     let state = p.get("state").map(String::as_str);
     if p.get("response_type").map(String::as_str) != Some("code") {
@@ -1407,14 +1458,24 @@ fn authorization_request(app: &App, headers: &HeaderMap, p: HashMap<String, Stri
         _ => return redirect_error(&app, ru, state, "invalid_request"),
     };
     let Ok(id) = random_token() else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     };
     let now = app.now();
     let mut tx = app.tx();
     tx.apply(Event::Purge { now });
     let mut pk = [0u8; 32];
     if getrandom::fill(&mut pk).is_err() {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     }
     let pend = Pending {
         client_id: client.client_id.clone(),
@@ -1456,6 +1517,7 @@ fn authorization_request(app: &App, headers: &HeaderMap, p: HashMap<String, Stri
 async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let Ok(p) = params(&body) else {
         return error_page(
+            &app,
             StatusCode::BAD_REQUEST,
             Lang::negotiate(None, accept_language(&headers)),
             Msg::InvalidRequest,
@@ -1472,13 +1534,13 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         .and_then(|l| Lang::from_code(l))
         .unwrap_or_else(|| Lang::negotiate(None, accept_language(&headers)));
     let Some(req) = p.get("request") else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
     let key = key_of(req);
     let now = app.now();
     let pend = match app.lock().mem.pending.get(&key) {
         Some(x) if x.expires_at > now => x.clone(),
-        _ => return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired),
+        _ => return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::Expired),
     };
     // A request awaiting consent takes only the consent answer (or a language change).
     if pend.consent_sid.is_some() {
@@ -1486,21 +1548,21 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
             Some(a @ ("allow" | "deny")) => {
                 consent_answer(&app, &headers, lang, &key, &pend, a == "allow", now)
             }
-            None if p.len() <= 2 && p.contains_key("lang") => consent_page(lang, req, &pend),
-            _ => error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest),
+            None if p.len() <= 2 && p.contains_key("lang") => consent_page(&app, lang, req, &pend),
+            _ => error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest),
         };
     }
     if p.contains_key("consent") {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     }
     // After the password, only the second step (or a language change).
     if let Some(uid) = pend.second_factor_for {
         return match p.get("otp") {
             Some(code) => second_factor(&app, &headers, lang, req, &key, uid, code, now),
             None if p.len() <= 2 && p.contains_key("lang") => {
-                Html(ui::second_factor(lang, req, false)).into_response()
+                Html(ui::second_factor(lang, req, false, &app.0.cfg.branding)).into_response()
             }
-            None => error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest),
+            None => error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest),
         };
     }
     if p.contains_key("credential") {
@@ -1508,10 +1570,10 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
     }
     if let Some(name) = p.get("provider") {
         if p.len() > 3 {
-            return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+            return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
         }
         let Some(prov) = provider_named(&app, name) else {
-            return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+            return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
         };
         let purpose = UpstreamPurpose::SignIn {
             request_key: key,
@@ -1524,7 +1586,7 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         if p.contains_key("lang") && !p.contains_key("login") && !p.contains_key("password") {
             return login_form(&app, lang, &pend, req, None);
         }
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
 
     // Too many failures for this login: no hashing, the person is told to wait.
@@ -1561,7 +1623,12 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         let Some(ok) = password_matches(&app, login, found.as_ref().unwrap_or(&dummy), pw).await
         else {
             // The directory could not tell: not a failed attempt.
-            return error_page(StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
+            return error_page(
+                &app,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lang,
+                Msg::Unavailable,
+            );
         };
         ok
     } else {
@@ -1586,7 +1653,12 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
             }
         }
         if provisioned.is_none() && unreachable {
-            return error_page(StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
+            return error_page(
+                &app,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lang,
+                Msg::Unavailable,
+            );
         }
         provisioned.is_some()
     };
@@ -1624,7 +1696,9 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
             user_id: u.id,
             external: false,
         });
-        return tx.finish(Html(ui::second_factor(lang, req, false)).into_response());
+        return tx.finish(
+            Html(ui::second_factor(lang, req, false, &app.0.cfg.branding)).into_response(),
+        );
     }
     let previous = session_of(tx.mem(), &headers).map(|(k, _)| k);
     let r = authorize_decide(
@@ -1664,7 +1738,7 @@ fn consent_answer(
         .filter(|(_, s)| pend.consent_sid.as_deref() == Some(s.sid.as_str()))
         .and_then(|(_, s)| model_user(tx.mem(), s.user_id).map(|u| (u, s)));
     let Some((user, s)) = live else {
-        return tx.finish(error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired));
+        return tx.finish(error_page(app, StatusCode::BAD_REQUEST, lang, Msg::Expired));
     };
     if !allow {
         let r = redirect_error(
@@ -1724,7 +1798,7 @@ fn second_factor(
         app.0.cfg.totp_key.as_ref(),
         tx.mem().totp.get(&uid).cloned(),
     ) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::Expired);
     };
     let mut amr = None;
     // After an external provider, the password was not the first factor.
@@ -1762,14 +1836,14 @@ fn second_factor(
             tx.apply(Event::PendingDrop {
                 key: key.to_owned(),
             });
-            return tx.finish(error_page(StatusCode::BAD_REQUEST, lang, Msg::TooMany));
+            return tx.finish(error_page(app, StatusCode::BAD_REQUEST, lang, Msg::TooMany));
         }
         tx.apply(Event::PendingAttempt {
             key: key.to_owned(),
         });
         let page = (
             StatusCode::UNAUTHORIZED,
-            Html(ui::second_factor(lang, req, true)),
+            Html(ui::second_factor(lang, req, true, &app.0.cfg.branding)),
         )
             .into_response();
         return tx.finish(page);
@@ -1909,14 +1983,14 @@ fn authorize_decide(
         .filter(|x| x.expires_at > now)
         .cloned()
     else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::Expired);
     };
     let Some(user) = user else {
         if pend.attempts + 1 >= MAX_ATTEMPTS {
             tx.apply(Event::PendingDrop {
                 key: key.to_owned(),
             });
-            return error_page(StatusCode::BAD_REQUEST, lang, Msg::TooMany);
+            return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::TooMany);
         }
         tx.apply(Event::PendingAttempt {
             key: key.to_owned(),
@@ -1929,12 +2003,12 @@ fn authorize_decide(
         key: key.to_owned(),
     });
     let Some(num) = pending_num(app, tx.mem(), &pend) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
     // The model decides: deleted account, application not enabled for the organization.
     if !login_allowed(&tx.mem().model, &user, num) {
         if pend.saml.is_some() {
-            return error_page(StatusCode::FORBIDDEN, lang, Msg::Denied);
+            return error_page(app, StatusCode::FORBIDDEN, lang, Msg::Denied);
         }
         return redirect_error(
             app,
@@ -1945,7 +2019,12 @@ fn authorize_decide(
     }
     // A new session for this browser.
     let (Ok(cookie), Ok(sid)) = (random_token(), random_token()) else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     };
     if let Some(old) = previous {
         tx.apply(Event::SessionEnd { key: old });
@@ -1993,7 +2072,7 @@ fn code_response(
         return saml_respond(app, tx, lang, pend, sp, user, s, now);
     }
     let Some(client) = client_in(tx.mem(), &pend.client_id) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
     if !login_allowed(&tx.mem().model, &user, client.num) {
         return redirect_error(
@@ -2024,7 +2103,12 @@ fn code_response(
                 );
             }
             let Ok(id) = random_token() else {
-                return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+                return error_page(
+                    app,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    lang,
+                    Msg::Unavailable,
+                );
             };
             let p = Pending {
                 consent_sid: Some(s.sid.clone()),
@@ -2033,7 +2117,7 @@ fn code_response(
                 passkey_challenge: None,
                 ..pend.clone()
             };
-            let page = consent_page(lang, &id, &p);
+            let page = consent_page(app, lang, &id, &p);
             tx.apply(Event::PendingNew {
                 key: key_of(&id),
                 p,
@@ -2048,7 +2132,12 @@ fn code_response(
         pend.challenge.as_deref().map(|c| (c, "S256")),
         now,
     ) else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     };
     tx.apply(Event::CodeIssued {
         key: ckey,
@@ -2132,7 +2221,7 @@ fn logout(
                 accept_language(headers),
             )
         });
-    let bad = |m| error_page(StatusCode::BAD_REQUEST, lang, m);
+    let bad = |m| error_page(app, StatusCode::BAD_REQUEST, lang, m);
     let hint = match p.get("id_token_hint") {
         None => None,
         Some(t) => match app.0.keys.verify_hint::<IdClaims>(t, app.issuer()) {
@@ -2173,7 +2262,8 @@ fn logout(
         {
             hidden.push(("client_id", c));
         }
-        return tx.finish(Html(ui::signout_confirm(lang, &hidden)).into_response());
+        return tx
+            .finish(Html(ui::signout_confirm(lang, &hidden, &app.0.cfg.branding)).into_response());
     }
     if let Some((key, _)) = current {
         tx.apply(Event::SessionEnd { key });
@@ -2186,7 +2276,7 @@ fn logout(
             }
             Redirect::to(&with_query(&u, &q)).into_response()
         }
-        None => Html(ui::signed_out(lang)).into_response(),
+        None => Html(ui::signed_out(lang, &app.0.cfg.branding)).into_response(),
     };
     clear_session_cookie(&mut r);
     tx.finish(r)
@@ -2244,9 +2334,9 @@ fn saml_sso(
     redirect: bool,
 ) -> Response {
     let lang = Lang::negotiate(None, accept_language(headers));
-    let bad = |m| error_page(StatusCode::BAD_REQUEST, lang, m);
+    let bad = |m| error_page(app, StatusCode::BAD_REQUEST, lang, m);
     let Some(idp) = app.0.cfg.saml.as_ref() else {
-        return error_page(StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
+        return error_page(app, StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
     };
     let Some(raw) = p.get("SAMLRequest") else {
         return bad(Msg::InvalidRequest);
@@ -2267,11 +2357,21 @@ fn saml_sso(
     }
     let relay = p.get("RelayState").filter(|r| r.len() <= 1024).cloned();
     let (Ok(id), now) = (random_token(), app.now()) else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     };
     let mut pk = [0u8; 32];
     if getrandom::fill(&mut pk).is_err() {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     }
     let mut tx = app.tx();
     tx.apply(Event::Purge { now });
@@ -2331,11 +2431,11 @@ fn saml_respond(
         .as_ref()
         .and_then(|i| i.sp(&pend.client_id).map(|sp| (i, sp)))
     else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::UnknownApp);
     };
     // The model decides, as for any sign-in.
     if !login_allowed(&tx.mem().model, &user, sp.num) {
-        return error_page(StatusCode::FORBIDDEN, lang, Msg::Denied);
+        return error_page(app, StatusCode::FORBIDDEN, lang, Msg::Denied);
     }
     let email = tx
         .mem()
@@ -2347,7 +2447,7 @@ fn saml_respond(
         saml::NameId::Persistent => user.id.to_string(),
         saml::NameId::Email => match &email {
             Some(e) => e.clone(),
-            None => return error_page(StatusCode::FORBIDDEN, lang, Msg::Denied),
+            None => return error_page(app, StatusCode::FORBIDDEN, lang, Msg::Denied),
         },
     };
     let entity = format!("{}/saml/metadata", app.issuer());
@@ -2362,7 +2462,12 @@ fn saml_respond(
         now,
     };
     let Ok(xml) = saml::response(&app.0.keys, &idp.certificate, &a) else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     };
     let page = saml::post_page(
         &sp.acs_url,
@@ -4052,23 +4157,28 @@ async fn upstream_start(
 ) -> Response {
     let now = app.now();
     let Some(up) = app.0.cfg.upstream.clone() else {
-        return error_page(StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
+        return error_page(app, StatusCode::SERVICE_UNAVAILABLE, lang, Msg::Unavailable);
     };
     let (a, p) = (app.clone(), prov.clone());
     let meta =
         tokio::task::spawn_blocking(move || a.0.upstream_meta.meta(&*up, &p, now, false)).await;
     let Ok(Ok(meta)) = meta else {
-        return error_page(StatusCode::BAD_GATEWAY, lang, Msg::Unavailable);
+        return error_page(app, StatusCode::BAD_GATEWAY, lang, Msg::Unavailable);
     };
     let (Ok(state), Ok(verifier)) = (random_token(), random_token()) else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     };
     // Base64url values: no `.`, nothing a cookie refuses.
     let cookie = format!(
         "{UPSTREAM_COOKIE}={verifier}.{req}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={UPSTREAM_TTL}"
     );
     let Ok(cookie) = HeaderValue::from_str(&cookie) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
     let mut tx = app.tx();
     tx.apply(Event::Purge { now });
@@ -4112,7 +4222,7 @@ async fn upstream_callback(
     let lang = Lang::negotiate(None, accept_language(&headers));
     let now = app.now();
     let Some(state) = p.get("state") else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
     let key = key_of(state);
     let u = {
@@ -4124,7 +4234,7 @@ async fn upstream_callback(
             .filter(|u| u.expires_at > now)
             .cloned()
         else {
-            return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+            return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::Expired);
         };
         tx.apply(Event::UpstreamDrop { key });
         if tx.flush().is_err() {
@@ -4160,10 +4270,10 @@ async fn upstream_outcome(
                 .ct_eq(u.challenge.as_bytes()),
         )
     }) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
     let Some(prov) = provider_num(app, u.provider) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Unavailable);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::Unavailable);
     };
     // The person declined, or the provider failed: no identity.
     let identity = match (p.get("code"), p.get("error"), app.0.cfg.upstream.clone()) {
@@ -4227,7 +4337,7 @@ fn upstream_sign_in(
     now: u64,
 ) -> Response {
     if key_of(req) != request_key {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     }
     let mut tx = app.tx();
     let Some(pend) = tx
@@ -4237,10 +4347,10 @@ fn upstream_sign_in(
         .filter(|x| x.expires_at > now)
         .cloned()
     else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::Expired);
     };
     if pend.consent_sid.is_some() || pend.second_factor_for.is_some() {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     }
     let Some(id) = identity else {
         let mut r = login_form(
@@ -4286,11 +4396,13 @@ fn upstream_sign_in(
                 user_id: u.id,
                 external: true,
             });
-            return tx.finish(Html(ui::second_factor(lang, req, false)).into_response());
+            return tx.finish(
+                Html(ui::second_factor(lang, req, false, &app.0.cfg.branding)).into_response(),
+            );
         }
     } else {
         let Some(pend) = tx.mem().pending.get(request_key).cloned() else {
-            return error_page(StatusCode::BAD_REQUEST, lang, Msg::Expired);
+            return error_page(app, StatusCode::BAD_REQUEST, lang, Msg::Expired);
         };
         tx.apply(Event::PendingDrop {
             key: request_key.to_owned(),
@@ -4494,7 +4606,7 @@ async fn upstream_link(
     let lang = Lang::negotiate(None, accept_language(&headers));
     let now = app.now();
     let Some(ticket) = p.get("ticket") else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest);
     };
     let key = key_of(ticket);
     let t = {
@@ -4506,7 +4618,7 @@ async fn upstream_link(
             .filter(|t| t.expires_at > now)
             .cloned()
         else {
-            return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+            return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
         };
         tx.apply(Event::LinkTicketDrop { key });
         if tx.flush().is_err() {
@@ -4515,7 +4627,7 @@ async fn upstream_link(
         t
     };
     let Some(prov) = provider_num(&app, t.provider) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::Unavailable);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::Unavailable);
     };
     let purpose = UpstreamPurpose::Link {
         user_id: t.user_id,
@@ -4827,9 +4939,9 @@ fn query_params(q: Option<String>) -> HashMap<String, String> {
 async fn reset_get(State(app): State<App>, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
     let lang = page_lang(&query_params(q), &headers);
     if app.0.cfg.outbox.is_none() {
-        return error_page(StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
+        return error_page(&app, StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
     }
-    Html(ui::reset_request(lang, false)).into_response()
+    Html(ui::reset_request(lang, false, &app.0.cfg.branding)).into_response()
 }
 
 /// `POST /reset`: mail a link if a login or a confirmed address matches. The answer is
@@ -4838,14 +4950,14 @@ async fn reset_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     let p = params(&body).unwrap_or_default();
     let lang = page_lang(&p, &headers);
     if app.0.cfg.outbox.is_none() {
-        return error_page(StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
+        return error_page(&app, StatusCode::NOT_FOUND, lang, Msg::InvalidRequest);
     }
     let Some(who) = p
         .get("login")
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && l.len() <= 254)
     else {
-        return Html(ui::reset_request(lang, false)).into_response();
+        return Html(ui::reset_request(lang, false, &app.0.cfg.branding)).into_response();
     };
     let mut tx = app.tx();
     let found = {
@@ -4869,7 +4981,7 @@ async fn reset_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
         tx.apply(Event::Purge { now: app.now() });
         mail_link(&app, &mut tx, lang, uid, &email, Purpose::ResetPassword);
     }
-    tx.finish(Html(ui::reset_request(lang, true)).into_response())
+    tx.finish(Html(ui::reset_request(lang, true, &app.0.cfg.branding)).into_response())
 }
 
 /// `GET /reset/new?t=`: the form for the new password.
@@ -4882,9 +4994,9 @@ async fn reset_new_get(
     let lang = page_lang(&p, &headers);
     let t = p.get("t").map(String::as_str).unwrap_or("");
     if mail_token(&app.lock().mem, t, Purpose::ResetPassword, app.now()).is_none() {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
     }
-    Html(ui::reset_new(lang, t, None)).into_response()
+    Html(ui::reset_new(lang, t, None, &app.0.cfg.branding)).into_response()
 }
 
 /// `POST /reset/new`: set the new password. The link is spent, the account is signed
@@ -4898,13 +5010,13 @@ async fn reset_new_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         p.get("again").cloned().unwrap_or_default(),
     );
     if mail_token(&app.lock().mem, &t, Purpose::ResetPassword, app.now()).is_none() {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
     }
     let txt = lang.txt();
     let retry = |e: &str| {
         (
             StatusCode::BAD_REQUEST,
-            Html(ui::reset_new(lang, &t, Some(e))),
+            Html(ui::reset_new(lang, &t, Some(e), &app.0.cfg.branding)),
         )
             .into_response()
     };
@@ -4915,12 +5027,17 @@ async fn reset_new_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         return retry(txt.weak);
     }
     let Ok(hash) = hash_off_thread(pw).await else {
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, lang, Msg::Unavailable);
+        return error_page(
+            &app,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang,
+            Msg::Unavailable,
+        );
     };
     let mut tx = app.tx();
     // Checked again: the link may have been spent while the password was hashed.
     let Some((key, tok)) = mail_token(tx.mem(), &t, Purpose::ResetPassword, app.now()) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
     };
     let found = tx
         .mem()
@@ -4930,7 +5047,12 @@ async fn reset_new_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         .map(|(l, c)| (l.clone(), c.clone()));
     tx.apply(Event::MailTokenDrop { key });
     let Some((login, cred)) = found.filter(|(_, c)| c.directory.is_none()) else {
-        return tx.finish(error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid));
+        return tx.finish(error_page(
+            &app,
+            StatusCode::BAD_REQUEST,
+            lang,
+            Msg::LinkInvalid,
+        ));
     };
     tx.apply(Event::AccountSet {
         login: login.clone(),
@@ -4944,7 +5066,15 @@ async fn reset_new_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
         user_id: tok.user_id,
     });
     app.0.limits.login_succeeded(&login);
-    tx.finish_erasing(Html(ui::notice(lang, txt.reset_title, txt.reset_done)).into_response())
+    tx.finish_erasing(
+        Html(ui::notice(
+            lang,
+            txt.reset_title,
+            txt.reset_done,
+            &app.0.cfg.branding,
+        ))
+        .into_response(),
+    )
 }
 
 /// `GET /verify-email?t=`: the confirmation button.
@@ -4953,8 +5083,10 @@ async fn verify_get(State(app): State<App>, headers: HeaderMap, RawQuery(q): Raw
     let lang = page_lang(&p, &headers);
     let t = p.get("t").map(String::as_str).unwrap_or("");
     match mail_token(&app.lock().mem, t, Purpose::VerifyEmail, app.now()) {
-        Some((_, tok)) => Html(ui::verify_confirm(lang, t, &tok.email)).into_response(),
-        None => error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid),
+        Some((_, tok)) => {
+            Html(ui::verify_confirm(lang, t, &tok.email, &app.0.cfg.branding)).into_response()
+        }
+        None => error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid),
     }
 }
 
@@ -4965,7 +5097,7 @@ async fn verify_post(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
     let t = p.get("t").map(String::as_str).unwrap_or("");
     let mut tx = app.tx();
     let Some((key, tok)) = mail_token(tx.mem(), t, Purpose::VerifyEmail, app.now()) else {
-        return error_page(StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
+        return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
     };
     tx.apply(Event::MailTokenDrop { key });
     tx.apply(Event::EmailVerified {
@@ -4973,7 +5105,15 @@ async fn verify_post(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
         email: tok.email,
     });
     let txt = lang.txt();
-    tx.finish(Html(ui::notice(lang, txt.verify_title, txt.verified)).into_response())
+    tx.finish(
+        Html(ui::notice(
+            lang,
+            txt.verify_title,
+            txt.verified,
+            &app.0.cfg.branding,
+        ))
+        .into_response(),
+    )
 }
 
 #[derive(serde::Deserialize, Default)]

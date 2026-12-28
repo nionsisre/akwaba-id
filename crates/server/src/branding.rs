@@ -1,0 +1,153 @@
+//! A deployment's own look, replacing Akwaba ID's on every page it serves. Absent
+//! (`Branding::default()`), nothing changes: a single operator's server, most
+//! deployments, needs none of this.
+//!
+//! Every asset here is read once at startup from a file the deployment names, and
+//! served by this app alone (`/branding/panel`, the favicon routes): an image or
+//! script fetched from elsewhere would need `img-src`/`script-src` relaxed in the
+//! pages' Content-Security-Policy, which this feature does not ask for.
+
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default)]
+pub struct Branding {
+    /// Replaces "Akwaba ID" after the page's own title, and in the footer's
+    /// "secured by" line.
+    pub product_name: Option<String>,
+    /// Replaces the built-in logo atop the card.
+    pub logo_svg: Option<String>,
+    /// The accent color, its hover shade, and the text atop it. A deployment setting
+    /// this is responsible for sufficient contrast (WCAG AA, 4.5:1) between `accent`
+    /// and `on_accent`, and between `accent` and both the light and dark card
+    /// backgrounds it is also used against (a border, a focus ring): `load` only
+    /// warns when the colors are plain `#rrggbb` and the first ratio comes up short,
+    /// it does not refuse a color it cannot compute from.
+    pub accent: Option<Accent>,
+    /// An image beside the sign-in and consent forms, on wide viewports.
+    pub side_panel: Option<Asset>,
+    /// Replace the built-in favicon, SVG icon and Apple touch icon; a deployment sets
+    /// none, some or all three.
+    pub favicon_ico: Option<Asset>,
+    pub icon_svg: Option<Arc<str>>,
+    pub apple_touch_icon: Option<Asset>,
+    /// Extra links next to "secured by Akwaba ID" in the footer (label, address).
+    pub footer_links: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Accent {
+    pub accent: String,
+    pub hover: String,
+    pub on_accent: String,
+}
+
+/// Bytes read from a file at startup, with the content type they are served as.
+#[derive(Clone, Debug)]
+pub struct Asset {
+    pub bytes: Arc<[u8]>,
+    pub content_type: &'static str,
+}
+
+impl Accent {
+    /// Overrides `--accent`, `--accent-hover` and `--on-accent` for both color
+    /// schemes: a deployment's colors are assumed to work on either, since it chose
+    /// one pair for both (Akwaba ID's own built-in palette instead shifts between
+    /// them, which a single configured pair cannot do without more than three
+    /// colors — out of scope here).
+    pub(crate) fn css(&self) -> String {
+        format!(
+            ":root{{--accent:{a};--accent-hover:{h};--on-accent:{o}}}\
+@media (prefers-color-scheme:dark){{:root{{--accent:{a};--accent-hover:{h};--on-accent:{o}}}}}",
+            a = self.accent,
+            h = self.hover,
+            o = self.on_accent,
+        )
+    }
+}
+
+/// A conservative charset for a CSS color so that it cannot close the declaration it
+/// is placed in: hex colors and the ASCII letters of named colors (`rebeccapurple`),
+/// nothing else.
+pub fn color_acceptable(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || c == '#'
+                || c == '('
+                || c == ')'
+                || c == ','
+                || c == '.'
+                || c == '%'
+                || c == ' '
+                || c == '-'
+        })
+}
+
+/// The WCAG contrast ratio of two plain `#rrggbb` (or `#rgb`) colors; `None` for
+/// anything else (a named color, `rgb(...)`), which this does not try to resolve.
+pub fn hex_contrast(a: &str, b: &str) -> Option<f64> {
+    let la = relative_luminance(hex_rgb(a)?);
+    let lb = relative_luminance(hex_rgb(b)?);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    Some((hi + 0.05) / (lo + 0.05))
+}
+
+fn hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
+    let s = s.strip_prefix('#')?;
+    let expand = |c: char| u8::from_str_radix(&c.to_string().repeat(2), 16).ok();
+    match s.len() {
+        3 => {
+            let mut it = s.chars();
+            Some((
+                expand(it.next()?)?,
+                expand(it.next()?)?,
+                expand(it.next()?)?,
+            ))
+        }
+        6 => {
+            let byte = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
+            Some((byte(0)?, byte(2)?, byte(4)?))
+        }
+        _ => None,
+    }
+}
+
+fn relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
+    let c = |v: u8| {
+        let v = v as f64 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contrast_known_pairs() {
+        // Black on white: the maximum ratio, 21:1.
+        assert!((hex_contrast("#000000", "#ffffff").unwrap() - 21.0).abs() < 1e-9);
+        // A color against itself: no contrast at all.
+        assert!((hex_contrast("#512da8", "#512da8").unwrap() - 1.0).abs() < 1e-9);
+        // White text on the old Mindestria accent passes AA (4.5:1) for normal text.
+        assert!(hex_contrast("#512da8", "#ffffff").unwrap() >= 4.5);
+        // Not a plain hex color: no answer, not a wrong one.
+        assert_eq!(hex_contrast("rebeccapurple", "#ffffff"), None);
+        assert_eq!(hex_contrast("#512da8", "rgb(0,0,0)"), None);
+    }
+
+    #[test]
+    fn color_charset() {
+        assert!(color_acceptable("#512da8"));
+        assert!(color_acceptable("rebeccapurple"));
+        assert!(color_acceptable("rgb(81, 45, 168)"));
+        assert!(!color_acceptable("red;}body{display:none"));
+        assert!(!color_acceptable(""));
+    }
+}

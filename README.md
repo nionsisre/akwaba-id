@@ -76,6 +76,7 @@ test these rules; Akwaba ID **proves** them.
 | **Secrets at rest** | Built-in vault: XChaCha20-Poly1305 envelope, Argon2id passphrase slots, keys bound to their purpose |
 | **Administration** | Web console (Vue), command line client, JSON API, all decided by the model, applications included: registration, settings, secret rotation, retirement |
 | **Sign-in page** | Twelve languages including Arabic (right to left), dark mode, WCAG 2.2 AA contrast, server-rendered, works without JavaScript |
+| **Branding** | A deployment's own look on every page: product name, logo, accent color, an image beside the sign-in and consent forms, favicon, extra footer links; every asset served by this app alone, so no page needs a relaxed Content-Security-Policy; absent, Akwaba ID's own |
 | **Operations** | `/health`, Prometheus `/metrics`, JSON access log without queries or identifiers, per-login backoff and per-address rate limits, online verified backups, hardened systemd unit and distroless image |
 | **Storage** | SQLite journal (WAL, `synchronous=FULL`), state rebuilt by replay, nothing secret stored |
 

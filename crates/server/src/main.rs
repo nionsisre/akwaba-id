@@ -38,6 +38,7 @@ use authz::{Scope, User};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
+use server::branding::{self, Accent, Asset, Branding};
 use server::vault::{self, Kdf, Vault};
 use server::{Account, AdminConfig, App, Client, Config, LevelPolicy};
 use std::io::Read;
@@ -100,6 +101,32 @@ struct FileConfig {
     directories: Vec<FileDirectory>,
     /// SAML 2.0 identity provider for the service providers listed.
     saml: Option<FileSaml>,
+    /// A deployment's own look, replacing Akwaba ID's on every page; absent, nothing
+    /// changes.
+    branding: Option<FileBranding>,
+}
+
+/// See `server::branding::Branding`, which this becomes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBranding {
+    product_name: Option<String>,
+    /// Read once at startup; the file's own content is the logo markup.
+    logo_svg_file: Option<String>,
+    /// `accent`, `accent_hover` and `on_accent` go together, or not at all.
+    accent: Option<String>,
+    accent_hover: Option<String>,
+    on_accent: Option<String>,
+    /// `side_panel_file` and `side_panel_content_type` go together, or not at all.
+    side_panel_file: Option<String>,
+    /// `image/jpeg`, `image/png` or `image/webp`.
+    side_panel_content_type: Option<String>,
+    favicon_ico_file: Option<String>,
+    icon_svg_file: Option<String>,
+    apple_touch_icon_file: Option<String>,
+    /// Extra links next to "secured by Akwaba ID" in the footer (label, address).
+    #[serde(default)]
+    footer_links: Vec<(String, String)>,
 }
 
 /// The identity provider signs with the RS256 key (`id_token_signing_keys`); its certificate is
@@ -427,6 +454,102 @@ fn stdin_line() -> Result<String, String> {
 
 fn d_true() -> bool {
     true
+}
+
+/// Reads the files a deployment's `branding` names, once, at startup; `None`
+/// (absent in the configuration) leaves `Branding::default()`, Akwaba ID's own look.
+fn load_branding(f: Option<FileBranding>) -> Result<Branding, String> {
+    let Some(f) = f else {
+        return Ok(Branding::default());
+    };
+    let bytes = |path: &str| -> Result<std::sync::Arc<[u8]>, String> {
+        Ok(std::fs::read(path)
+            .map_err(|e| format!("{path}: {e}"))?
+            .into())
+    };
+    let text = |path: &str| -> Result<String, String> {
+        std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    };
+    let accent = match (f.accent, f.accent_hover, f.on_accent) {
+        (None, None, None) => None,
+        (Some(accent), Some(hover), Some(on_accent)) => {
+            for c in [&accent, &hover, &on_accent] {
+                if !branding::color_acceptable(c) {
+                    return Err(format!("branding: {c:?} is not an acceptable color"));
+                }
+            }
+            if let Some(ratio) = branding::hex_contrast(&accent, &on_accent)
+                && ratio < 4.5
+            {
+                eprintln!(
+                    "warning: branding's accent {accent} on {on_accent} has a contrast \
+ratio of {ratio:.1}:1, short of the 4.5:1 WCAG AA asks of button text"
+                );
+            }
+            Some(Accent {
+                accent,
+                hover,
+                on_accent,
+            })
+        }
+        _ => return Err("branding: accent, accent_hover and on_accent go together".into()),
+    };
+    let side_panel = match (&f.side_panel_file, f.side_panel_content_type.as_deref()) {
+        (None, None) => None,
+        (Some(path), Some(ct)) => {
+            let content_type: &'static str = match ct {
+                "image/jpeg" => "image/jpeg",
+                "image/png" => "image/png",
+                "image/webp" => "image/webp",
+                other => {
+                    return Err(format!(
+                        "branding: side_panel_content_type {other:?} is not \
+image/jpeg, image/png or image/webp"
+                    ));
+                }
+            };
+            Some(Asset {
+                bytes: bytes(path)?,
+                content_type,
+            })
+        }
+        _ => {
+            return Err("branding: side_panel_file and side_panel_content_type go together".into());
+        }
+    };
+    Ok(Branding {
+        product_name: f.product_name,
+        logo_svg: f.logo_svg_file.as_deref().map(text).transpose()?,
+        accent,
+        side_panel,
+        favicon_ico: f
+            .favicon_ico_file
+            .as_deref()
+            .map(|p| -> Result<Asset, String> {
+                Ok(Asset {
+                    bytes: bytes(p)?,
+                    content_type: "image/x-icon",
+                })
+            })
+            .transpose()?,
+        icon_svg: f
+            .icon_svg_file
+            .as_deref()
+            .map(text)
+            .transpose()?
+            .map(Into::into),
+        apple_touch_icon: f
+            .apple_touch_icon_file
+            .as_deref()
+            .map(|p| -> Result<Asset, String> {
+                Ok(Asset {
+                    bytes: bytes(p)?,
+                    content_type: "image/png",
+                })
+            })
+            .transpose()?,
+        footer_links: f.footer_links,
+    })
 }
 
 fn load(path: &str) -> Result<(App, String), String> {
@@ -770,6 +893,7 @@ fn load(path: &str) -> Result<(App, String), String> {
             groups_attribute: d.provision.as_ref().map(|p| p.groups_attribute.clone()),
         })?));
     }
+    let branding = load_branding(f.branding)?;
     let cfg = Config {
         issuer: f.issuer,
         directories,
@@ -790,6 +914,7 @@ fn load(path: &str) -> Result<(App, String), String> {
         upstream: (!providers.is_empty())
             .then(|| std::sync::Arc::new(server::upstream::Http::new()) as _),
         providers,
+        branding,
     };
     let app = match &f.database {
         Some(db) => App::open(cfg, keys, model, server::system_clock(), db)?,

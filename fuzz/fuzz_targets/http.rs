@@ -213,6 +213,7 @@ fn config() -> Config {
                 manage_apps: 10,
             },
         }),
+        branding: Default::default(),
     }
 }
 

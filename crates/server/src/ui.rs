@@ -6,6 +6,7 @@
 //! and autocomplete on every field, errors announced and tied to the fields, logical
 //! properties so that right-to-left languages mirror the layout.
 
+use crate::branding::Branding;
 use crate::html_escape;
 use crate::i18n::{Lang, Msg};
 
@@ -86,21 +87,54 @@ font-size:.875rem;text-align:center}\
 .lang label{display:inline-flex;align-items:center;gap:5px}\
 @media (max-width:30rem){body{justify-content:flex-start;padding-block-start:21px}main{padding:21px;box-shadow:none}}\
 @media (forced-colors:active){.primary,.secondary,.lang button{border:1px solid ButtonText}.alert{border:1px solid CanvasText}}\
-@media print{footer{display:none}main{box-shadow:none}}";
+@media print{footer{display:none}main{box-shadow:none}}\
+main.wide{padding:0;overflow:hidden;display:flex;flex-wrap:wrap}\
+main.wide>.content{flex:1 1 100%;padding:34px}\
+main.wide>.side{display:none;background-size:cover;background-position:center}\
+@media (min-width:60rem){main.wide{max-width:62.5rem}main.wide>.content{flex:0 0 50%}main.wide>.side{display:block;flex:0 0 50%}}";
 
-fn page(lang: Lang, title: &str, main: &str, footer: &str) -> String {
+/// `branding.side_panel`, when set, is shown beside every page this renders (not the
+/// sign-in form alone): one image, one deployment, so one choice rather than a setting
+/// per page.
+fn page(lang: Lang, title: &str, main: &str, footer: &str, branding: &Branding) -> String {
     let t = lang.txt();
+    let product = branding.product_name.as_deref().unwrap_or("Akwaba ID");
+    let logo = branding.logo_svg.as_deref().unwrap_or(LOGO);
+    let accent_css = branding
+        .accent
+        .as_ref()
+        .map(|a| a.css())
+        .unwrap_or_default();
+    let extra_links: String = branding
+        .footer_links
+        .iter()
+        .map(|(label, url)| {
+            format!(
+                " <a href=\"{}\">{}</a>",
+                html_escape(url),
+                html_escape(label)
+            )
+        })
+        .collect();
+    let (main_open, main_close): (&str, &str) = match &branding.side_panel {
+        Some(_) => (
+            "<main class=\"wide\"><div class=\"content\">",
+            "</div><div class=\"side\" style=\"background-image:url(branding/panel)\"></div></main>",
+        ),
+        None => ("<main>", "</main>"),
+    };
     format!(
         "<!DOCTYPE html><html lang=\"{tag}\" dir=\"{dir}\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <meta name=\"color-scheme\" content=\"light dark\"><meta name=\"robots\" content=\"noindex,nofollow\">\
-<title>{title} | Akwaba ID</title>\
+<title>{title} | {product}</title>\
 <link rel=\"icon\" href=\"favicon.ico\" sizes=\"48x48\"><link rel=\"icon\" href=\"icon.svg\" type=\"image/svg+xml\">\
-<link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\"><style>{STYLE}</style></head>\
-<body><main>{LOGO}{main}</main><footer>{footer}<p class=\"sec\">{lock}{sec}</p></footer></body></html>",
+<link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\"><style>{STYLE}{accent_css}</style></head>\
+<body>{main_open}{logo}{main}{main_close}<footer>{footer}<p class=\"sec\">{lock}{sec}{extra_links}</p></footer></body></html>",
         tag = lang.tag(),
         dir = if lang.rtl() { "rtl" } else { "ltr" },
         title = html_escape(title),
+        product = html_escape(product),
         sec = html_escape(t.secured_by),
         lock = icon(ICON_LOCK),
     )
@@ -149,6 +183,7 @@ fn external_buttons(lang: Lang, r: &str, providers: &[(String, String)]) -> Stri
 
 /// The sign-in form. `passkey`: the page's WebAuthn challenge and relying party, when
 /// passkeys can be offered.
+#[allow(clippy::too_many_arguments)]
 pub fn login(
     lang: Lang,
     request: &str,
@@ -157,6 +192,7 @@ pub fn login(
     passkey: Option<(&str, &str)>,
     reset: bool,
     providers: &[(String, String)],
+    branding: &Branding,
 ) -> String {
     let t = lang.txt();
     let r = html_escape(request);
@@ -271,12 +307,12 @@ autocomplete=\"current-password\" required{invalid}{focus_pw}></div>{forgot}\
         globe = icon(ICON_GLOBE),
         change = html_escape(t.change),
     );
-    page(lang, t.title, &main, &footer)
+    page(lang, t.title, &main, &footer, branding)
 }
 
 /// Logout confirmation, shown when the request does not prove which session it ends
 /// (no valid `id_token_hint`): a cross-site page cannot sign someone out unasked.
-pub fn signout_confirm(lang: Lang, hidden: &[(&str, &str)]) -> String {
+pub fn signout_confirm(lang: Lang, hidden: &[(&str, &str)], branding: &Branding) -> String {
     let t = lang.txt();
     let fields: String = hidden
         .iter()
@@ -297,11 +333,17 @@ pub fn signout_confirm(lang: Lang, hidden: &[(&str, &str)]) -> String {
         code = lang.code(),
         button = html_escape(t.signout_button),
     );
-    page(lang, t.signout_title, &main, "")
+    page(lang, t.signout_title, &main, "", branding)
 }
 
 /// Ask the person to allow a third-party application the scopes it requests.
-pub fn consent(lang: Lang, request: &str, client_id: &str, scopes: &[&str]) -> String {
+pub fn consent(
+    lang: Lang,
+    request: &str,
+    client_id: &str,
+    scopes: &[&str],
+    branding: &Branding,
+) -> String {
     let t = lang.txt();
     let app = format!("<bdi>{}</bdi>", html_escape(client_id));
     let items: String = scopes
@@ -336,7 +378,7 @@ pub fn consent(lang: Lang, request: &str, client_id: &str, scopes: &[&str]) -> S
         deny = html_escape(t.consent_deny),
         note = html_escape(t.consent_note),
     );
-    page(lang, t.consent_title, &main, "")
+    page(lang, t.consent_title, &main, "", branding)
 }
 
 fn hidden(k: &str, v: &str) -> String {
@@ -356,17 +398,17 @@ fn alert(text: &str) -> String {
 }
 
 /// A page that only tells something.
-pub fn notice(lang: Lang, title: &str, text: &str) -> String {
+pub fn notice(lang: Lang, title: &str, text: &str, branding: &Branding) -> String {
     let main = format!(
         "<h1>{}</h1><p class=\"sub\" role=\"status\">{}</p>",
         html_escape(title),
         html_escape(text)
     );
-    page(lang, title, &main, "")
+    page(lang, title, &main, "", branding)
 }
 
 /// The second step of sign-in: the authenticator app's code, or a recovery code.
-pub fn second_factor(lang: Lang, request: &str, wrong: bool) -> String {
+pub fn second_factor(lang: Lang, request: &str, wrong: bool, branding: &Branding) -> String {
     let t = lang.txt();
     let (err, invalid) = if wrong {
         (
@@ -390,15 +432,15 @@ autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"ltr\" max
         recovery = html_escape(t.otp_recovery),
         submit = html_escape(t.otp_submit),
     );
-    page(lang, t.otp_title, &main, "")
+    page(lang, t.otp_title, &main, "", branding)
 }
 
 /// Ask for a reset link. `sent`: the request was taken (whether or not an account
 /// matched: the page is the same either way).
-pub fn reset_request(lang: Lang, sent: bool) -> String {
+pub fn reset_request(lang: Lang, sent: bool, branding: &Branding) -> String {
     let t = lang.txt();
     if sent {
-        return notice(lang, t.reset_title, t.reset_sent);
+        return notice(lang, t.reset_title, t.reset_sent, branding);
     }
     let main = format!(
         "<h1>{title}</h1><p class=\"sub\">{intro}</p><form class=\"signin\" method=\"post\" action=\"reset\">{lang}\
@@ -411,11 +453,11 @@ autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" re
         login = html_escape(t.login),
         send = html_escape(t.reset_send),
     );
-    page(lang, t.reset_title, &main, "")
+    page(lang, t.reset_title, &main, "", branding)
 }
 
 /// Choose the new password, with the link's token. `error`: why the last try failed.
-pub fn reset_new(lang: Lang, token: &str, error: Option<&str>) -> String {
+pub fn reset_new(lang: Lang, token: &str, error: Option<&str>, branding: &Branding) -> String {
     let t = lang.txt();
     let (err, invalid) = match error {
         Some(e) => (alert(e), " aria-invalid=\"true\" aria-describedby=\"err\""),
@@ -438,12 +480,12 @@ autocomplete=\"new-password\" minlength=\"12\" required{invalid}></div>\
         again = html_escape(t.confirm_password),
         submit = html_escape(t.reset_submit),
     );
-    page(lang, t.reset_title, &main, "")
+    page(lang, t.reset_title, &main, "", branding)
 }
 
 /// Confirm an address: a button, so that a mail scanner following the link changes
 /// nothing.
-pub fn verify_confirm(lang: Lang, token: &str, email: &str) -> String {
+pub fn verify_confirm(lang: Lang, token: &str, email: &str, branding: &Branding) -> String {
     let t = lang.txt();
     let main = format!(
         "<h1>{title}</h1><p class=\"sub\">{text}</p><p><bdi dir=\"ltr\"><strong>{email}</strong></bdi></p>\
@@ -456,22 +498,22 @@ pub fn verify_confirm(lang: Lang, token: &str, email: &str) -> String {
         lang = hidden("lang", lang.code()),
         button = html_escape(t.verify_button),
     );
-    page(lang, t.verify_title, &main, "")
+    page(lang, t.verify_title, &main, "", branding)
 }
 
 /// After logout, when the application gave no address to return to.
-pub fn signed_out(lang: Lang) -> String {
+pub fn signed_out(lang: Lang, branding: &Branding) -> String {
     let t = lang.txt();
     let main = format!(
         "<h1>{}</h1><p class=\"sub\">{}</p>",
         html_escape(t.signed_out_title),
         html_escape(t.signed_out_text)
     );
-    page(lang, t.signed_out_title, &main, "")
+    page(lang, t.signed_out_title, &main, "", branding)
 }
 
 /// An error page: the request cannot go on, the person is told what to do.
-pub fn error(lang: Lang, m: Msg) -> String {
+pub fn error(lang: Lang, m: Msg, branding: &Branding) -> String {
     let t = lang.txt();
     let main = format!(
         "<h1>{}</h1><p class=\"alert\" role=\"alert\">{}<span>{}</span></p>",
@@ -479,7 +521,7 @@ pub fn error(lang: Lang, m: Msg) -> String {
         icon(ICON_ALERT),
         html_escape(t.msg(m))
     );
-    page(lang, t.error_title, &main, "")
+    page(lang, t.error_title, &main, "", branding)
 }
 
 #[cfg(test)]
@@ -488,6 +530,7 @@ mod tests {
 
     #[test]
     fn pages_escape_and_mirror() {
+        let b = Branding::default();
         let p = login(
             Lang::Ar,
             "r\"<",
@@ -496,6 +539,7 @@ mod tests {
             None,
             false,
             &[],
+            &b,
         );
         assert!(p.contains("lang=\"ar\" dir=\"rtl\""));
         assert!(p.contains("name=\"request\" value=\"r&quot;&lt;\""));
@@ -503,6 +547,7 @@ mod tests {
         assert!(p.contains("value=\"a&quot;b\""));
         assert!(p.contains("role=\"alert\""));
         assert!(!p.contains("<script"), "no passkey offered, no script");
+        assert!(p.contains("Akwaba ID"), "unbranded: the built-in name");
         // With passkeys: the script, hidden form, escaped challenge and relying party.
         let p = login(
             Lang::En,
@@ -512,6 +557,7 @@ mod tests {
             Some(("c\"h", "id<x")),
             true,
             &[],
+            &b,
         );
         assert!(p.contains("<script src=\"passkey.js\" defer></script>"));
         assert!(p.contains("data-challenge=\"c&quot;h\" data-rp=\"id&lt;x\""));
@@ -530,6 +576,7 @@ mod tests {
             None,
             false,
             &ps,
+            &b,
         );
         assert!(p.contains(
             "name=\"provider\" value=\"google\">Se connecter avec Go&lt;o&gt;gle</button>"
@@ -545,9 +592,44 @@ mod tests {
             None,
             false,
             &ps,
+            &b,
         );
         assert!(p.contains("Signing in with Google did not succeed."));
-        let e = error(Lang::Fr, Msg::Expired);
+        let e = error(Lang::Fr, Msg::Expired, &b);
         assert!(e.contains("lang=\"fr\" dir=\"ltr\"") && e.contains("a expiré"));
+    }
+
+    #[test]
+    fn branding_replaces_the_built_in_look() {
+        let plain = Branding::default();
+        let p = login(Lang::Fr, "r", "app", None, None, false, &[], &plain);
+        assert!(p.contains("<main>"), "no side panel: the plain layout");
+        assert!(!p.contains("class=\"wide\""));
+
+        let branded = Branding {
+            product_name: Some("Comptes Mindestria".to_owned()),
+            logo_svg: Some("<svg class=\"mindestria-logo\"></svg>".to_owned()),
+            accent: Some(crate::branding::Accent {
+                accent: "#512da8".to_owned(),
+                hover: "#4527a0".to_owned(),
+                on_accent: "#fff".to_owned(),
+            }),
+            side_panel: Some(crate::branding::Asset {
+                bytes: std::sync::Arc::from(&b"..."[..]),
+                content_type: "image/jpeg",
+            }),
+            footer_links: vec![(
+                "CGU".to_owned(),
+                "https://policies.example/terms".to_owned(),
+            )],
+            ..Branding::default()
+        };
+        let p = login(Lang::Fr, "r", "app", None, None, false, &[], &branded);
+        assert!(p.contains("Comptes Mindestria") && !p.contains("| Akwaba ID"));
+        assert!(p.contains("<svg class=\"mindestria-logo\"></svg>"));
+        assert!(p.contains(":root{--accent:#512da8;--accent-hover:#4527a0;--on-accent:#fff}"));
+        assert!(p.contains("class=\"wide\""));
+        assert!(p.contains("url(branding/panel)"));
+        assert!(p.contains("<a href=\"https://policies.example/terms\">CGU</a>"));
     }
 }

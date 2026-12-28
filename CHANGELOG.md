@@ -8,6 +8,16 @@ new major version.
 
 ## [Unreleased]
 
+### Added
+
+- `branding` in the configuration: a deployment's own look (product name, logo,
+  accent color, an image beside the sign-in and consent forms, the favicon, extra
+  footer links), replacing Akwaba ID's own on every page it serves; absent, nothing
+  changes. Every asset is read once at startup and served by this app alone, so that
+  no page needs `img-src` relaxed in its Content-Security-Policy. A deployment that
+  sets its own accent is responsible for its contrast; `run` warns (not refuses) when
+  a plain `#rrggbb` pair comes up short of WCAG AA (4.5:1).
+
 ## [1.4.1] - 2026-12-28
 
 ### Fixed

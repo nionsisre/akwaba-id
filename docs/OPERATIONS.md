@@ -274,6 +274,45 @@ Then declare the service providers:
   session is used (`ForceAuthn` asks for a new sign-in); sign-out at the application is
   the application's own, single logout is not supported.
 
+## Branding
+
+By default every deployment shows the same pages: Akwaba ID's own name, logo and
+accent. `branding` replaces any of that, on every page this server renders:
+
+```json
+"branding": {
+  "product_name": "Acme Accounts",
+  "logo_svg_file": "/etc/akwaba-id/logo.svg",
+  "accent": "#512da8",
+  "accent_hover": "#4527a0",
+  "on_accent": "#ffffff",
+  "side_panel_file": "/etc/akwaba-id/panel.jpg",
+  "side_panel_content_type": "image/jpeg",
+  "favicon_ico_file": "/etc/akwaba-id/favicon.ico",
+  "icon_svg_file": "/etc/akwaba-id/icon.svg",
+  "apple_touch_icon_file": "/etc/akwaba-id/apple-touch-icon.png",
+  "footer_links": [["Privacy", "https://example.com/privacy"], ["Terms", "https://example.com/terms"]]
+}
+```
+
+- Every file is read once, at startup, and served by this app alone (`/branding/panel`
+  for the side panel, the usual `/favicon.ico`, `/icon.svg` and
+  `/apple-touch-icon.png`): a page's Content-Security-Policy stays `img-src 'self'`,
+  nothing is ever fetched from elsewhere.
+- `accent`, `accent_hover` and `on_accent` go together, or not at all: the same three
+  colors replace Akwaba ID's own in light and dark alike (its own built-in palette
+  instead shifts between the two, which three colors cannot do). You are responsible
+  for their contrast; `run` only warns, it does not refuse a plain `#rrggbb` pair that
+  comes up short of WCAG AA (4.5:1) for `accent` against `on_accent`. A named CSS
+  color or `rgb()` is accepted but not checked (its contrast is not computed).
+- `side_panel_file` and `side_panel_content_type` (`image/jpeg`, `image/png` or
+  `image/webp`) go together, or not at all. The image is shown beside every page
+  this server renders, on viewports wide enough for it — not the sign-in form alone.
+- `logo_svg_file` replaces the built-in logo markup exactly, so it can carry its own
+  `<style>` for light and dark (`@media (prefers-color-scheme: dark)`), the same as
+  for a background image.
+- `footer_links` are plain label/address pairs, shown next to "secured by Akwaba ID".
+
 ## Directories (LDAP, Active Directory)
 
 An account's password may be checked by an LDAP directory. Declare the directory, then
