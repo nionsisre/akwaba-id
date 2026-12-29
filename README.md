@@ -15,7 +15,7 @@ specified and proved in Lean 4, then checked against the running code.
 [![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](https://github.com/nionsisre/akwaba-id/tree/main/proofs/)
 [![Theorems](https://img.shields.io/badge/theorems-54%2C%200%20sorry-C2512E?style=flat-square)](https://github.com/nionsisre/akwaba-id/tree/main/proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
-[![Version](https://img.shields.io/badge/version-1.5.1-E0714C?style=flat-square)](https://github.com/nionsisre/akwaba-id/blob/main/CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5.2-E0714C?style=flat-square)](https://github.com/nionsisre/akwaba-id/blob/main/CHANGELOG.md)
 [![crates.io](https://img.shields.io/badge/crates.io-akwaba--id--server-1E1A17?style=flat-square&logo=rust)](https://crates.io/crates/akwaba-id-server)
 [![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](https://github.com/nionsisre/akwaba-id/blob/main/CHANGELOG.md)
 
@@ -103,7 +103,7 @@ AWS-LC); `--locked` builds with the exact dependency versions that were tested.
 cargo install akwaba-id-server --locked
 akwaba-id gen-key signing.key                   # Ed25519 signing key, mode 0600
 printf %s 'choose a long password' | akwaba-id hash-password
-curl -fsSLO https://raw.githubusercontent.com/nionsisre/akwaba-id/v1.5.1/examples/config.json
+curl -fsSLO https://raw.githubusercontent.com/nionsisre/akwaba-id/v1.5.2/examples/config.json
 # paste the hash into "password_hash"
 akwaba-id run config.json
 ```
@@ -144,7 +144,7 @@ $B gen-key signing.key --vault vault.json < passphrase.txt
 ### With Docker
 
 Each version is published as a multi-platform image (`linux/amd64`, `linux/arm64`):
-`ghcr.io/nionsisre/akwaba-id`, tagged `1.5.1`, `1.5`, `1` and `latest`. It holds the
+`ghcr.io/nionsisre/akwaba-id`, tagged `1.5.2`, `1.5`, `1` and `latest`. It holds the
 server only, runs as an unprivileged user, and keeps its state in `/var/lib/akwaba-id`.
 
 ```sh
@@ -168,7 +168,7 @@ probe `GET /health` from the orchestrator. Behind a TLS proxy, set `issuer` to t
 CI runs these same steps on every change. Each image carries its build provenance:
 
 ```sh
-gh attestation verify oci://ghcr.io/nionsisre/akwaba-id:1.5.1 -R nionsisre/akwaba-id
+gh attestation verify oci://ghcr.io/nionsisre/akwaba-id:1.5.2 -R nionsisre/akwaba-id
 ```
 
 ## Architecture

@@ -8,6 +8,13 @@ new major version.
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-29
+
+### Fixed
+
+- The README shows its logo, screenshots and links on crates.io: they now use absolute URLs.
+  No change to the code.
+
 ## [1.5.1] - 2026-12-28
 
 ### Changed
