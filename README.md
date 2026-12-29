@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="design/out/svg/akwaba-id-logo-dark.svg">
-  <img alt="Akwaba ID" src="design/out/svg/akwaba-id-logo.svg" height="96">
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/nionsisre/akwaba-id/raw/main/design/out/svg/akwaba-id-logo-dark.svg">
+  <img alt="Akwaba ID" src="https://github.com/nionsisre/akwaba-id/raw/main/design/out/svg/akwaba-id-logo.svg" height="96">
 </picture>
 
 ### The identity provider whose authorization is proved.
@@ -10,22 +10,22 @@
 Self-hosted OpenID Connect, written in Rust, with a multi-tenant authorization model<br>
 specified and proved in Lean 4, then checked against the running code.
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-C2512E?style=flat-square)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2024-1E1A17?style=flat-square&logo=rust)](Cargo.toml)
-[![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](proofs/)
-[![Theorems](https://img.shields.io/badge/theorems-54%2C%200%20sorry-C2512E?style=flat-square)](proofs/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-C2512E?style=flat-square)](https://github.com/nionsisre/akwaba-id/blob/main/LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024-1E1A17?style=flat-square&logo=rust)](https://github.com/nionsisre/akwaba-id/blob/main/Cargo.toml)
+[![Lean 4](https://img.shields.io/badge/proved%20in-Lean%204-1E1A17?style=flat-square)](https://github.com/nionsisre/akwaba-id/tree/main/proofs/)
+[![Theorems](https://img.shields.io/badge/theorems-54%2C%200%20sorry-C2512E?style=flat-square)](https://github.com/nionsisre/akwaba-id/tree/main/proofs/)
 [![OpenID Connect](https://img.shields.io/badge/OpenID-Connect-1E1A17?style=flat-square&logo=openid)](https://openid.net/connect/)
-[![Version](https://img.shields.io/badge/version-1.5.1-E0714C?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5.1-E0714C?style=flat-square)](https://github.com/nionsisre/akwaba-id/blob/main/CHANGELOG.md)
 [![crates.io](https://img.shields.io/badge/crates.io-akwaba--id--server-1E1A17?style=flat-square&logo=rust)](https://crates.io/crates/akwaba-id-server)
-[![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](CHANGELOG.md)
+[![OpenID conformance](https://img.shields.io/badge/OpenID%20conformance-Basic%20%26%20Config%20OP-1E1A17?style=flat-square)](https://github.com/nionsisre/akwaba-id/blob/main/CHANGELOG.md)
 
-[Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[Why](#why-akwaba-id) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Security](https://github.com/nionsisre/akwaba-id/blob/main/SECURITY.md) · [Contributing](https://github.com/nionsisre/akwaba-id/blob/main/CONTRIBUTING.md)
 
 <br>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/console-accounts-dark.png">
-  <img alt="The administration console" src="docs/images/console-accounts-light.png" width="860">
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/nionsisre/akwaba-id/raw/main/docs/images/console-accounts-dark.png">
+  <img alt="The administration console" src="https://github.com/nionsisre/akwaba-id/raw/main/docs/images/console-accounts-light.png" width="860">
 </picture>
 
 </div>
@@ -82,9 +82,9 @@ test these rules; Akwaba ID **proves** them.
 
 <table>
   <tr>
-    <td><img alt="Sign-in page in English" src="docs/images/signin-en-light.png" width="260"></td>
-    <td><img alt="Sign-in page in Arabic" src="docs/images/signin-ar-light.png" width="260"></td>
-    <td><img alt="Sign-in page in Japanese, dark mode" src="docs/images/signin-ja-dark.png" width="260"></td>
+    <td><img alt="Sign-in page in English" src="https://github.com/nionsisre/akwaba-id/raw/main/docs/images/signin-en-light.png" width="260"></td>
+    <td><img alt="Sign-in page in Arabic" src="https://github.com/nionsisre/akwaba-id/raw/main/docs/images/signin-ar-light.png" width="260"></td>
+    <td><img alt="Sign-in page in Japanese, dark mode" src="https://github.com/nionsisre/akwaba-id/raw/main/docs/images/signin-ja-dark.png" width="260"></td>
   </tr>
 </table>
 
@@ -132,7 +132,7 @@ $B run config.json
 
 Then open <http://127.0.0.1:8484/console/> and sign in as `admin`. The discovery
 document is at `/.well-known/openid-configuration`. For production (TLS proxy,
-monitoring, backups, key rotation), see [docs/OPERATIONS.md](docs/OPERATIONS.md).
+monitoring, backups, key rotation), see [docs/OPERATIONS.md](https://github.com/nionsisre/akwaba-id/blob/main/docs/OPERATIONS.md).
 
 To keep the signing key encrypted, create a vault first and seal the key in it:
 
@@ -164,7 +164,7 @@ docker run -d --name akwaba-id --read-only --restart unless-stopped \
 
 The console is then at <http://127.0.0.1:8484/console/>, as above. The image has no shell:
 probe `GET /health` from the orchestrator. Behind a TLS proxy, set `issuer` to the public
-`https://` address and `trusted_proxies` (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
+`https://` address and `trusted_proxies` (see [docs/OPERATIONS.md](https://github.com/nionsisre/akwaba-id/blob/main/docs/OPERATIONS.md)).
 CI runs these same steps on every change. Each image carries its build provenance:
 
 ```sh
