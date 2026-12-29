@@ -105,6 +105,7 @@ fn page(lang: Lang, title: &str, main: &str, footer: &str, branding: &Branding) 
         .as_ref()
         .map(|a| a.css())
         .unwrap_or_default();
+    let extra_css = branding.extra_css.as_deref().unwrap_or_default();
     let extra_links: String = branding
         .footer_links
         .iter()
@@ -129,7 +130,7 @@ fn page(lang: Lang, title: &str, main: &str, footer: &str, branding: &Branding) 
 <meta name=\"color-scheme\" content=\"light dark\"><meta name=\"robots\" content=\"noindex,nofollow\">\
 <title>{title} | {product}</title>\
 <link rel=\"icon\" href=\"favicon.ico\" sizes=\"48x48\"><link rel=\"icon\" href=\"icon.svg\" type=\"image/svg+xml\">\
-<link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\"><style>{STYLE}{accent_css}</style></head>\
+<link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\"><style>{STYLE}{accent_css}{extra_css}</style></head>\
 <body>{main_open}{logo}{main}{main_close}<footer>{footer}<p class=\"sec\">{lock}{sec}{extra_links}</p></footer></body></html>",
         tag = lang.tag(),
         dir = if lang.rtl() { "rtl" } else { "ltr" },
@@ -631,5 +632,27 @@ mod tests {
         assert!(p.contains("class=\"wide\""));
         assert!(p.contains("url(branding/panel)"));
         assert!(p.contains("<a href=\"https://policies.example/terms\">CGU</a>"));
+    }
+
+    #[test]
+    fn extra_css_follows_accent_in_the_style_block() {
+        let b = Branding {
+            accent: Some(crate::branding::Accent {
+                accent: "#512da8".to_owned(),
+                hover: "#4527a0".to_owned(),
+                on_accent: "#fff".to_owned(),
+            }),
+            extra_css: Some("body{background:red}".to_owned()),
+            ..Branding::default()
+        };
+        let p = login(Lang::Fr, "r", "app", None, None, false, &[], &b);
+        let style_open = p.find("<style>").unwrap();
+        let style_close = p.find("</style>").unwrap();
+        let style = &p[style_open..style_close];
+        assert!(style.find(":root{--accent").unwrap() < style.find("body{background:red}").unwrap());
+
+        let unbranded = Branding::default();
+        let p = login(Lang::Fr, "r", "app", None, None, false, &[], &unbranded);
+        assert!(!p.contains("background:red"));
     }
 }

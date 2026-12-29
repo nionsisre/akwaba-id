@@ -121,6 +121,8 @@ struct FileBranding {
     side_panel_file: Option<String>,
     /// `image/jpeg`, `image/png` or `image/webp`.
     side_panel_content_type: Option<String>,
+    /// See `server::branding::Branding::extra_css`.
+    extra_css_file: Option<String>,
     favicon_ico_file: Option<String>,
     icon_svg_file: Option<String>,
     apple_touch_icon_file: Option<String>,
@@ -522,6 +524,7 @@ image/jpeg, image/png or image/webp"
         logo_svg: f.logo_svg_file.as_deref().map(text).transpose()?,
         accent,
         side_panel,
+        extra_css: f.extra_css_file.as_deref().map(text).transpose()?,
         favicon_ico: f
             .favicon_ico_file
             .as_deref()

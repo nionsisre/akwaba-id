@@ -288,6 +288,7 @@ accent. `branding` replaces any of that, on every page this server renders:
   "on_accent": "#ffffff",
   "side_panel_file": "/etc/akwaba-id/panel.jpg",
   "side_panel_content_type": "image/jpeg",
+  "extra_css_file": "/etc/akwaba-id/extra.css",
   "favicon_ico_file": "/etc/akwaba-id/favicon.ico",
   "icon_svg_file": "/etc/akwaba-id/icon.svg",
   "apple_touch_icon_file": "/etc/akwaba-id/apple-touch-icon.png",
@@ -311,6 +312,12 @@ accent. `branding` replaces any of that, on every page this server renders:
 - `logo_svg_file` replaces the built-in logo markup exactly, so it can carry its own
   `<style>` for light and dark (`@media (prefers-color-scheme: dark)`), the same as
   for a background image.
+- `extra_css_file` is appended after `accent`'s own rule, in every page's `<style>`:
+  anything a fixed `accent`/`side_panel` pair cannot express (a page background, a
+  decorative shape, an `@font-face`). It is not validated the way `accent` is — a
+  deployment names its own file, not attacker input — so a mistake here can break a
+  page's layout; there is no script either way (the policy forbids them on every page
+  this server renders), so this stays CSS only.
 - `footer_links` are plain label/address pairs, shown next to "secured by Akwaba ID".
 
 ## Directories (LDAP, Active Directory)

@@ -25,6 +25,13 @@ pub struct Branding {
     pub accent: Option<Accent>,
     /// An image beside the sign-in and consent forms, on wide viewports.
     pub side_panel: Option<Asset>,
+    /// Appended after the built-in stylesheet and `accent`'s own rule, in every page's
+    /// `<style>`: a deployment's own rules (backgrounds, decorations, `@font-face`),
+    /// read once at startup like every other branding asset. `color_acceptable` is not
+    /// applied here — unlike `accent`, this is not a single color slotted into a fixed
+    /// declaration, so there is no safe way to constrain it short of a CSS parser; a
+    /// deployment's own file is not attacker input.
+    pub extra_css: Option<String>,
     /// Replace the built-in favicon, SVG icon and Apple touch icon; a deployment sets
     /// none, some or all three.
     pub favicon_ico: Option<Asset>,
