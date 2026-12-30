@@ -105,7 +105,7 @@ button{min-height:48px;padding:0 21px;font:inherit;font-weight:600;border-radius
 .secondary{width:100%;display:flex;align-items:center;justify-content:center;gap:8px;background:transparent;\
 color:var(--ink);border:1px solid var(--line)}.secondary:hover{border-color:var(--ink)}\
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}\
-input:focus-visible,select:focus-visible{outline-offset:0;border-color:var(--accent)}\
+input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:0;border-color:var(--accent)}\
 footer{width:100%;max-width:25rem;display:flex;flex-direction:column;align-items:center;gap:13px;color:var(--muted);\
 font-size:.875rem;text-align:center}\
 .lang{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}\
@@ -320,16 +320,18 @@ data-challenge=\"{ch}\" data-rp=\"{rp}\"><input type=\"hidden\" name=\"request\"
 <form class=\"signin\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
 <input type=\"hidden\" name=\"lang\" value=\"{code}\">\
 <div class=\"field\"><label for=\"login\">{login}</label><div class=\"control\">{user_ico}\
-<input id=\"login\" name=\"login\" autocomplete=\"username\" \
+<input id=\"login\" name=\"login\" autocomplete=\"username\" placeholder=\"{login_ph}\" \
 autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required{login_value}{invalid}{focus_login}></div></div>\
 <div class=\"field\"><label for=\"password\">{password}</label><div class=\"control\">{lock_ico}\
-<input id=\"password\" name=\"password\" type=\"password\" \
+<input id=\"password\" name=\"password\" type=\"password\" placeholder=\"{password_ph}\" \
 autocomplete=\"current-password\" required{invalid}{focus_pw}></div></div>{forgot}\
 <button class=\"primary\" type=\"submit\">{continue_label}{arrow}</button></form>{passkey}{external}",
         title = html_escape(t.title),
         code = lang.code(),
         login = html_escape(t.login),
         password = html_escape(t.password),
+        login_ph = html_escape(t.login_placeholder),
+        password_ph = html_escape(t.password_placeholder),
         user_ico = icon(ICON_USER),
         lock_ico = icon(ICON_LOCK),
         arrow = icon(ICON_ARROW_RIGHT),
