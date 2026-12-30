@@ -65,7 +65,7 @@ body{margin:0;min-height:100vh;min-height:100dvh;display:flex;flex-direction:col
 justify-content:center;gap:21px;padding:34px 13px;background:var(--bg);color:var(--ink);\
 font:1rem/1.5 system-ui,-apple-system,\"Segoe UI\",Roboto,\"Noto Sans\",\"Helvetica Neue\",Arial,sans-serif}\
 main{width:100%;max-width:25rem;background:var(--card);border-radius:13px;box-shadow:var(--shadow);padding:34px}\
-.logo{display:block;height:34px;width:auto;margin-block-end:34px}\
+.logo{display:block;height:34px;width:auto;margin-inline:auto;margin-block-end:34px;text-align:center}\
 .logo .tile{fill:var(--tile)}.logo .roof{stroke:var(--roof)}.logo .key,.logo .id{fill:var(--accent)}\
 .logo .word{fill:var(--ink)}\
 .logo img{height:100%;width:auto}.logo .logo-dark{display:none}\
@@ -82,7 +82,6 @@ color:var(--muted);font-size:.875rem;text-align:center}\
 .app-id bdi{color:var(--ink);font-weight:700;font-size:1rem}\
 .control{position:relative}\
 .control .ico{position:absolute;inset-inline-start:13px;top:50%;transform:translateY(-50%);color:var(--muted)}\
-.control input{padding-inline-start:40px}\
 .primary{display:flex;align-items:center;justify-content:center;gap:8px}\
 .ico{width:1em;height:1em;flex:none;fill:currentColor}\
 .alert .ico{margin-block-start:.25em}.alert{display:flex;gap:8px;align-items:flex-start;margin:21px 0 0;padding:13px;border-radius:8px;background:var(--err-bg);color:var(--err);\
@@ -93,6 +92,7 @@ label{display:block;font-weight:600;font-size:.9375rem;margin:0 0 5px}\
 input:not([type=hidden]),select{width:100%;min-height:48px;padding:0 13px;font:inherit;color:var(--ink);\
 background:var(--card);border:1px solid var(--line);border-radius:8px}\
 input[aria-invalid=true]{border-color:var(--accent);border-width:2px}\
+.control input{padding-inline-start:40px}\
 button{min-height:48px;padding:0 21px;font:inherit;font-weight:600;border-radius:8px;cursor:pointer}\
 .primary{width:100%;margin-block-start:34px;border:0;background:var(--accent);color:var(--on-accent)}\
 .primary:hover{background:var(--accent-hover)}\
