@@ -76,6 +76,10 @@ h1::before,h1::after{content:\"\";flex:1;border-top:1px solid var(--rule,#E6DFD6
 .sub{margin:0 0 21px;color:var(--muted);text-align:center;font-size:1rem;display:flex;align-items:center;\
 justify-content:center;flex-wrap:wrap;gap:.3em}.sub bdi{color:var(--ink);font-weight:700}\
 .app-icon{width:1.25em;height:1.25em;vertical-align:middle;border-radius:3px;object-fit:cover}\
+.app-id{margin:0 0 21px;display:flex;flex-direction:column;align-items:center;gap:8px;\
+color:var(--muted);font-size:.875rem;text-align:center}\
+.app-id .app-icon{width:2.5rem;height:2.5rem;border-radius:6px}\
+.app-id bdi{color:var(--ink);font-weight:700;font-size:1rem}\
 .control{position:relative}\
 .control .ico{position:absolute;inset-inline-start:13px;top:50%;transform:translateY(-50%);color:var(--muted)}\
 .control input{padding-inline-start:40px}\
@@ -240,14 +244,13 @@ pub fn login(
     } else {
         String::new()
     };
-    let sub = html_escape(t.continue_to).replace(
-        "{app}",
-        &format!(
-            "{}<bdi>{}</bdi>",
-            app_icon(branding, client_id),
-            html_escape(client_id)
-        ),
+    let app_id = format!(
+        "<div class=\"app-id\">{icon}<p><bdi>{name}</bdi></p></div>",
+        icon = app_icon(branding, client_id),
+        name = html_escape(client_id)
     );
+    let continue_label = html_escape(t.continue_button)
+        .replace("{app}", &format!("<bdi>{}</bdi>", html_escape(client_id)));
     let (failed_login, message) = match failed {
         Some(Failed::Password(l)) => (Some(l), t.incorrect),
         Some(Failed::Throttled(l)) => (Some(l), t.throttled),
@@ -313,7 +316,7 @@ data-challenge=\"{ch}\" data-rp=\"{rp}\"><input type=\"hidden\" name=\"request\"
         )
     });
     let main = format!(
-        "<h1>{title}</h1><p class=\"sub\">{sub}</p>{alert}\
+        "<h1>{title}</h1>{app_id}{alert}\
 <form class=\"signin\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
 <input type=\"hidden\" name=\"lang\" value=\"{code}\">\
 <div class=\"field\"><label for=\"login\">{login}</label><div class=\"control\">{user_ico}\
@@ -322,12 +325,11 @@ autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" re
 <div class=\"field\"><label for=\"password\">{password}</label><div class=\"control\">{lock_ico}\
 <input id=\"password\" name=\"password\" type=\"password\" \
 autocomplete=\"current-password\" required{invalid}{focus_pw}></div></div>{forgot}\
-<button class=\"primary\" type=\"submit\">{submit}{arrow}</button></form>{passkey}{external}",
+<button class=\"primary\" type=\"submit\">{continue_label}{arrow}</button></form>{passkey}{external}",
         title = html_escape(t.title),
         code = lang.code(),
         login = html_escape(t.login),
         password = html_escape(t.password),
-        submit = html_escape(t.submit),
         user_ico = icon(ICON_USER),
         lock_ico = icon(ICON_LOCK),
         arrow = icon(ICON_ARROW_RIGHT),
