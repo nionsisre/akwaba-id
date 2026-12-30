@@ -89,7 +89,7 @@ border-inline-start:4px solid var(--accent);font-weight:500}\
 form.signin{margin-block-start:21px}\
 label{display:block;font-weight:600;font-size:.9375rem;margin:0 0 5px}\
 .field+.field{margin-block-start:21px}\
-input:not([type=hidden]),select{width:100%;min-height:48px;padding:0 13px;font:inherit;color:var(--ink);\
+input:not([type=hidden]),select{width:100%;min-height:42px;padding:0 13px;font:inherit;color:var(--ink);\
 background:var(--card);border:1px solid var(--line);border-radius:8px}\
 input[aria-invalid=true]{border-color:var(--accent);border-width:2px}\
 .control input{padding-inline-start:40px}\
