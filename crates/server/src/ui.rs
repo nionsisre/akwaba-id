@@ -16,6 +16,8 @@ const ICON_ALERT: &str = include_str!("../assets/icons/circle-exclamation.svg");
 const ICON_GLOBE: &str = include_str!("../assets/icons/globe.svg");
 const ICON_LOCK: &str = include_str!("../assets/icons/lock.svg");
 const ICON_KEY: &str = include_str!("../assets/icons/key.svg");
+const ICON_USER: &str = include_str!("../assets/icons/user.svg");
+const ICON_ARROW_RIGHT: &str = include_str!("../assets/icons/arrow-right.svg");
 
 /// An icon inline, hidden from assistive technologies (the text beside it says it all).
 fn icon(svg: &str) -> String {
@@ -66,9 +68,16 @@ main{width:100%;max-width:25rem;background:var(--card);border-radius:13px;box-sh
 .logo{display:block;height:34px;width:auto;margin-block-end:34px}\
 .logo .tile{fill:var(--tile)}.logo .roof{stroke:var(--roof)}.logo .key,.logo .id{fill:var(--accent)}\
 .logo .word{fill:var(--ink)}\
-h1{font-size:1.5rem;line-height:1.25;font-weight:650;margin:0}\
-.sub{margin:5px 0 0;color:var(--muted)}.sub bdi{color:var(--ink);font-weight:600}\
-.app-icon{width:1.25em;height:1.25em;vertical-align:middle;margin-inline-end:.35em;border-radius:3px;object-fit:cover}\
+h1{display:flex;align-items:center;gap:13px;font-size:.8125rem;font-weight:500;letter-spacing:.02em;\
+color:var(--muted);margin:0 0 13px}\
+h1::before,h1::after{content:\"\";flex:1;border-top:1px solid var(--rule,#E6DFD6)}\
+.sub{margin:0 0 21px;color:var(--muted);text-align:center;font-size:1rem;display:flex;align-items:center;\
+justify-content:center;flex-wrap:wrap;gap:.3em}.sub bdi{color:var(--ink);font-weight:700}\
+.app-icon{width:1.25em;height:1.25em;vertical-align:middle;border-radius:3px;object-fit:cover}\
+.control{position:relative}\
+.control .ico{position:absolute;inset-inline-start:13px;top:50%;transform:translateY(-50%);color:var(--muted)}\
+.control input{padding-inline-start:40px}\
+.primary{display:flex;align-items:center;justify-content:center;gap:8px}\
 .ico{width:1em;height:1em;flex:none;fill:currentColor}\
 .alert .ico{margin-block-start:.25em}.alert{display:flex;gap:8px;align-items:flex-start;margin:21px 0 0;padding:13px;border-radius:8px;background:var(--err-bg);color:var(--err);\
 border-inline-start:4px solid var(--accent);font-weight:500}\
@@ -297,16 +306,21 @@ data-challenge=\"{ch}\" data-rp=\"{rp}\"><input type=\"hidden\" name=\"request\"
         "<h1>{title}</h1><p class=\"sub\">{sub}</p>{alert}\
 <form class=\"signin\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
 <input type=\"hidden\" name=\"lang\" value=\"{code}\">\
-<div class=\"field\"><label for=\"login\">{login}</label><input id=\"login\" name=\"login\" autocomplete=\"username\" \
-autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required{login_value}{invalid}{focus_login}></div>\
-<div class=\"field\"><label for=\"password\">{password}</label><input id=\"password\" name=\"password\" type=\"password\" \
-autocomplete=\"current-password\" required{invalid}{focus_pw}></div>{forgot}\
-<button class=\"primary\" type=\"submit\">{submit}</button></form>{passkey}{external}",
+<div class=\"field\"><label for=\"login\">{login}</label><div class=\"control\">{user_ico}\
+<input id=\"login\" name=\"login\" autocomplete=\"username\" \
+autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required{login_value}{invalid}{focus_login}></div></div>\
+<div class=\"field\"><label for=\"password\">{password}</label><div class=\"control\">{lock_ico}\
+<input id=\"password\" name=\"password\" type=\"password\" \
+autocomplete=\"current-password\" required{invalid}{focus_pw}></div></div>{forgot}\
+<button class=\"primary\" type=\"submit\">{submit}{arrow}</button></form>{passkey}{external}",
         title = html_escape(t.title),
         code = lang.code(),
         login = html_escape(t.login),
         password = html_escape(t.password),
         submit = html_escape(t.submit),
+        user_ico = icon(ICON_USER),
+        lock_ico = icon(ICON_LOCK),
+        arrow = icon(ICON_ARROW_RIGHT),
         external = external_buttons(lang, &r, providers),
     );
     let options: String = Lang::ALL
@@ -470,13 +484,15 @@ pub fn reset_request(lang: Lang, sent: bool, branding: &Branding) -> String {
     }
     let main = format!(
         "<h1>{title}</h1><p class=\"sub\">{intro}</p><form class=\"signin\" method=\"post\" action=\"reset\">{lang}\
-<div class=\"field\"><label for=\"login\">{login}</label><input id=\"login\" name=\"login\" autocomplete=\"username\" \
-autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required autofocus></div>\
+<div class=\"field\"><label for=\"login\">{login}</label><div class=\"control\">{user_ico}\
+<input id=\"login\" name=\"login\" autocomplete=\"username\" \
+autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" required autofocus></div></div>\
 <button class=\"primary\" type=\"submit\">{send}</button></form>",
         title = html_escape(t.reset_title),
         intro = html_escape(t.reset_intro),
         lang = hidden("lang", lang.code()),
         login = html_escape(t.login),
+        user_ico = icon(ICON_USER),
         send = html_escape(t.reset_send),
     );
     page(lang, t.reset_title, &main, "", branding)
@@ -492,11 +508,13 @@ pub fn reset_new(lang: Lang, token: &str, error: Option<&str>, branding: &Brandi
     let main = format!(
         "<h1>{title}</h1>{err}<form method=\"post\" action=\"new\">{tok}{lang}\
 <input type=\"text\" name=\"username\" autocomplete=\"username\" hidden>\
-<div class=\"field\"><label for=\"password\">{new}</label><input id=\"password\" name=\"password\" type=\"password\" \
-autocomplete=\"new-password\" minlength=\"12\" required autofocus aria-describedby=\"rules\"{invalid}>\
+<div class=\"field\"><label for=\"password\">{new}</label><div class=\"control\">{lock_ico}\
+<input id=\"password\" name=\"password\" type=\"password\" \
+autocomplete=\"new-password\" minlength=\"12\" required autofocus aria-describedby=\"rules\"{invalid}></div>\
 <p id=\"rules\" class=\"note\">{rules}</p></div>\
-<div class=\"field\"><label for=\"again\">{again}</label><input id=\"again\" name=\"again\" type=\"password\" \
-autocomplete=\"new-password\" minlength=\"12\" required{invalid}></div>\
+<div class=\"field\"><label for=\"again\">{again}</label><div class=\"control\">{lock_ico2}\
+<input id=\"again\" name=\"again\" type=\"password\" \
+autocomplete=\"new-password\" minlength=\"12\" required{invalid}></div></div>\
 <button class=\"primary\" type=\"submit\">{submit}</button></form>",
         title = html_escape(t.reset_title),
         tok = hidden("t", token),
@@ -505,6 +523,8 @@ autocomplete=\"new-password\" minlength=\"12\" required{invalid}></div>\
         rules = html_escape(t.password_rules),
         again = html_escape(t.confirm_password),
         submit = html_escape(t.reset_submit),
+        lock_ico = icon(ICON_LOCK),
+        lock_ico2 = icon(ICON_LOCK),
     );
     page(lang, t.reset_title, &main, "", branding)
 }
