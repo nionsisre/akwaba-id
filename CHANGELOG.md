@@ -8,6 +8,38 @@ new major version.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
+### Added
+
+- `branding.logo_light`/`branding.logo_dark`: a fixed pair of light/dark logo images,
+  for a logo whose two color-scheme variants are different artwork rather than one
+  recolorable shape.
+- `branding.client_icons`: a small icon next to "Continue to {app}" and on the
+  authorization page, keyed by the OAuth `client_id`.
+- `branding.extra_css`: a deployment's own CSS rules, appended after the built-in
+  stylesheet and `accent`'s own rule (backgrounds, decorations, `@font-face`).
+
+### Changed
+
+- The authorization page: a single focused card instead of sharing the sign-in page's
+  two-panel layout, naming the signed-in account ("Signed in as {email}", "Account:
+  {login}") above the list of requested permissions, each with a checkmark and its own
+  scope identifier, and a dedicated Deny button.
+- The language switch and any `footer_links` move from a page-level footer into the
+  card itself, on every page.
+- The sign-in form's fields show a short example as a placeholder; the border around a
+  focused field is thinner.
+- Minimum field height reduced to 42px (was 48px).
+
+### Fixed
+
+- Typed text no longer renders under a field's icon (a CSS rule earlier in the source
+  was overriding the icon's own padding).
+- The logo is centered above the sign-in form.
+- `branding.product_name` now replaces "Akwaba ID" in the footer's "Secured by" line,
+  as already documented.
+
 ## [1.5.2] - 2026-12-29
 
 ### Fixed
