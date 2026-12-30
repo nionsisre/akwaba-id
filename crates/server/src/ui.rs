@@ -68,6 +68,8 @@ main{width:100%;max-width:25rem;background:var(--card);border-radius:13px;box-sh
 .logo{display:block;height:34px;width:auto;margin-block-end:34px}\
 .logo .tile{fill:var(--tile)}.logo .roof{stroke:var(--roof)}.logo .key,.logo .id{fill:var(--accent)}\
 .logo .word{fill:var(--ink)}\
+.logo img{height:100%;width:auto}.logo .logo-dark{display:none}\
+@media (prefers-color-scheme:dark){.logo .logo-light{display:none}.logo .logo-dark{display:inline}}\
 h1{display:flex;align-items:center;gap:13px;font-size:.8125rem;font-weight:500;letter-spacing:.02em;\
 color:var(--muted);margin:0 0 13px}\
 h1::before,h1::after{content:\"\";flex:1;border-top:1px solid var(--rule,#E6DFD6)}\
@@ -123,7 +125,15 @@ main.wide>.side{display:none;background-size:cover;background-position:center}\
 fn page(lang: Lang, title: &str, main: &str, footer: &str, branding: &Branding) -> String {
     let t = lang.txt();
     let product = branding.product_name.as_deref().unwrap_or("Akwaba ID");
-    let logo = branding.logo_svg.as_deref().unwrap_or(LOGO);
+    let logo = match (&branding.logo_light, &branding.logo_dark) {
+        (Some(_), Some(_)) => format!(
+            "<span class=\"logo\"><img class=\"logo-light\" src=\"/branding/logo-light\" alt=\"{p}\">\
+<img class=\"logo-dark\" src=\"/branding/logo-dark\" alt=\"{p}\"></span>",
+            p = html_escape(product)
+        ),
+        _ => branding.logo_svg.as_deref().unwrap_or(LOGO).to_owned(),
+    };
+    let logo = logo.as_str();
     let accent_css = branding
         .accent
         .as_ref()

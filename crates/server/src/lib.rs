@@ -907,6 +907,24 @@ pub fn router(app: App) -> Router {
             }),
         )
         .route(
+            "/branding/logo-light",
+            get(|State(app): State<App>| async move {
+                match &app.0.cfg.branding.logo_light {
+                    Some(a) => asset_owned(a.content_type, a.bytes.as_ref()),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/branding/logo-dark",
+            get(|State(app): State<App>| async move {
+                match &app.0.cfg.branding.logo_dark {
+                    Some(a) => asset_owned(a.content_type, a.bytes.as_ref()),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
             "/branding/apps/{client_id}",
             get(
                 |State(app): State<App>,

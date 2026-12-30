@@ -113,6 +113,14 @@ struct FileBranding {
     product_name: Option<String>,
     /// Read once at startup; the file's own content is the logo markup.
     logo_svg_file: Option<String>,
+    /// `logo_light_file`/`logo_light_content_type` and `logo_dark_file`/
+    /// `logo_dark_content_type` each go together, or not at all; `content_type` is
+    /// `image/jpeg`, `image/png`, `image/webp` or `image/svg+xml`. Set together with
+    /// `logo_svg_file`, they take over from it (see `Branding::logo_light`).
+    logo_light_file: Option<String>,
+    logo_light_content_type: Option<String>,
+    logo_dark_file: Option<String>,
+    logo_dark_content_type: Option<String>,
     /// `accent`, `accent_hover` and `on_accent` go together, or not at all.
     accent: Option<String>,
     accent_hover: Option<String>,
@@ -531,20 +539,24 @@ image/jpeg, image/png or image/webp"
             return Err("branding: side_panel_file and side_panel_content_type go together".into());
         }
     };
+    let image_content_type = |label: &str, ct: &str| -> Result<&'static str, String> {
+        match ct {
+            "image/jpeg" => Ok("image/jpeg"),
+            "image/png" => Ok("image/png"),
+            "image/webp" => Ok("image/webp"),
+            "image/svg+xml" => Ok("image/svg+xml"),
+            other => Err(format!(
+                "branding: {label} {other:?} is not image/jpeg, image/png, image/webp \
+or image/svg+xml"
+            )),
+        }
+    };
     let mut client_icons = std::collections::HashMap::with_capacity(f.client_icons.len());
     for (client_id, icon) in &f.client_icons {
-        let content_type: &'static str = match icon.content_type.as_str() {
-            "image/jpeg" => "image/jpeg",
-            "image/png" => "image/png",
-            "image/webp" => "image/webp",
-            "image/svg+xml" => "image/svg+xml",
-            other => {
-                return Err(format!(
-                    "branding: client_icons[{client_id:?}].content_type {other:?} is not \
-image/jpeg, image/png, image/webp or image/svg+xml"
-                ));
-            }
-        };
+        let content_type = image_content_type(
+            &format!("client_icons[{client_id:?}].content_type"),
+            &icon.content_type,
+        )?;
         client_icons.insert(
             client_id.clone(),
             Asset {
@@ -553,9 +565,31 @@ image/jpeg, image/png, image/webp or image/svg+xml"
             },
         );
     }
+    let logo_light = match (&f.logo_light_file, f.logo_light_content_type.as_deref()) {
+        (None, None) => None,
+        (Some(path), Some(ct)) => Some(Asset {
+            bytes: bytes(path)?,
+            content_type: image_content_type("logo_light_content_type", ct)?,
+        }),
+        _ => {
+            return Err("branding: logo_light_file and logo_light_content_type go together".into());
+        }
+    };
+    let logo_dark = match (&f.logo_dark_file, f.logo_dark_content_type.as_deref()) {
+        (None, None) => None,
+        (Some(path), Some(ct)) => Some(Asset {
+            bytes: bytes(path)?,
+            content_type: image_content_type("logo_dark_content_type", ct)?,
+        }),
+        _ => {
+            return Err("branding: logo_dark_file and logo_dark_content_type go together".into());
+        }
+    };
     Ok(Branding {
         product_name: f.product_name,
         logo_svg: f.logo_svg_file.as_deref().map(text).transpose()?,
+        logo_light,
+        logo_dark,
         accent,
         side_panel,
         extra_css: f.extra_css_file.as_deref().map(text).transpose()?,

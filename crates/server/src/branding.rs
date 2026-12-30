@@ -15,8 +15,17 @@ pub struct Branding {
     /// Replaces "Akwaba ID" after the page's own title, and in the footer's
     /// "secured by" line.
     pub product_name: Option<String>,
-    /// Replaces the built-in logo atop the card.
+    /// Replaces the built-in logo atop the card: inline markup (usually SVG with a
+    /// `currentColor`-style fill so it reads on both color schemes), spliced directly
+    /// into the page so it inherits the page's own CSS.
     pub logo_svg: Option<String>,
+    /// Replaces the built-in logo with a fixed pair of images instead — one shown only
+    /// in light mode, one only in dark — for a logo whose two color-scheme variants
+    /// are genuinely different artwork rather than a single recolorable shape. Takes
+    /// over from `logo_svg` when both `logo_light` and `logo_dark` are set; served at
+    /// `/branding/logo-light` and `/branding/logo-dark`.
+    pub logo_light: Option<Asset>,
+    pub logo_dark: Option<Asset>,
     /// The accent color, its hover shade, and the text atop it. A deployment setting
     /// this is responsible for sufficient contrast (WCAG AA, 4.5:1) between `accent`
     /// and `on_accent`, and between `accent` and both the light and dark card
