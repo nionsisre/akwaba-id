@@ -7,6 +7,7 @@
 //! script fetched from elsewhere would need `img-src`/`script-src` relaxed in the
 //! pages' Content-Security-Policy, which this feature does not ask for.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
@@ -39,6 +40,10 @@ pub struct Branding {
     pub apple_touch_icon: Option<Asset>,
     /// Extra links next to "secured by Akwaba ID" in the footer (label, address).
     pub footer_links: Vec<(String, String)>,
+    /// A small icon next to "Continue to {app}" on the sign-in and consent pages,
+    /// keyed by the OAuth `client_id`; an application with no entry here shows no
+    /// icon, exactly as before this field existed. Served at `/branding/apps/{client_id}`.
+    pub client_icons: HashMap<String, Asset>,
 }
 
 #[derive(Clone, Debug)]

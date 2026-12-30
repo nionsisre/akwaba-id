@@ -129,6 +129,18 @@ struct FileBranding {
     /// Extra links next to "secured by Akwaba ID" in the footer (label, address).
     #[serde(default)]
     footer_links: Vec<(String, String)>,
+    /// See `server::branding::Branding::client_icons`, keyed by `client_id`.
+    #[serde(default)]
+    client_icons: std::collections::HashMap<String, FileClientIcon>,
+}
+
+/// `file` and `content_type` go together; `content_type` is `image/jpeg`, `image/png`,
+/// `image/webp` or `image/svg+xml`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileClientIcon {
+    file: String,
+    content_type: String,
 }
 
 /// The identity provider signs with the RS256 key (`id_token_signing_keys`); its certificate is
@@ -519,6 +531,28 @@ image/jpeg, image/png or image/webp"
             return Err("branding: side_panel_file and side_panel_content_type go together".into());
         }
     };
+    let mut client_icons = std::collections::HashMap::with_capacity(f.client_icons.len());
+    for (client_id, icon) in &f.client_icons {
+        let content_type: &'static str = match icon.content_type.as_str() {
+            "image/jpeg" => "image/jpeg",
+            "image/png" => "image/png",
+            "image/webp" => "image/webp",
+            "image/svg+xml" => "image/svg+xml",
+            other => {
+                return Err(format!(
+                    "branding: client_icons[{client_id:?}].content_type {other:?} is not \
+image/jpeg, image/png, image/webp or image/svg+xml"
+                ));
+            }
+        };
+        client_icons.insert(
+            client_id.clone(),
+            Asset {
+                bytes: bytes(&icon.file)?,
+                content_type,
+            },
+        );
+    }
     Ok(Branding {
         product_name: f.product_name,
         logo_svg: f.logo_svg_file.as_deref().map(text).transpose()?,
@@ -552,6 +586,7 @@ image/jpeg, image/png or image/webp"
             })
             .transpose()?,
         footer_links: f.footer_links,
+        client_icons,
     })
 }
 

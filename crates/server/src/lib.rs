@@ -907,6 +907,18 @@ pub fn router(app: App) -> Router {
             }),
         )
         .route(
+            "/branding/apps/{client_id}",
+            get(
+                |State(app): State<App>,
+                 axum::extract::Path(client_id): axum::extract::Path<String>| async move {
+                    match app.0.cfg.branding.client_icons.get(&client_id) {
+                        Some(a) => asset_owned(a.content_type, a.bytes.as_ref()),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
             "/passkey.js",
             get(|| async {
                 let mut r = include_bytes!("../assets/passkey.js")

@@ -27,6 +27,20 @@ fn icon(svg: &str) -> String {
 }
 pub const FAVICON_ICO: &[u8] = include_bytes!("../assets/favicon.ico");
 pub const ICON_SVG: &str = include_str!("../assets/icon.svg");
+
+/// The requesting application's own icon, shown before its name in "Continue to
+/// {app}" when a deployment registered one for this `client_id` (see
+/// `Branding::client_icons`); empty otherwise, exactly as before this existed.
+fn app_icon(branding: &Branding, client_id: &str) -> String {
+    if branding.client_icons.contains_key(client_id) {
+        format!(
+            "<img class=\"app-icon\" src=\"/branding/apps/{}\" alt=\"\">",
+            html_escape(client_id)
+        )
+    } else {
+        String::new()
+    }
+}
 pub const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
 // The administration console, built from `console/` with `npm run build`.
 pub const CONSOLE_HTML: &[u8] = include_bytes!("../assets/console/index.html");
@@ -54,6 +68,7 @@ main{width:100%;max-width:25rem;background:var(--card);border-radius:13px;box-sh
 .logo .word{fill:var(--ink)}\
 h1{font-size:1.5rem;line-height:1.25;font-weight:650;margin:0}\
 .sub{margin:5px 0 0;color:var(--muted)}.sub bdi{color:var(--ink);font-weight:600}\
+.app-icon{width:1.25em;height:1.25em;vertical-align:middle;margin-inline-end:.35em;border-radius:3px;object-fit:cover}\
 .ico{width:1em;height:1em;flex:none;fill:currentColor}\
 .alert .ico{margin-block-start:.25em}.alert{display:flex;gap:8px;align-items:flex-start;margin:21px 0 0;padding:13px;border-radius:8px;background:var(--err-bg);color:var(--err);\
 border-inline-start:4px solid var(--accent);font-weight:500}\
@@ -206,8 +221,14 @@ pub fn login(
     } else {
         String::new()
     };
-    let sub = html_escape(t.continue_to)
-        .replace("{app}", &format!("<bdi>{}</bdi>", html_escape(client_id)));
+    let sub = html_escape(t.continue_to).replace(
+        "{app}",
+        &format!(
+            "{}<bdi>{}</bdi>",
+            app_icon(branding, client_id),
+            html_escape(client_id)
+        ),
+    );
     let (failed_login, message) = match failed {
         Some(Failed::Password(l)) => (Some(l), t.incorrect),
         Some(Failed::Throttled(l)) => (Some(l), t.throttled),
@@ -346,7 +367,11 @@ pub fn consent(
     branding: &Branding,
 ) -> String {
     let t = lang.txt();
-    let app = format!("<bdi>{}</bdi>", html_escape(client_id));
+    let app = format!(
+        "{}<bdi>{}</bdi>",
+        app_icon(branding, client_id),
+        html_escape(client_id)
+    );
     let items: String = scopes
         .iter()
         .map(|s| {
@@ -649,7 +674,9 @@ mod tests {
         let style_open = p.find("<style>").unwrap();
         let style_close = p.find("</style>").unwrap();
         let style = &p[style_open..style_close];
-        assert!(style.find(":root{--accent").unwrap() < style.find("body{background:red}").unwrap());
+        assert!(
+            style.find(":root{--accent").unwrap() < style.find("body{background:red}").unwrap()
+        );
 
         let unbranded = Branding::default();
         let p = login(Lang::Fr, "r", "app", None, None, false, &[], &unbranded);
