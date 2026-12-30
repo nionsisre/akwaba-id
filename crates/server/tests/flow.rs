@@ -3081,9 +3081,14 @@ async fn third_party_applications_ask_consent() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(r.body.contains("<bdi>partner</bdi> asks to:"));
     assert!(
-        r.body.contains("See your email address") && r.body.contains("<code>calendar.read</code>")
+        r.body.contains(
+            "<bdi class=\"app-name\">partner</bdi> is asking for access to your account."
+        )
+    );
+    assert!(
+        r.body.contains("See your email address")
+            && r.body.contains("<strong>calendar.read</strong>")
     );
     let csp = r.headers[header::CONTENT_SECURITY_POLICY]
         .to_str()

@@ -8,16 +8,17 @@
 
 use crate::branding::Branding;
 use crate::html_escape;
-use crate::i18n::{Lang, Msg};
+use crate::i18n::{Lang, Msg, Txt};
 
 const LOGO: &str = include_str!("../assets/logo.svg");
 // Font Awesome Free 7 icons (CC BY 4.0, attribution kept in each file).
 const ICON_ALERT: &str = include_str!("../assets/icons/circle-exclamation.svg");
-const ICON_GLOBE: &str = include_str!("../assets/icons/globe.svg");
 const ICON_LOCK: &str = include_str!("../assets/icons/lock.svg");
 const ICON_KEY: &str = include_str!("../assets/icons/key.svg");
 const ICON_USER: &str = include_str!("../assets/icons/user.svg");
 const ICON_ARROW_RIGHT: &str = include_str!("../assets/icons/arrow-right.svg");
+const ICON_SHIELD: &str = include_str!("../assets/icons/shield-halved.svg");
+const ICON_CHECK: &str = include_str!("../assets/icons/check.svg");
 
 /// An icon inline, hidden from assistive technologies (the text beside it says it all).
 fn icon(svg: &str) -> String {
@@ -106,28 +107,57 @@ button{min-height:48px;padding:0 21px;font:inherit;font-weight:600;border-radius
 color:var(--ink);border:1px solid var(--line)}.secondary:hover{border-color:var(--ink)}\
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}\
 input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:0;border-color:var(--accent);border-width:0}\
-footer{width:100%;max-width:25rem;display:flex;flex-direction:column;align-items:center;gap:13px;color:var(--muted);\
-font-size:.875rem;text-align:center}\
-.lang{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}\
-.lang label{margin:0;font-size:inherit;font-weight:500}\
-.lang select{width:auto;min-height:40px}\
-.lang button{min-height:40px;padding:0 13px;background:transparent;color:var(--ink);border:1px solid var(--line)}\
-.lang button:hover{border-color:var(--ink)}\
+.card-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:13px;\
+margin-block-start:34px;color:var(--muted);font-size:.875rem}\
+.lang-switch{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\
+.lang-switch select{width:auto;min-height:auto;padding:0;margin:0;border:none;background:transparent;\
+font:inherit;font-size:inherit;color:inherit;cursor:pointer}\
+.lang-switch button{min-height:auto;padding:0;margin:0;background:transparent;color:inherit;border:none;\
+font:inherit;font-size:inherit;text-decoration:underline;cursor:pointer}\
 .sec{margin:0;display:inline-flex;align-items:center;gap:5px}.sec .ico{width:.8125em;height:.8125em}\
-.lang label{display:inline-flex;align-items:center;gap:5px}\
+.sec a{color:inherit}\
 @media (max-width:30rem){body{justify-content:flex-start;padding-block-start:21px}main{padding:21px;box-shadow:none}}\
-@media (forced-colors:active){.primary,.secondary,.lang button{border:1px solid ButtonText}.alert{border:1px solid CanvasText}}\
-@media print{footer{display:none}main{box-shadow:none}}\
+@media (forced-colors:active){.primary,.secondary,.lang-switch button{border:1px solid ButtonText}.alert{border:1px solid CanvasText}}\
+@media print{.card-footer{display:none}main{box-shadow:none}}\
 main.wide{padding:0;overflow:hidden;display:flex;flex-wrap:wrap}\
 main.wide>.content{flex:1 1 100%;padding:34px}\
 main.wide>.side{display:none;background-size:cover;background-position:center}\
-@media (min-width:60rem){main.wide{max-width:62.5rem}main.wide>.content{flex:0 0 50%}main.wide>.side{display:block;flex:0 0 50%}}";
+@media (min-width:60rem){main.wide{max-width:62.5rem}main.wide>.content{flex:0 0 50%}main.wide>.side{display:block;flex:0 0 50%}}\
+main.card{max-width:37.5rem;padding:0;overflow:hidden}\
+.card-header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:34px 34px 20px}\
+.card-header .title{display:flex;align-items:center;gap:13px}\
+.card-header .title .ico{width:1.25rem;height:1.25rem;color:var(--accent);flex:none}\
+.card-header h1{font-size:1.15rem;font-weight:600;color:var(--ink);letter-spacing:normal;margin:0}\
+.card-header h1::before,.card-header h1::after{content:none}\
+.header-logo{width:4em;height:auto}\
+.header-logo .logo-dark{display:none}\
+@media (prefers-color-scheme:dark){.header-logo .logo-light{display:none}.header-logo .logo-dark{display:inline}}\
+main.card hr{border:none;height:1px;background:var(--line);opacity:.3;margin:0}\
+.card-body{padding:24px 34px 34px}\
+.app-request{margin:0 0 24px}\
+.app-request .app-name{color:var(--ink);font-weight:700}\
+.connected-as{font-size:.875rem;color:var(--muted);margin:4px 0 0}\
+.user-info{background:color-mix(in srgb,var(--accent) 8%,transparent);\
+border:1px solid color-mix(in srgb,var(--accent) 20%,transparent);border-radius:8px;\
+padding:13px 16px;margin:0 0 24px;font-size:.875rem;color:var(--ink)}\
+.scope-list{margin:0 0 28px}\
+.scope-list h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.02em;color:var(--muted);margin:0 0 13px}\
+.scope-item{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);\
+font-size:.9rem}\
+.scope-item:last-child{border-bottom:none}\
+.scope-item .ico{color:#28C76F;flex:none;width:.85rem;height:.85rem}\
+.scope-desc{color:var(--muted);font-size:.8rem;margin-inline-start:auto}\
+.actions{display:flex;flex-direction:column;gap:13px}\
+.btn-deny{width:100%;margin:0;background:transparent;color:var(--muted);border:1px solid var(--line);\
+transition:border-color .2s,color .2s}\
+.btn-deny:hover{border-color:var(--accent);color:var(--accent)}";
 
-/// `branding.side_panel`, when set, is shown beside every page this renders (not the
-/// sign-in form alone): one image, one deployment, so one choice rather than a setting
-/// per page.
-fn page(lang: Lang, title: &str, main: &str, footer: &str, branding: &Branding) -> String {
-    let t = lang.txt();
+/// `branding.side_panel`, when set and `two_panel` is true, is shown beside the page:
+/// one image, one deployment, so one choice rather than a setting per page. `two_panel`
+/// is false for the authorization page, which stays a single focused card even when a
+/// side panel is configured for the sign-in page — a dense consent screen does not
+/// benefit from the same decorative treatment as an inviting sign-in form.
+fn page(lang: Lang, title: &str, main: &str, branding: &Branding, two_panel: bool) -> String {
     let product = branding.product_name.as_deref().unwrap_or("Akwaba ID");
     let logo = match (&branding.logo_light, &branding.logo_dark) {
         (Some(_), Some(_)) => format!(
@@ -137,30 +167,22 @@ fn page(lang: Lang, title: &str, main: &str, footer: &str, branding: &Branding) 
         ),
         _ => branding.logo_svg.as_deref().unwrap_or(LOGO).to_owned(),
     };
-    let logo = logo.as_str();
     let accent_css = branding
         .accent
         .as_ref()
         .map(|a| a.css())
         .unwrap_or_default();
     let extra_css = branding.extra_css.as_deref().unwrap_or_default();
-    let extra_links: String = branding
-        .footer_links
-        .iter()
-        .map(|(label, url)| {
-            format!(
-                " <a href=\"{}\">{}</a>",
-                html_escape(url),
-                html_escape(label)
-            )
-        })
-        .collect();
-    let (main_open, main_close): (&str, &str) = match &branding.side_panel {
-        Some(_) => (
-            "<main class=\"wide\"><div class=\"content\">",
-            "</div><div class=\"side\" style=\"background-image:url(branding/panel)\"></div></main>",
-        ),
-        None => ("<main>", "</main>"),
+    let (main_open, logo_slot, side_div): (&str, &str, String) = if !two_panel {
+        ("<main class=\"card\">", "", String::new())
+    } else if branding.side_panel.is_some() {
+        (
+            "<main class=\"wide\">",
+            logo.as_str(),
+            "<div class=\"side\" style=\"background-image:url(branding/panel)\"></div>".to_owned(),
+        )
+    } else {
+        ("<main>", logo.as_str(), String::new())
     };
     format!(
         "<!DOCTYPE html><html lang=\"{tag}\" dir=\"{dir}\"><head><meta charset=\"utf-8\">\
@@ -169,13 +191,11 @@ fn page(lang: Lang, title: &str, main: &str, footer: &str, branding: &Branding) 
 <title>{title} | {product}</title>\
 <link rel=\"icon\" href=\"favicon.ico\" sizes=\"48x48\"><link rel=\"icon\" href=\"icon.svg\" type=\"image/svg+xml\">\
 <link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\"><style>{STYLE}{accent_css}{extra_css}</style></head>\
-<body>{main_open}{logo}{main}{main_close}<footer>{footer}<p class=\"sec\">{lock}{sec}{extra_links}</p></footer></body></html>",
+<body>{main_open}<div class=\"content\">{logo_slot}{main}</div>{side_div}</main></body></html>",
         tag = lang.tag(),
         dir = if lang.rtl() { "rtl" } else { "ltr" },
         title = html_escape(title),
         product = html_escape(product),
-        sec = html_escape(t.secured_by),
-        lock = icon(ICON_LOCK),
     )
 }
 
@@ -315,7 +335,7 @@ data-challenge=\"{ch}\" data-rp=\"{rp}\"><input type=\"hidden\" name=\"request\"
             failed = html_escape(t.passkey_failed),
         )
     });
-    let main = format!(
+    let mut main = format!(
         "<h1>{title}</h1>{app_id}{alert}\
 <form class=\"signin\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
 <input type=\"hidden\" name=\"lang\" value=\"{code}\">\
@@ -337,6 +357,14 @@ autocomplete=\"current-password\" required{invalid}{focus_pw}></div></div>{forgo
         arrow = icon(ICON_ARROW_RIGHT),
         external = external_buttons(lang, &r, providers),
     );
+    main.push_str(&card_footer(lang, t, &r, branding));
+    page(lang, t.title, &main, branding, true)
+}
+
+/// The language switch, plus "secured by {product}" and any `footer_links`, shared by
+/// every page: no script, so a plain visible submit button next to the `<select>`.
+fn card_footer(lang: Lang, t: &Txt, request: &str, branding: &Branding) -> String {
+    let product = branding.product_name.as_deref().unwrap_or("Akwaba ID");
     let options: String = Lang::ALL
         .iter()
         .map(|l| {
@@ -349,15 +377,29 @@ autocomplete=\"current-password\" required{invalid}{focus_pw}></div></div>{forgo
             )
         })
         .collect();
-    let footer = format!(
-        "<form class=\"lang\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
-<label for=\"lang\">{globe}{label}</label><select id=\"lang\" name=\"lang\">{options}</select>\
-<button type=\"submit\">{change}</button></form>",
+    let extra_links: String = branding
+        .footer_links
+        .iter()
+        .map(|(label, url)| {
+            format!(
+                " <a href=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
+                html_escape(url),
+                html_escape(label)
+            )
+        })
+        .collect();
+    format!(
+        "<div class=\"card-footer\">\
+<form class=\"lang-switch\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
+<label for=\"lang\">{label}</label><select id=\"lang\" name=\"lang\">{options}</select>\
+<button type=\"submit\">{change}</button></form>\
+<p class=\"sec\">{lock}{sec}{extra_links}</p></div>",
+        r = html_escape(request),
         label = html_escape(t.language),
-        globe = icon(ICON_GLOBE),
         change = html_escape(t.change),
-    );
-    page(lang, t.title, &main, &footer, branding)
+        lock = icon(ICON_LOCK),
+        sec = html_escape(t.secured_by).replace("Akwaba ID", &html_escape(product)),
+    )
 }
 
 /// Logout confirmation, shown when the request does not prove which session it ends
@@ -383,56 +425,83 @@ pub fn signout_confirm(lang: Lang, hidden: &[(&str, &str)], branding: &Branding)
         code = lang.code(),
         button = html_escape(t.signout_button),
     );
-    page(lang, t.signout_title, &main, "", branding)
+    page(lang, t.signout_title, &main, branding, true)
 }
 
-/// Ask the person to allow a third-party application the scopes it requests.
+/// Ask the person to allow a third-party application the scopes it requests: a single
+/// focused card (not the sign-in page's two-panel layout even if a side panel is
+/// configured), naming the signed-in account before listing what it would grant.
 pub fn consent(
     lang: Lang,
     request: &str,
     client_id: &str,
     scopes: &[&str],
+    login: &str,
+    identity: &str,
     branding: &Branding,
 ) -> String {
     let t = lang.txt();
+    let product = branding.product_name.as_deref().unwrap_or("Akwaba ID");
     let app = format!(
-        "{}<bdi>{}</bdi>",
+        "{}<bdi class=\"app-name\">{}</bdi>",
         app_icon(branding, client_id),
         html_escape(client_id)
     );
+    let logo = match &branding.logo_svg {
+        Some(svg) => svg.clone(),
+        None => match (&branding.logo_light, &branding.logo_dark) {
+            (Some(_), Some(_)) => format!(
+                "<span class=\"header-logo\"><img class=\"logo-light\" src=\"/branding/logo-light\" alt=\"{p}\">\
+<img class=\"logo-dark\" src=\"/branding/logo-dark\" alt=\"{p}\"></span>",
+                p = html_escape(product)
+            ),
+            _ => String::new(),
+        },
+    };
     let items: String = scopes
         .iter()
         .map(|s| {
-            let text = match *s {
+            let desc = match *s {
                 "openid" => html_escape(t.scope_openid),
                 "profile" => html_escape(t.scope_profile),
                 "email" => html_escape(t.scope_email),
                 "offline_access" => html_escape(t.scope_offline),
-                other => format!(
-                    "{} <code>{}</code>",
-                    html_escape(t.scope_other),
-                    html_escape(other)
-                ),
+                other => format!("{} {}", html_escape(t.scope_other), html_escape(other)),
             };
-            format!("<li>{text}</li>")
+            format!(
+                "<div class=\"scope-item\">{check}<strong>{s}</strong><span class=\"scope-desc\">{desc}</span></div>",
+                check = icon(ICON_CHECK),
+                s = html_escape(s),
+            )
         })
         .collect();
     let main = format!(
-        "<h1>{title}</h1><p class=\"sub\">{q}</p><ul class=\"scopes\">{items}</ul>\
-<form method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
+        "<div class=\"card-header\"><div class=\"title\">{shield}<h1>{title}</h1></div>{logo}</div><hr>\
+<div class=\"card-body\">\
+<div class=\"app-request\"><p>{question}</p><p class=\"connected-as\">{connected}</p></div>\
+<div class=\"user-info\">{account}</div>\
+<div class=\"scope-list\"><h2>{heading}</h2>{items}</div>\
+<div class=\"actions\">\
+<form method=\"post\" action=\"authorize\" style=\"width:100%\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
 <input type=\"hidden\" name=\"lang\" value=\"{code}\">\
-<button class=\"primary\" type=\"submit\" name=\"consent\" value=\"allow\" autofocus>{allow}</button>\
-<button class=\"secondary\" type=\"submit\" name=\"consent\" value=\"deny\">{deny}</button></form>\
-<p class=\"note\">{note}</p>",
+<button class=\"primary\" type=\"submit\" name=\"consent\" value=\"allow\" autofocus>{allow}</button></form>\
+<form method=\"post\" action=\"authorize\" style=\"width:100%\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
+<input type=\"hidden\" name=\"lang\" value=\"{code}\">\
+<button class=\"btn-deny\" type=\"submit\" name=\"consent\" value=\"deny\">{deny}</button></form>\
+</div>{footer}</div>",
+        shield = icon(ICON_SHIELD),
         title = html_escape(t.consent_title),
-        q = html_escape(t.consent_question).replace("{app}", &app),
+        question = html_escape(t.consent_question).replace("{app}", &app),
+        connected = html_escape(t.connected_as).replace("{who}", &html_escape(identity)),
+        account = html_escape(t.account_label).replace("{who}", &html_escape(login)),
+        heading = html_escape(t.scopes_heading),
         r = html_escape(request),
         code = lang.code(),
         allow = html_escape(t.consent_allow),
         deny = html_escape(t.consent_deny),
-        note = html_escape(t.consent_note),
+        footer = card_footer(lang, t, request, branding),
     );
-    page(lang, t.consent_title, &main, "", branding)
+    page(lang, t.consent_title, &main, branding, false)
 }
 
 fn hidden(k: &str, v: &str) -> String {
@@ -458,7 +527,7 @@ pub fn notice(lang: Lang, title: &str, text: &str, branding: &Branding) -> Strin
         html_escape(title),
         html_escape(text)
     );
-    page(lang, title, &main, "", branding)
+    page(lang, title, &main, branding, true)
 }
 
 /// The second step of sign-in: the authenticator app's code, or a recovery code.
@@ -486,7 +555,7 @@ autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"ltr\" max
         recovery = html_escape(t.otp_recovery),
         submit = html_escape(t.otp_submit),
     );
-    page(lang, t.otp_title, &main, "", branding)
+    page(lang, t.otp_title, &main, branding, true)
 }
 
 /// Ask for a reset link. `sent`: the request was taken (whether or not an account
@@ -509,7 +578,7 @@ autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" re
         user_ico = icon(ICON_USER),
         send = html_escape(t.reset_send),
     );
-    page(lang, t.reset_title, &main, "", branding)
+    page(lang, t.reset_title, &main, branding, true)
 }
 
 /// Choose the new password, with the link's token. `error`: why the last try failed.
@@ -540,7 +609,7 @@ autocomplete=\"new-password\" minlength=\"12\" required{invalid}></div></div>\
         lock_ico = icon(ICON_LOCK),
         lock_ico2 = icon(ICON_LOCK),
     );
-    page(lang, t.reset_title, &main, "", branding)
+    page(lang, t.reset_title, &main, branding, true)
 }
 
 /// Confirm an address: a button, so that a mail scanner following the link changes
@@ -558,7 +627,7 @@ pub fn verify_confirm(lang: Lang, token: &str, email: &str, branding: &Branding)
         lang = hidden("lang", lang.code()),
         button = html_escape(t.verify_button),
     );
-    page(lang, t.verify_title, &main, "", branding)
+    page(lang, t.verify_title, &main, branding, true)
 }
 
 /// After logout, when the application gave no address to return to.
@@ -569,7 +638,7 @@ pub fn signed_out(lang: Lang, branding: &Branding) -> String {
         html_escape(t.signed_out_title),
         html_escape(t.signed_out_text)
     );
-    page(lang, t.signed_out_title, &main, "", branding)
+    page(lang, t.signed_out_title, &main, branding, true)
 }
 
 /// An error page: the request cannot go on, the person is told what to do.
@@ -581,7 +650,7 @@ pub fn error(lang: Lang, m: Msg, branding: &Branding) -> String {
         icon(ICON_ALERT),
         html_escape(t.msg(m))
     );
-    page(lang, t.error_title, &main, "", branding)
+    page(lang, t.error_title, &main, branding, true)
 }
 
 #[cfg(test)]
@@ -690,7 +759,9 @@ mod tests {
         assert!(p.contains(":root{--accent:#512da8;--accent-hover:#4527a0;--on-accent:#fff}"));
         assert!(p.contains("class=\"wide\""));
         assert!(p.contains("url(branding/panel)"));
-        assert!(p.contains("<a href=\"https://policies.example/terms\">CGU</a>"));
+        assert!(p.contains(
+            "<a href=\"https://policies.example/terms\" target=\"_blank\" rel=\"noopener\">CGU</a>"
+        ));
     }
 
     #[test]

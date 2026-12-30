@@ -663,6 +663,17 @@ fn model_user(m: &Mem, uid: u64) -> Option<User> {
     }
 }
 
+/// The login and best display identity (email, falling back to login) of the
+/// account carrying `uid`, used to show who is signing a consent request.
+fn account_identity(m: &Mem, uid: u64) -> (String, String) {
+    let found = m.accounts.iter().find(|(_, c)| c.user_id == uid);
+    let login = found.map(|(l, _)| l.clone()).unwrap_or_default();
+    let identity = found
+        .and_then(|(_, c)| c.email.clone())
+        .unwrap_or_else(|| login.clone());
+    (login, identity)
+}
+
 /// Storage key of a secret handle: `base64url(sha256(value))`.
 fn key_of(s: &str) -> String {
     URL_SAFE_NO_PAD.encode(sha256(s))
@@ -1341,13 +1352,22 @@ fn form_target(u: &str) -> String {
 }
 
 /// The consent page, as a response.
-fn consent_page(app: &App, lang: Lang, request: &str, pend: &Pending) -> Response {
+fn consent_page(
+    app: &App,
+    lang: Lang,
+    request: &str,
+    pend: &Pending,
+    login: &str,
+    identity: &str,
+) -> Response {
     let scopes: Vec<&str> = requested_scopes(&pend.scope);
     let r = Html(ui::consent(
         lang,
         request,
         &pend.client_id,
         &scopes,
+        login,
+        identity,
         &app.0.cfg.branding,
     ))
     .into_response();
@@ -1578,7 +1598,20 @@ async fn authorize_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
             Some(a @ ("allow" | "deny")) => {
                 consent_answer(&app, &headers, lang, &key, &pend, a == "allow", now)
             }
-            None if p.len() <= 2 && p.contains_key("lang") => consent_page(&app, lang, req, &pend),
+            None if p.len() <= 2 && p.contains_key("lang") => {
+                let g = app.lock();
+                let user = session_of(&g.mem, &headers)
+                    .filter(|(_, s)| pend.consent_sid.as_deref() == Some(s.sid.as_str()))
+                    .and_then(|(_, s)| model_user(&g.mem, s.user_id));
+                let identity = user.map(|u| account_identity(&g.mem, u.id));
+                drop(g);
+                match identity {
+                    Some((login, identity)) => {
+                        consent_page(&app, lang, req, &pend, &login, &identity)
+                    }
+                    None => error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::Expired),
+                }
+            }
             _ => error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::InvalidRequest),
         };
     }
@@ -2147,7 +2180,8 @@ fn code_response(
                 passkey_challenge: None,
                 ..pend.clone()
             };
-            let page = consent_page(app, lang, &id, &p);
+            let (login, identity) = account_identity(tx.mem(), user.id);
+            let page = consent_page(app, lang, &id, &p, &login, &identity);
             tx.apply(Event::PendingNew {
                 key: key_of(&id),
                 p,
