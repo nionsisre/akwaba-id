@@ -105,7 +105,7 @@ button{min-height:48px;padding:0 21px;font:inherit;font-weight:600;border-radius
 .secondary{width:100%;display:flex;align-items:center;justify-content:center;gap:8px;background:transparent;\
 color:var(--ink);border:1px solid var(--line)}.secondary:hover{border-color:var(--ink)}\
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}\
-input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:0;border-color:var(--accent)}\
+input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:0;border-color:var(--accent);border-width:0}\
 footer{width:100%;max-width:25rem;display:flex;flex-direction:column;align-items:center;gap:13px;color:var(--muted);\
 font-size:.875rem;text-align:center}\
 .lang{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}\
