@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::i18n::{Lang, Txt};
+
 #[derive(Clone, Debug, Default)]
 pub struct Branding {
     /// Replaces "Akwaba ID" after the page's own title, and in the footer's
@@ -58,10 +60,69 @@ pub struct Branding {
     /// `/branding/background`; the built-in stylesheet never refers to it. An SVG may
     /// carry its own CSS animations: they play as a background image, with no script.
     pub background: Option<Asset>,
+    /// The deployment's own messages, by language: each built from the language's
+    /// built-in messages with `product_name` in place of "Akwaba ID", then with the
+    /// configured `texts` on top. A language with nothing to change has no entry, and
+    /// `txt` falls back to the built-in messages.
+    pub texts: HashMap<Lang, &'static Txt>,
+    /// Font files a deployment's `extra_css` can load with `@font-face`, by file name,
+    /// served at `/branding/fonts/{name}`: the pages allow fonts from this server only
+    /// (`font-src 'self'`), never a `data:` URL or another origin.
+    pub fonts: HashMap<String, Asset>,
+    /// A decorative layer of drifting, linked dots behind the card, drawn by this
+    /// server's own `particles.js` on a `<canvas>`; absent, no canvas and no script.
+    pub particles: Option<Particles>,
     /// A small icon next to "Continue to {app}" on the sign-in and consent pages,
     /// keyed by the OAuth `client_id`; an application with no entry here shows no
     /// icon, exactly as before this field existed. Served at `/branding/apps/{client_id}`.
     pub client_icons: HashMap<String, Asset>,
+}
+
+impl Branding {
+    /// The messages of `lang` for this deployment.
+    pub fn txt(&self, lang: Lang) -> &Txt {
+        self.texts.get(&lang).copied().unwrap_or_else(|| lang.txt())
+    }
+}
+
+/// See `Branding::particles`. Every field has a default, so `{}` is a valid choice;
+/// colors are checked with `color_acceptable` when the configuration is read.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Particles {
+    /// Dot colors, each dot drawing one at random.
+    pub colors: Vec<String>,
+    /// About `count` dots for every `area` thousand square CSS pixels of viewport (the
+    /// density rule of particles.js), 500 at most.
+    pub count: u32,
+    pub area: u32,
+    /// Largest dot radius, in CSS pixels (each dot draws a radius up to it).
+    pub size: f64,
+    /// Largest dot opacity, between 0 and 1.
+    pub opacity: f64,
+    /// Drift, in CSS pixels per frame.
+    pub speed: f64,
+    /// Dots closer than this, in CSS pixels, are joined by a line.
+    pub link_distance: f64,
+    pub link_color: String,
+    pub link_opacity: f64,
+    pub link_width: f64,
+}
+
+impl Default for Particles {
+    fn default() -> Self {
+        Particles {
+            colors: vec!["#9e9aad".to_owned()],
+            count: 80,
+            area: 800,
+            size: 3.0,
+            opacity: 0.5,
+            speed: 0.3,
+            link_distance: 150.0,
+            link_color: "#9e9aad".to_owned(),
+            link_opacity: 0.3,
+            link_width: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -179,5 +240,38 @@ mod tests {
         assert!(color_acceptable("rgb(81, 45, 168)"));
         assert!(!color_acceptable("red;}body{display:none"));
         assert!(!color_acceptable(""));
+    }
+}
+
+#[cfg(test)]
+mod texts_tests {
+    use super::*;
+
+    #[test]
+    fn txt_falls_back_to_the_built_in_messages() {
+        let mut fr = Lang::Fr.txt().clone();
+        fr.title = "Se connecter à l'application";
+        let b = Branding {
+            texts: HashMap::from([(Lang::Fr, &*Box::leak(Box::new(fr)))]),
+            ..Branding::default()
+        };
+        assert_eq!(b.txt(Lang::Fr).title, "Se connecter à l'application");
+        assert_eq!(b.txt(Lang::Fr).submit, Lang::Fr.txt().submit);
+        assert_eq!(b.txt(Lang::En).title, Lang::En.txt().title);
+    }
+
+    #[test]
+    fn every_message_has_a_name() {
+        let mut t = Lang::En.txt().clone();
+        for k in Txt::KEYS {
+            *t.field_mut(k).expect(k) = "x";
+        }
+        let mut n = 0;
+        t.each_mut(|v| {
+            assert_eq!(*v, "x");
+            n += 1;
+        });
+        assert_eq!(n, Txt::KEYS.len());
+        assert!(t.field_mut("nope").is_none());
     }
 }

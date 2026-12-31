@@ -148,6 +148,32 @@ struct FileBranding {
     /// See `server::branding::Branding::client_icons`, keyed by `client_id`.
     #[serde(default)]
     client_icons: std::collections::HashMap<String, FileClientIcon>,
+    /// Messages replaced, by language code (`fr`) then message name (`title`); see
+    /// `server::branding::Branding::texts`.
+    #[serde(default)]
+    texts: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// Font files by served name (`Brand-Regular.woff2`), each a `.woff2` or `.woff`
+    /// file's path; see `server::branding::Branding::fonts`.
+    #[serde(default)]
+    fonts: std::collections::HashMap<String, String>,
+    /// See `server::branding::Branding::particles`.
+    particles: Option<FileParticles>,
+}
+
+/// See `server::branding::Particles`; every field is optional.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileParticles {
+    colors: Option<Vec<String>>,
+    count: Option<u32>,
+    area: Option<u32>,
+    size: Option<f64>,
+    opacity: Option<f64>,
+    speed: Option<f64>,
+    link_distance: Option<f64>,
+    link_color: Option<String>,
+    link_opacity: Option<f64>,
+    link_width: Option<f64>,
 }
 
 /// `file` and `content_type` go together; `content_type` is `image/jpeg`, `image/png`,
@@ -593,6 +619,80 @@ or image/svg+xml"
             return Err("branding: logo_dark_file and logo_dark_content_type go together".into());
         }
     };
+    let mut fonts = std::collections::HashMap::with_capacity(f.fonts.len());
+    for (name, path) in &f.fonts {
+        let content_type = if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || name.starts_with('.')
+        {
+            return Err(format!(
+                "branding: fonts name {name:?} may only have letters, digits, '-', '_' and '.'"
+            ));
+        } else if name.ends_with(".woff2") {
+            "font/woff2"
+        } else if name.ends_with(".woff") {
+            "font/woff"
+        } else {
+            return Err(format!(
+                "branding: fonts name {name:?} must end in .woff2 or .woff"
+            ));
+        };
+        fonts.insert(
+            name.clone(),
+            Asset {
+                bytes: bytes(path)?,
+                content_type,
+            },
+        );
+    }
+    let particles = match f.particles {
+        None => None,
+        Some(p) => {
+            let d = branding::Particles::default();
+            let colors = p.colors.unwrap_or(d.colors);
+            let link_color = p.link_color.unwrap_or(d.link_color);
+            for c in colors.iter().chain([&link_color]) {
+                if !branding::color_acceptable(c) {
+                    return Err(format!(
+                        "branding: particles color {c:?} is not a CSS color"
+                    ));
+                }
+            }
+            if colors.is_empty() {
+                return Err("branding: particles colors is empty".into());
+            }
+            let out = branding::Particles {
+                colors,
+                count: p.count.unwrap_or(d.count).min(500),
+                area: p.area.unwrap_or(d.area).max(1),
+                size: p.size.unwrap_or(d.size),
+                opacity: p.opacity.unwrap_or(d.opacity),
+                speed: p.speed.unwrap_or(d.speed),
+                link_distance: p.link_distance.unwrap_or(d.link_distance),
+                link_color,
+                link_opacity: p.link_opacity.unwrap_or(d.link_opacity),
+                link_width: p.link_width.unwrap_or(d.link_width),
+            };
+            let finite_in = |v: f64, lo: f64, hi: f64| v.is_finite() && (lo..=hi).contains(&v);
+            if !(finite_in(out.size, 0.0, 100.0)
+                && finite_in(out.opacity, 0.0, 1.0)
+                && finite_in(out.speed, 0.0, 20.0)
+                && finite_in(out.link_distance, 0.0, 1000.0)
+                && finite_in(out.link_opacity, 0.0, 1.0)
+                && finite_in(out.link_width, 0.0, 20.0))
+            {
+                return Err(
+                    "branding: particles size (0 to 100), opacity (0 to 1), speed \
+(0 to 20), link_distance (0 to 1000), link_opacity (0 to 1) or link_width (0 to 20) \
+is out of range"
+                        .into(),
+                );
+            }
+            Some(out)
+        }
+    };
+    let texts = load_texts(f.product_name.as_deref(), &f.texts)?;
     let background = match (&f.background_file, f.background_content_type.as_deref()) {
         (None, None) => None,
         (Some(path), Some(ct)) => Some(Asset {
@@ -640,8 +740,61 @@ or image/svg+xml"
         footer_links: f.footer_links,
         hide_secured_by: f.hide_secured_by,
         background,
+        texts,
+        fonts,
+        particles,
         client_icons,
     })
+}
+
+/// `Branding::texts`: for every language, its built-in messages with `product` in
+/// place of "Akwaba ID", then `texts`'s own for that language on top. Only languages
+/// that end up differing from the built-in messages get an entry. The messages are
+/// read once at startup and live as long as the server, hence `Box::leak`.
+fn load_texts(
+    product: Option<&str>,
+    texts: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+) -> Result<std::collections::HashMap<server::i18n::Lang, &'static server::i18n::Txt>, String> {
+    use server::i18n::{Lang, Txt};
+    for code in texts.keys() {
+        if Lang::from_code(code).is_none_or(|l| l.code() != code) {
+            let all: Vec<&str> = Lang::ALL.iter().map(|l| l.code()).collect();
+            return Err(format!(
+                "branding: texts language {code:?} is not one of {}",
+                all.join(", ")
+            ));
+        }
+    }
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let mut out = std::collections::HashMap::new();
+    for lang in Lang::ALL {
+        let own = texts.get(lang.code());
+        if product.is_none() && own.is_none() {
+            continue;
+        }
+        let mut t: Txt = lang.txt().clone();
+        if let Some(p) = product {
+            t.each_mut(|v| {
+                if v.contains("Akwaba ID") {
+                    *v = leak(v.replace("Akwaba ID", p));
+                }
+            });
+        }
+        for (key, value) in own.into_iter().flatten() {
+            match t.field_mut(key) {
+                Some(v) => *v = leak(value.clone()),
+                None => {
+                    return Err(format!(
+                        "branding: texts.{}.{key} is not a message name (see Txt in \
+crates/server/src/i18n.rs)",
+                        lang.code()
+                    ));
+                }
+            }
+        }
+        out.insert(lang, &*Box::leak(Box::new(t)));
+    }
+    Ok(out)
 }
 
 fn load(path: &str) -> Result<(App, String), String> {
@@ -1168,5 +1321,45 @@ async fn main() {
     if let Err(e) = run().await {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use server::i18n::Lang;
+    use std::collections::HashMap;
+
+    #[test]
+    fn texts_take_the_product_name_then_the_configured_messages() {
+        let texts = HashMap::from([(
+            "fr".to_owned(),
+            HashMap::from([(
+                "title".to_owned(),
+                "Se connecter à l'application".to_owned(),
+            )]),
+        )]);
+        let t = load_texts(Some("Comptes Exemple"), &texts).unwrap();
+        assert_eq!(t[&Lang::Fr].title, "Se connecter à l'application");
+        assert!(t[&Lang::Fr].secured_by.contains("Comptes Exemple"));
+        assert!(t[&Lang::En].mail_reset_body.ends_with("Comptes Exemple"));
+        assert!(!t[&Lang::De].signout_question.contains("Akwaba ID"));
+        assert_eq!(
+            t.len(),
+            Lang::ALL.len(),
+            "a product name changes every language"
+        );
+        assert!(load_texts(None, &HashMap::new()).unwrap().is_empty());
+        let bad = HashMap::from([(
+            "fr".to_owned(),
+            HashMap::from([("nope".to_owned(), String::new())]),
+        )]);
+        assert!(
+            load_texts(None, &bad)
+                .unwrap_err()
+                .contains("texts.fr.nope")
+        );
+        let bad = HashMap::from([("fr-CA".to_owned(), HashMap::new())]);
+        assert!(load_texts(None, &bad).is_err());
     }
 }

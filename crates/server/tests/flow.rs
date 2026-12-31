@@ -1937,6 +1937,18 @@ async fn pages_follow_the_language_and_the_switch_changes_nothing_else() {
     assert!(js.body.contains("form.lang-switch"));
     let bg = get(&t, "/branding/background").await;
     assert_eq!(bg.status, StatusCode::NOT_FOUND, "no background configured");
+    let pj = get(&t, "/particles.js").await;
+    assert_eq!(pj.status, StatusCode::OK);
+    assert!(pj.body.contains("canvas.particles"));
+    let font = get(&t, "/branding/fonts/Brand.woff2").await;
+    assert_eq!(font.status, StatusCode::NOT_FOUND, "no font configured");
+    let csp = en.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(
+        csp.contains("font-src 'self'") && !csp.contains("data:"),
+        "{csp}"
+    );
     assert!(
         en.body
             .contains("<script src=\"passkey.js\" defer></script>")

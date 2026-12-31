@@ -295,7 +295,10 @@ accent. `branding` replaces any of that, on every page this server renders:
   "footer_links": [["Privacy", "https://example.com/privacy"], ["Terms", "https://example.com/terms"]],
   "hide_secured_by": false,
   "background_file": "/etc/akwaba-id/background.svg",
-  "background_content_type": "image/svg+xml"
+  "background_content_type": "image/svg+xml",
+  "fonts": {"Brand-Regular.woff2": "/etc/akwaba-id/fonts/Brand-Regular.woff2"},
+  "texts": {"fr": {"title": "Se connecter à Acme"}, "en": {"consent_deny": "Cancel"}},
+  "particles": {"colors": ["#512da8", "#ffb300"], "count": 80, "link_color": "#bbbbbb"}
 }
 ```
 
@@ -329,6 +332,25 @@ accent. `branding` replaces any of that, on every page this server renders:
   `/branding/background` and used only where `extra_css_file` names it, for instance
   `body{background:url(branding/background) bottom/100% auto no-repeat}`. An SVG may
   animate itself with its own CSS: it plays as a background image, with no script.
+- `fonts` maps a file name (letters, digits, `-`, `_`, `.`, ending in `.woff2` or
+  `.woff`) to its path; it is served at `/branding/fonts/{name}` for `extra_css_file`'s
+  `@font-face` rules, for instance `src:url(branding/fonts/Brand-Regular.woff2)`. The
+  pages allow fonts from this server only (`font-src 'self'`): a `data:` URL or a font
+  from another origin is refused by the browser.
+- `texts` replaces messages, by language code and message name (the fields of `Txt` in
+  `crates/server/src/i18n.rs`, `title`, `login`, `consent_title`, the mails' subjects
+  and bodies...). `run` refuses an unknown language or message name. With
+  `product_name` set, every message that names "Akwaba ID" names the product instead,
+  mails included; `texts` then applies on top, for instance where the sentence needs
+  rewording around the new name.
+- `particles` adds a decorative layer of drifting dots, joined by a line when close,
+  behind the card on every page, drawn by this server's own `particles.js` on a
+  `<canvas>` (hidden from assistive technologies, no pointer events, one still frame
+  when reduced motion is asked for). Every field is optional: `colors` (dots pick one
+  at random), `count` and `area` (about `count` dots per `area` thousand square
+  pixels, 500 at most), `size` (largest radius), `opacity`, `speed`,
+  `link_distance`, `link_color`, `link_opacity`, `link_width`. Without `particles`,
+  pages have no canvas and load no such script.
 - The language switch is a list, with a button that `lang-select.js` (served by this
   server) hides, so that picking a language applies it at once; with scripts blocked,
   the button stays and works the same.

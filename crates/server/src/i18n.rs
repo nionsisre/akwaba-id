@@ -5,7 +5,7 @@
 //! English; the sign-in form carries the choice and offers a switch.
 
 /// A supported language.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lang {
     En,
     Fr,
@@ -22,6 +22,7 @@ pub enum Lang {
 }
 
 /// Messages of the pages, in one language.
+#[derive(Clone, Debug)]
 pub struct Txt {
     /// Title of the sign-in page.
     pub title: &'static str,
@@ -122,6 +123,178 @@ pub struct Txt {
     pub otp_submit: &'static str,
     pub otp_wrong: &'static str,
     pub otp_recovery: &'static str,
+}
+
+impl Txt {
+    /// The name of every message, as `branding.texts` spells it.
+    pub const KEYS: [&'static str; 75] = [
+        "title",
+        "submit",
+        "continue_to",
+        "continue_button",
+        "login",
+        "password",
+        "login_placeholder",
+        "password_placeholder",
+        "incorrect",
+        "language",
+        "change",
+        "error_title",
+        "invalid_request",
+        "repeated",
+        "unknown_app",
+        "denied",
+        "saml_continue",
+        "bad_redirect",
+        "unavailable",
+        "expired",
+        "too_many",
+        "secured_by",
+        "signout_title",
+        "signout_question",
+        "signout_button",
+        "signed_out_title",
+        "signed_out_text",
+        "or",
+        "passkey_button",
+        "passkey_failed",
+        "provider_button",
+        "not_linked",
+        "not_allowed",
+        "upstream_failed",
+        "throttled",
+        "consent_title",
+        "consent_question",
+        "connected_as",
+        "account_label",
+        "scopes_heading",
+        "scope_openid",
+        "scope_profile",
+        "scope_email",
+        "scope_offline",
+        "scope_other",
+        "consent_allow",
+        "consent_deny",
+        "consent_note",
+        "forgot",
+        "reset_title",
+        "reset_intro",
+        "reset_send",
+        "reset_sent",
+        "new_password",
+        "confirm_password",
+        "password_rules",
+        "reset_submit",
+        "mismatch",
+        "weak",
+        "reset_done",
+        "link_invalid",
+        "verify_title",
+        "verify_text",
+        "verify_button",
+        "verified",
+        "mail_verify_subject",
+        "mail_verify_body",
+        "mail_reset_subject",
+        "mail_reset_body",
+        "otp_title",
+        "otp_text",
+        "otp_label",
+        "otp_submit",
+        "otp_wrong",
+        "otp_recovery",
+    ];
+
+    /// The message named `key`, to replace; `None` for a name that is not one.
+    pub fn field_mut(&mut self, key: &str) -> Option<&mut &'static str> {
+        Some(match key {
+            "title" => &mut self.title,
+            "submit" => &mut self.submit,
+            "continue_to" => &mut self.continue_to,
+            "continue_button" => &mut self.continue_button,
+            "login" => &mut self.login,
+            "password" => &mut self.password,
+            "login_placeholder" => &mut self.login_placeholder,
+            "password_placeholder" => &mut self.password_placeholder,
+            "incorrect" => &mut self.incorrect,
+            "language" => &mut self.language,
+            "change" => &mut self.change,
+            "error_title" => &mut self.error_title,
+            "invalid_request" => &mut self.invalid_request,
+            "repeated" => &mut self.repeated,
+            "unknown_app" => &mut self.unknown_app,
+            "denied" => &mut self.denied,
+            "saml_continue" => &mut self.saml_continue,
+            "bad_redirect" => &mut self.bad_redirect,
+            "unavailable" => &mut self.unavailable,
+            "expired" => &mut self.expired,
+            "too_many" => &mut self.too_many,
+            "secured_by" => &mut self.secured_by,
+            "signout_title" => &mut self.signout_title,
+            "signout_question" => &mut self.signout_question,
+            "signout_button" => &mut self.signout_button,
+            "signed_out_title" => &mut self.signed_out_title,
+            "signed_out_text" => &mut self.signed_out_text,
+            "or" => &mut self.or,
+            "passkey_button" => &mut self.passkey_button,
+            "passkey_failed" => &mut self.passkey_failed,
+            "provider_button" => &mut self.provider_button,
+            "not_linked" => &mut self.not_linked,
+            "not_allowed" => &mut self.not_allowed,
+            "upstream_failed" => &mut self.upstream_failed,
+            "throttled" => &mut self.throttled,
+            "consent_title" => &mut self.consent_title,
+            "consent_question" => &mut self.consent_question,
+            "connected_as" => &mut self.connected_as,
+            "account_label" => &mut self.account_label,
+            "scopes_heading" => &mut self.scopes_heading,
+            "scope_openid" => &mut self.scope_openid,
+            "scope_profile" => &mut self.scope_profile,
+            "scope_email" => &mut self.scope_email,
+            "scope_offline" => &mut self.scope_offline,
+            "scope_other" => &mut self.scope_other,
+            "consent_allow" => &mut self.consent_allow,
+            "consent_deny" => &mut self.consent_deny,
+            "consent_note" => &mut self.consent_note,
+            "forgot" => &mut self.forgot,
+            "reset_title" => &mut self.reset_title,
+            "reset_intro" => &mut self.reset_intro,
+            "reset_send" => &mut self.reset_send,
+            "reset_sent" => &mut self.reset_sent,
+            "new_password" => &mut self.new_password,
+            "confirm_password" => &mut self.confirm_password,
+            "password_rules" => &mut self.password_rules,
+            "reset_submit" => &mut self.reset_submit,
+            "mismatch" => &mut self.mismatch,
+            "weak" => &mut self.weak,
+            "reset_done" => &mut self.reset_done,
+            "link_invalid" => &mut self.link_invalid,
+            "verify_title" => &mut self.verify_title,
+            "verify_text" => &mut self.verify_text,
+            "verify_button" => &mut self.verify_button,
+            "verified" => &mut self.verified,
+            "mail_verify_subject" => &mut self.mail_verify_subject,
+            "mail_verify_body" => &mut self.mail_verify_body,
+            "mail_reset_subject" => &mut self.mail_reset_subject,
+            "mail_reset_body" => &mut self.mail_reset_body,
+            "otp_title" => &mut self.otp_title,
+            "otp_text" => &mut self.otp_text,
+            "otp_label" => &mut self.otp_label,
+            "otp_submit" => &mut self.otp_submit,
+            "otp_wrong" => &mut self.otp_wrong,
+            "otp_recovery" => &mut self.otp_recovery,
+            _ => return None,
+        })
+    }
+
+    /// Every message, to rewrite them all (the product name, for instance).
+    pub fn each_mut(&mut self, mut f: impl FnMut(&mut &'static str)) {
+        for k in Self::KEYS {
+            if let Some(v) = self.field_mut(k) {
+                f(v);
+            }
+        }
+    }
 }
 
 /// An error shown on a page.

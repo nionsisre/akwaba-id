@@ -16,9 +16,20 @@ new major version.
 - `branding.background_file`/`branding.background_content_type`: an image served at
   `/branding/background` for a deployment's `extra_css` to use as the page background
   (an SVG may animate itself, with no script).
+- `branding.fonts`: font files served at `/branding/fonts/{name}` for `extra_css`'s
+  `@font-face` rules.
+- `branding.texts`: a deployment's own messages, by language and message name.
+- `branding.particles`: an optional decorative layer of drifting, linked dots behind
+  the card, drawn by this server's own script on a canvas.
 
 ### Changed
 
+- The pages allow fonts from this server (`font-src 'self'`); before, every font was
+  refused, `extra_css`'s `@font-face` rules included.
+- With `branding.product_name` set, every message naming "Akwaba ID" names the product
+  instead (sign-out question, mails), not the footer's "secured by" line alone.
+- Every page allows this server's own scripts (`script-src 'self'`), for the language
+  switch and the optional particles.
 - The language switch is the list alone, named by its `aria-label`: a small script
   from this server (`lang-select.js`) hides its button and applies the language as
   soon as it is picked. With scripts blocked, the button stays and works as before.

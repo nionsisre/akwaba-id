@@ -117,6 +117,8 @@ font:inherit;font-size:inherit;text-decoration:underline;cursor:pointer}\
 .sec{margin:0;display:inline-flex;align-items:center;gap:5px}.sec .ico{width:.8125em;height:.8125em}\
 .sec a{color:inherit}\
 .footer-links{margin:0;display:flex;flex-wrap:wrap;gap:13px}\
+.particles{position:fixed;inset:0;z-index:0;width:100%;height:100%;pointer-events:none}\
+.particles~main{position:relative;z-index:1}\
 .footer-links a{color:inherit;text-decoration:none}.footer-links a:hover{text-decoration:underline}\
 @media (max-width:30rem){body{justify-content:flex-start;padding-block-start:21px}main{padding:21px;box-shadow:none}}\
 @media (forced-colors:active){.primary,.secondary,.lang-switch button{border:1px solid ButtonText}.alert{border:1px solid CanvasText}}\
@@ -186,6 +188,18 @@ fn page(lang: Lang, title: &str, main: &str, branding: &Branding, two_panel: boo
     } else {
         ("<main>", logo.as_str(), String::new())
     };
+    // The decorative particles, when configured: a canvas before the card, which the
+    // stylesheet keeps under it, and this server's own script that draws on it.
+    let (particles_canvas, particles_script) = match &branding.particles {
+        Some(p) => (
+            format!(
+                "<canvas class=\"particles\" aria-hidden=\"true\" data-particles=\"{}\"></canvas>",
+                html_escape(&serde_json::to_string(p).unwrap_or_default())
+            ),
+            "<script src=\"particles.js\" defer></script>",
+        ),
+        None => (String::new(), ""),
+    };
     format!(
         "<!DOCTYPE html><html lang=\"{tag}\" dir=\"{dir}\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -193,7 +207,8 @@ fn page(lang: Lang, title: &str, main: &str, branding: &Branding, two_panel: boo
 <title>{title} | {product}</title>\
 <link rel=\"icon\" href=\"favicon.ico\" sizes=\"48x48\"><link rel=\"icon\" href=\"icon.svg\" type=\"image/svg+xml\">\
 <link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\"><style>{STYLE}{accent_css}{extra_css}</style></head>\
-<body>{main_open}<div class=\"content\">{logo_slot}{main}</div>{side_div}</main></body></html>",
+<body>{particles_canvas}{main_open}<div class=\"content\">{logo_slot}{main}</div>{side_div}</main>\
+{particles_script}</body></html>",
         tag = lang.tag(),
         dir = if lang.rtl() { "rtl" } else { "ltr" },
         title = html_escape(title),
@@ -218,11 +233,16 @@ pub enum Failed<'a> {
 
 /// One button per external provider, each its own form (the request and the
 /// language go with it).
-fn external_buttons(lang: Lang, r: &str, providers: &[(String, String)]) -> String {
+fn external_buttons(
+    lang: Lang,
+    r: &str,
+    providers: &[(String, String)],
+    branding: &Branding,
+) -> String {
     if providers.is_empty() {
         return String::new();
     }
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let buttons: String = providers
         .iter()
         .map(|(name, label)| {
@@ -255,7 +275,7 @@ pub fn login(
     providers: &[(String, String)],
     branding: &Branding,
 ) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let r = html_escape(request);
     let forgot = if reset {
         format!(
@@ -357,7 +377,7 @@ autocomplete=\"current-password\" required{invalid}{focus_pw}></div></div>{forgo
         user_ico = icon(ICON_USER),
         lock_ico = icon(ICON_LOCK),
         arrow = icon(ICON_ARROW_RIGHT),
-        external = external_buttons(lang, &r, providers),
+        external = external_buttons(lang, &r, providers, branding),
     );
     main.push_str(&card_footer(lang, t, &r, branding));
     page(lang, t.title, &main, branding, true)
@@ -422,7 +442,7 @@ fn card_footer(lang: Lang, t: &Txt, request: &str, branding: &Branding) -> Strin
 /// Logout confirmation, shown when the request does not prove which session it ends
 /// (no valid `id_token_hint`): a cross-site page cannot sign someone out unasked.
 pub fn signout_confirm(lang: Lang, hidden: &[(&str, &str)], branding: &Branding) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let fields: String = hidden
         .iter()
         .map(|(k, v)| {
@@ -457,7 +477,7 @@ pub fn consent(
     identity: &str,
     branding: &Branding,
 ) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let product = branding.product_name.as_deref().unwrap_or("Akwaba ID");
     let app = format!(
         "{}<bdi class=\"app-name\">{}</bdi>",
@@ -549,7 +569,7 @@ pub fn notice(lang: Lang, title: &str, text: &str, branding: &Branding) -> Strin
 
 /// The second step of sign-in: the authenticator app's code, or a recovery code.
 pub fn second_factor(lang: Lang, request: &str, wrong: bool, branding: &Branding) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let (err, invalid) = if wrong {
         (
             alert(t.otp_wrong),
@@ -578,7 +598,7 @@ autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"ltr\" max
 /// Ask for a reset link. `sent`: the request was taken (whether or not an account
 /// matched: the page is the same either way).
 pub fn reset_request(lang: Lang, sent: bool, branding: &Branding) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     if sent {
         return notice(lang, t.reset_title, t.reset_sent, branding);
     }
@@ -600,7 +620,7 @@ autocapitalize=\"none\" autocorrect=\"off\" spellcheck=\"false\" dir=\"auto\" re
 
 /// Choose the new password, with the link's token. `error`: why the last try failed.
 pub fn reset_new(lang: Lang, token: &str, error: Option<&str>, branding: &Branding) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let (err, invalid) = match error {
         Some(e) => (alert(e), " aria-invalid=\"true\" aria-describedby=\"err\""),
         None => (String::new(), ""),
@@ -632,7 +652,7 @@ autocomplete=\"new-password\" minlength=\"12\" required{invalid}></div></div>\
 /// Confirm an address: a button, so that a mail scanner following the link changes
 /// nothing.
 pub fn verify_confirm(lang: Lang, token: &str, email: &str, branding: &Branding) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let main = format!(
         "<h1>{title}</h1><p class=\"sub\">{text}</p><p><bdi dir=\"ltr\"><strong>{email}</strong></bdi></p>\
 <form method=\"post\" action=\"verify-email\">{tok}{lang}\
@@ -649,7 +669,7 @@ pub fn verify_confirm(lang: Lang, token: &str, email: &str, branding: &Branding)
 
 /// After logout, when the application gave no address to return to.
 pub fn signed_out(lang: Lang, branding: &Branding) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let main = format!(
         "<h1>{}</h1><p class=\"sub\">{}</p>",
         html_escape(t.signed_out_title),
@@ -660,7 +680,7 @@ pub fn signed_out(lang: Lang, branding: &Branding) -> String {
 
 /// An error page: the request cannot go on, the person is told what to do.
 pub fn error(lang: Lang, m: Msg, branding: &Branding) -> String {
-    let t = lang.txt();
+    let t = branding.txt(lang);
     let main = format!(
         "<h1>{}</h1><p class=\"alert\" role=\"alert\">{}<span>{}</span></p>",
         html_escape(t.error_title),
@@ -809,6 +829,23 @@ target=\"_blank\" rel=\"noopener\">CGU</a></p>"
         };
         let p = login(Lang::Fr, "r", "app", None, None, false, &[], &hidden);
         assert!(!p.contains("<p class=\"sec\">") && p.contains("class=\"footer-links\""));
+    }
+
+    #[test]
+    fn particles_only_when_configured() {
+        let plain = Branding::default();
+        let p = login(Lang::En, "r", "app", None, None, false, &[], &plain);
+        assert!(!p.contains("canvas") && !p.contains("particles.js"));
+        let b = Branding {
+            particles: Some(crate::branding::Particles::default()),
+            ..Branding::default()
+        };
+        let p = login(Lang::En, "r", "app", None, None, false, &[], &b);
+        assert!(p.contains(
+            "<canvas class=\"particles\" aria-hidden=\"true\" data-particles=\"{&quot;colors&quot;:"
+        ));
+        assert!(p.contains("<script src=\"particles.js\" defer></script></body>"));
+        assert!(p.find("<canvas").unwrap() < p.find("<main").unwrap());
     }
 
     #[test]

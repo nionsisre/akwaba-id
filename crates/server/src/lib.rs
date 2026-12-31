@@ -927,6 +927,33 @@ pub fn router(app: App) -> Router {
             }),
         )
         .route(
+            "/branding/fonts/{name}",
+            get(
+                |State(app): State<App>,
+                 axum::extract::Path(name): axum::extract::Path<String>| async move {
+                    match app.0.cfg.branding.fonts.get(&name) {
+                        Some(a) => asset_owned(a.content_type, a.bytes.as_ref()),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/particles.js",
+            get(|| async {
+                let mut r = include_bytes!("../assets/particles.js")
+                    .as_slice()
+                    .into_response();
+                let h = r.headers_mut();
+                h.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/javascript; charset=utf-8"),
+                );
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                r
+            }),
+        )
+        .route(
             "/lang-select.js",
             get(|| async {
                 let mut r = include_bytes!("../assets/lang-select.js")
@@ -1220,7 +1247,8 @@ async fn security_headers(mut r: Response) -> Response {
     set(
         h,
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'",
     );
     r
 }
@@ -1350,7 +1378,7 @@ fn with_form_csp(r: Response, script: &str, redirect_uri: &str) -> Response {
 /// `with_form_csp` with the `form-action` sources given (space separated).
 fn with_form_csp_targets(mut r: Response, script: &str, target: &str) -> Response {
     let csp = format!(
-        "default-src 'none'; {script}style-src 'unsafe-inline'; img-src 'self'; \
+        "default-src 'none'; {script}style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; \
          form-action 'self' {target}; frame-ancestors 'none'; base-uri 'none'"
     );
     if let Ok(v) = HeaderValue::from_str(&csp) {
@@ -2561,7 +2589,7 @@ fn saml_respond(
         &sp.acs_url,
         &STANDARD.encode(xml),
         sp_req.relay_state.as_deref(),
-        lang.txt().saml_continue,
+        app.0.cfg.branding.txt(lang).saml_continue,
     );
     with_form_csp_targets(
         Html(page).into_response(),
@@ -4984,14 +5012,14 @@ fn mail_link(app: &App, tx: &mut Tx, lang: Lang, uid: u64, email: &str, purpose:
         Purpose::ResetPassword => (
             RESET_TTL,
             "reset/new",
-            lang.txt().mail_reset_subject,
-            lang.txt().mail_reset_body,
+            app.0.cfg.branding.txt(lang).mail_reset_subject,
+            app.0.cfg.branding.txt(lang).mail_reset_body,
         ),
         Purpose::VerifyEmail => (
             VERIFY_TTL,
             "verify-email",
-            lang.txt().mail_verify_subject,
-            lang.txt().mail_verify_body,
+            app.0.cfg.branding.txt(lang).mail_verify_subject,
+            app.0.cfg.branding.txt(lang).mail_verify_body,
         ),
     };
     tx.apply(Event::MailTokenNew {
@@ -5100,7 +5128,7 @@ async fn reset_new_post(State(app): State<App>, headers: HeaderMap, body: Bytes)
     if mail_token(&app.lock().mem, &t, Purpose::ResetPassword, app.now()).is_none() {
         return error_page(&app, StatusCode::BAD_REQUEST, lang, Msg::LinkInvalid);
     }
-    let txt = lang.txt();
+    let txt = app.0.cfg.branding.txt(lang);
     let retry = |e: &str| {
         (
             StatusCode::BAD_REQUEST,
@@ -5192,7 +5220,7 @@ async fn verify_post(State(app): State<App>, headers: HeaderMap, body: Bytes) ->
         user_id: tok.user_id,
         email: tok.email,
     });
-    let txt = lang.txt();
+    let txt = app.0.cfg.branding.txt(lang);
     tx.finish(
         Html(ui::notice(
             lang,
