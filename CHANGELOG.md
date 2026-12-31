@@ -8,7 +8,7 @@ new major version.
 
 ## [Unreleased]
 
-## [Unreleased]
+## [1.7.0] - 2026-12-31
 
 ### Added
 
