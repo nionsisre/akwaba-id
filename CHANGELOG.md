@@ -8,6 +8,23 @@ new major version.
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Added
+
+- `branding.hide_secured_by`: leaves the footer's "secured by {product}" line out.
+- `branding.background_file`/`branding.background_content_type`: an image served at
+  `/branding/background` for a deployment's `extra_css` to use as the page background
+  (an SVG may animate itself, with no script).
+
+### Changed
+
+- The language switch is the list alone, named by its `aria-label`: a small script
+  from this server (`lang-select.js`) hides its button and applies the language as
+  soon as it is picked. With scripts blocked, the button stays and works as before.
+- `footer_links` form their own group in the card's footer, after the "secured by"
+  line, instead of following it on the same line.
+
 ## [1.6.0] - 2026-12-30
 
 ### Added

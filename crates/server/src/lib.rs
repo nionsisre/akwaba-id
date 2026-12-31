@@ -918,6 +918,30 @@ pub fn router(app: App) -> Router {
             }),
         )
         .route(
+            "/branding/background",
+            get(|State(app): State<App>| async move {
+                match &app.0.cfg.branding.background {
+                    Some(a) => asset_owned(a.content_type, a.bytes.as_ref()),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/lang-select.js",
+            get(|| async {
+                let mut r = include_bytes!("../assets/lang-select.js")
+                    .as_slice()
+                    .into_response();
+                let h = r.headers_mut();
+                h.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/javascript; charset=utf-8"),
+                );
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                r
+            }),
+        )
+        .route(
             "/branding/logo-light",
             get(|State(app): State<App>| async move {
                 match &app.0.cfg.branding.logo_light {
@@ -1371,7 +1395,7 @@ fn consent_page(
         &app.0.cfg.branding,
     ))
     .into_response();
-    with_form_csp(r, "", &pend.redirect_uri)
+    with_form_csp(r, "script-src 'self'; ", &pend.redirect_uri)
 }
 
 /// The distinct scopes of a request, in order, `openid` first.

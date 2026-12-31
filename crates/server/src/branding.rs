@@ -47,8 +47,17 @@ pub struct Branding {
     pub favicon_ico: Option<Asset>,
     pub icon_svg: Option<Arc<str>>,
     pub apple_touch_icon: Option<Asset>,
-    /// Extra links next to "secured by Akwaba ID" in the footer (label, address).
+    /// Extra links in the card's footer (label, address), grouped apart from the
+    /// "secured by Akwaba ID" line.
     pub footer_links: Vec<(String, String)>,
+    /// Leaves out the footer's "secured by {product}" line, for a deployment whose own
+    /// legal links (`footer_links`) are all it wants there.
+    pub hide_secured_by: bool,
+    /// An image a deployment's `extra_css` can use as the page background (for
+    /// instance `body{background:url(branding/background) center/cover}`), served at
+    /// `/branding/background`; the built-in stylesheet never refers to it. An SVG may
+    /// carry its own CSS animations: they play as a background image, with no script.
+    pub background: Option<Asset>,
     /// A small icon next to "Continue to {app}" on the sign-in and consent pages,
     /// keyed by the OAuth `client_id`; an application with no entry here shows no
     /// icon, exactly as before this field existed. Served at `/branding/apps/{client_id}`.

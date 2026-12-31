@@ -134,9 +134,17 @@ struct FileBranding {
     favicon_ico_file: Option<String>,
     icon_svg_file: Option<String>,
     apple_touch_icon_file: Option<String>,
-    /// Extra links next to "secured by Akwaba ID" in the footer (label, address).
+    /// Extra links in the card's footer (label, address).
     #[serde(default)]
     footer_links: Vec<(String, String)>,
+    /// See `server::branding::Branding::hide_secured_by`.
+    #[serde(default)]
+    hide_secured_by: bool,
+    /// `background_file` and `background_content_type` go together, or not at all;
+    /// `image/jpeg`, `image/png`, `image/webp` or `image/svg+xml`. See
+    /// `server::branding::Branding::background`.
+    background_file: Option<String>,
+    background_content_type: Option<String>,
     /// See `server::branding::Branding::client_icons`, keyed by `client_id`.
     #[serde(default)]
     client_icons: std::collections::HashMap<String, FileClientIcon>,
@@ -585,6 +593,16 @@ or image/svg+xml"
             return Err("branding: logo_dark_file and logo_dark_content_type go together".into());
         }
     };
+    let background = match (&f.background_file, f.background_content_type.as_deref()) {
+        (None, None) => None,
+        (Some(path), Some(ct)) => Some(Asset {
+            bytes: bytes(path)?,
+            content_type: image_content_type("background_content_type", ct)?,
+        }),
+        _ => {
+            return Err("branding: background_file and background_content_type go together".into());
+        }
+    };
     Ok(Branding {
         product_name: f.product_name,
         logo_svg: f.logo_svg_file.as_deref().map(text).transpose()?,
@@ -620,6 +638,8 @@ or image/svg+xml"
             })
             .transpose()?,
         footer_links: f.footer_links,
+        hide_secured_by: f.hide_secured_by,
+        background,
         client_icons,
     })
 }

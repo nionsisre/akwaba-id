@@ -292,7 +292,10 @@ accent. `branding` replaces any of that, on every page this server renders:
   "favicon_ico_file": "/etc/akwaba-id/favicon.ico",
   "icon_svg_file": "/etc/akwaba-id/icon.svg",
   "apple_touch_icon_file": "/etc/akwaba-id/apple-touch-icon.png",
-  "footer_links": [["Privacy", "https://example.com/privacy"], ["Terms", "https://example.com/terms"]]
+  "footer_links": [["Privacy", "https://example.com/privacy"], ["Terms", "https://example.com/terms"]],
+  "hide_secured_by": false,
+  "background_file": "/etc/akwaba-id/background.svg",
+  "background_content_type": "image/svg+xml"
 }
 ```
 
@@ -316,9 +319,19 @@ accent. `branding` replaces any of that, on every page this server renders:
   anything a fixed `accent`/`side_panel` pair cannot express (a page background, a
   decorative shape, an `@font-face`). It is not validated the way `accent` is — a
   deployment names its own file, not attacker input — so a mistake here can break a
-  page's layout; there is no script either way (the policy forbids them on every page
-  this server renders), so this stays CSS only.
-- `footer_links` are plain label/address pairs, shown next to "secured by Akwaba ID".
+  page's layout. It stays CSS only: the pages' policy allows no script but this
+  server's own (`script-src 'self'`).
+- `footer_links` are plain label/address pairs, grouped at the end of the card's
+  footer, after the "secured by Akwaba ID" line; `hide_secured_by` leaves that line
+  out.
+- `background_file` and `background_content_type` (`image/jpeg`, `image/png`,
+  `image/webp` or `image/svg+xml`) go together, or not at all. The image is served at
+  `/branding/background` and used only where `extra_css_file` names it, for instance
+  `body{background:url(branding/background) bottom/100% auto no-repeat}`. An SVG may
+  animate itself with its own CSS: it plays as a background image, with no script.
+- The language switch is a list, with a button that `lang-select.js` (served by this
+  server) hides, so that picking a language applies it at once; with scripts blocked,
+  the button stays and works the same.
 
 ## Directories (LDAP, Active Directory)
 

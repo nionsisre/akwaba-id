@@ -116,6 +116,8 @@ font:inherit;font-size:inherit;color:inherit;cursor:pointer}\
 font:inherit;font-size:inherit;text-decoration:underline;cursor:pointer}\
 .sec{margin:0;display:inline-flex;align-items:center;gap:5px}.sec .ico{width:.8125em;height:.8125em}\
 .sec a{color:inherit}\
+.footer-links{margin:0;display:flex;flex-wrap:wrap;gap:13px}\
+.footer-links a{color:inherit;text-decoration:none}.footer-links a:hover{text-decoration:underline}\
 @media (max-width:30rem){body{justify-content:flex-start;padding-block-start:21px}main{padding:21px;box-shadow:none}}\
 @media (forced-colors:active){.primary,.secondary,.lang-switch button{border:1px solid ButtonText}.alert{border:1px solid CanvasText}}\
 @media print{.card-footer{display:none}main{box-shadow:none}}\
@@ -361,8 +363,11 @@ autocomplete=\"current-password\" required{invalid}{focus_pw}></div></div>{forgo
     page(lang, t.title, &main, branding, true)
 }
 
-/// The language switch, plus "secured by {product}" and any `footer_links`, shared by
-/// every page: no script, so a plain visible submit button next to the `<select>`.
+/// The language switch, plus "secured by {product}" (unless `hide_secured_by`) and any
+/// `footer_links` in a group of their own, shared by every page. The switch is a
+/// `<select>` named by its `aria-label` and a submit button; `lang-select.js`, when it
+/// runs, hides the button and submits on change instead, so without scripts the form
+/// still works exactly as before.
 fn card_footer(lang: Lang, t: &Txt, request: &str, branding: &Branding) -> String {
     let product = branding.product_name.as_deref().unwrap_or("Akwaba ID");
     let options: String = Lang::ALL
@@ -382,23 +387,35 @@ fn card_footer(lang: Lang, t: &Txt, request: &str, branding: &Branding) -> Strin
         .iter()
         .map(|(label, url)| {
             format!(
-                " <a href=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
+                "<a href=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
                 html_escape(url),
                 html_escape(label)
             )
         })
         .collect();
+    let sec = if branding.hide_secured_by {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"sec\">{lock}{sec}</p>",
+            lock = icon(ICON_LOCK),
+            sec = html_escape(t.secured_by).replace("Akwaba ID", &html_escape(product)),
+        )
+    };
+    let links = if extra_links.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"footer-links\">{extra_links}</p>")
+    };
     format!(
         "<div class=\"card-footer\">\
 <form class=\"lang-switch\" method=\"post\" action=\"authorize\"><input type=\"hidden\" name=\"request\" value=\"{r}\">\
-<label for=\"lang\">{label}</label><select id=\"lang\" name=\"lang\">{options}</select>\
+<select id=\"lang\" name=\"lang\" aria-label=\"{label}\">{options}</select>\
 <button type=\"submit\">{change}</button></form>\
-<p class=\"sec\">{lock}{sec}{extra_links}</p></div>",
+{sec}{links}</div><script src=\"lang-select.js\" defer></script>",
         r = html_escape(request),
         label = html_escape(t.language),
         change = html_escape(t.change),
-        lock = icon(ICON_LOCK),
-        sec = html_escape(t.secured_by).replace("Akwaba ID", &html_escape(product)),
     )
 }
 
@@ -675,7 +692,19 @@ mod tests {
         assert!(p.contains("<bdi>app&lt;x&gt;</bdi>"));
         assert!(p.contains("value=\"a&quot;b\""));
         assert!(p.contains("role=\"alert\""));
-        assert!(!p.contains("<script"), "no passkey offered, no script");
+        assert!(
+            !p.contains("passkey.js"),
+            "no passkey offered, no passkey script"
+        );
+        assert!(
+            p.contains("<script src=\"lang-select.js\" defer></script>"),
+            "the language switch's own script"
+        );
+        assert!(
+            p.contains("<select id=\"lang\" name=\"lang\" aria-label=\"")
+                && !p.contains("<label for=\"lang\">"),
+            "the list alone, named by its aria-label"
+        );
         assert!(p.contains("Akwaba ID"), "unbranded: the built-in name");
         // With passkeys: the script, hidden form, escaped challenge and relying party.
         let p = login(
@@ -747,10 +776,16 @@ mod tests {
                 bytes: std::sync::Arc::from(&b"..."[..]),
                 content_type: "image/jpeg",
             }),
-            footer_links: vec![(
-                "CGU".to_owned(),
-                "https://policies.example/terms".to_owned(),
-            )],
+            footer_links: vec![
+                (
+                    "Confidentialité".to_owned(),
+                    "https://policies.example/privacy".to_owned(),
+                ),
+                (
+                    "CGU".to_owned(),
+                    "https://policies.example/terms".to_owned(),
+                ),
+            ],
             ..Branding::default()
         };
         let p = login(Lang::Fr, "r", "app", None, None, false, &[], &branded);
@@ -760,8 +795,20 @@ mod tests {
         assert!(p.contains("class=\"wide\""));
         assert!(p.contains("url(branding/panel)"));
         assert!(p.contains(
-            "<a href=\"https://policies.example/terms\" target=\"_blank\" rel=\"noopener\">CGU</a>"
+            "<p class=\"footer-links\"><a href=\"https://policies.example/privacy\" \
+target=\"_blank\" rel=\"noopener\">Confidentialité</a><a href=\"https://policies.example/terms\" \
+target=\"_blank\" rel=\"noopener\">CGU</a></p>"
         ));
+        assert!(
+            p.contains("<p class=\"sec\">"),
+            "secured by: shown by default"
+        );
+        let hidden = Branding {
+            hide_secured_by: true,
+            ..branded
+        };
+        let p = login(Lang::Fr, "r", "app", None, None, false, &[], &hidden);
+        assert!(!p.contains("<p class=\"sec\">") && p.contains("class=\"footer-links\""));
     }
 
     #[test]

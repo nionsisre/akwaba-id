@@ -1924,9 +1924,19 @@ async fn pages_follow_the_language_and_the_switch_changes_nothing_else() {
     let de = send(&t, req.unwrap()).await;
     assert!(de.body.contains("lang=\"de\"") && de.body.contains("Anmelden"));
     let en = get(&t, &authorize_uri("web", &[])).await;
-    // No inline code: the only script is the passkey one, from this server.
+    // No inline code: the only scripts are the passkey one and the language switch's,
+    // both from this server.
     assert!(en.body.contains("lang=\"en\""));
-    assert_eq!(en.body.matches("<script").count(), 1);
+    assert_eq!(en.body.matches("<script").count(), 2);
+    assert!(
+        en.body
+            .contains("<script src=\"lang-select.js\" defer></script>")
+    );
+    let js = get(&t, "/lang-select.js").await;
+    assert_eq!(js.status, StatusCode::OK);
+    assert!(js.body.contains("form.lang-switch"));
+    let bg = get(&t, "/branding/background").await;
+    assert_eq!(bg.status, StatusCode::NOT_FOUND, "no background configured");
     assert!(
         en.body
             .contains("<script src=\"passkey.js\" defer></script>")
